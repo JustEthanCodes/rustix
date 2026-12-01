@@ -27,6 +27,7 @@ just debug-image # ISO built from the debug-symbol-enabled ELF
 just debug-run   # paused QEMU with a loopback GDB stub for Zed/CodeLLDB
 just smoke       # bounded QEMU BIOS boot to the Crabshell prompt
 just uefi-smoke      # bounded QEMU/OVMF boot; check ACPI MADT, CR3 transition, and prompt
+just storage-smoke   # test read-only virtio-blk/ROFS DMA path under OVMF, then restore default image
 just active-map-smoke # probe active mapping/TLB invalidation, then restore the default image
 just frame-smoke     # probe one owned frame through the HHDM, then restore the default image
 just thread-smoke    # test IRQ locks, cooperative waits, timer preemption and FPU state; restores default image
@@ -36,7 +37,7 @@ just process-smoke        # exercise bounded Ring 3 process and syscall lifecycl
 just user-fault-smoke     # exercise supported CPL3 termination and teardown
 just userspace-failure-smoke # verify init-launch failure is reported and shell fallback works
 just run                  # interactive QEMU (Ctrl+C to stop)
-just verify               # full formatting, test, build, boot, scheduler, input, and process checks
+just verify               # formatting, tests, build, boot, storage, scheduler, input, and process checks
 ```
 
 Equivalent Rust checks are `cargo fmt --all -- --check`, `cargo test --workspace --lib`, `cargo check --target x86_64-unknown-none`, and `cargo build --release --target x86_64-unknown-none`. Image creation and QEMU validation are provided by `scripts/boot.py` and are intentionally part of `just verify`.
@@ -55,7 +56,7 @@ Changing the target, virtual base, relocation model, or request ABI requires upd
 
 `just smoke` launches `target/rustix.iso` in `qemu-system-x86_64` with a 256 MiB q35 machine in its default BIOS mode, headless display, captured COM1 output, and a 20-second deadline. QEMU is expected to remain running at the interactive shell; the runner terminates it at the deadline and requires the startup banner, Crabshell-ready message, page-table transition, and initial prompt. On a failure it prints the serial log. The log remains at `target/rustix-qemu-serial.log` for inspection.
 
-`just uefi-smoke` boots the same ISO under OVMF with the same deadline and checks the normal boot markers plus `ACPI MADT copied: LAPIC=0xfee00000, 1 local APICs, 1 I/O APICs, 5 overrides`. It finds combined or split OVMF firmware only in standard system directories; for split CODE/VARS firmware it copies the variables template to a temporary directory under `target/` so the installed template is never written. On Ubuntu/WSL, install OVMF with `sudo apt install ovmf`. `just verify` runs the BIOS/OVMF boot checks as well as active-map, cooperative-thread, and UART/PS/2 input smokes; the BIOS test independently checks the non-UEFI boot path.
+`just uefi-smoke` boots the same ISO under OVMF with the same deadline and checks the normal boot markers plus `ACPI MADT copied: LAPIC=0xfee00000, 1 local APICs, 1 I/O APICs, 5 overrides`. `just storage-smoke` builds an isolated diagnostic kernel and a deterministic read-only ROFS disk, attaches a transitional virtio-blk device under OVMF, checks read/error/timeout/reset markers, and restores the default image. It validates only the configured QEMU identity-DMA path. Both workflows find combined or split OVMF firmware only in standard system directories; for split CODE/VARS firmware they copy the variables template to a temporary directory under `target/` so the installed template is never written. On Ubuntu/WSL, install OVMF with `sudo apt install ovmf`. `just verify` includes the BIOS/OVMF boot checks, storage, active-map, cooperative-thread, and UART/PS/2 input smokes; the BIOS test independently checks the non-UEFI boot path.
 
 `just run` launches the normal image with the serial port attached to the host terminal. Default boot starts the bundled userspace init; the kernel-mode Crabshell is a fallback/development shell. Stop the emulator with `Ctrl+C`. Process and fault probes are separate opt-in targets and do not replace the normal image.
 
@@ -69,7 +70,7 @@ The debug build uses a per-command Cargo profile override and does not change th
 
 In the Dev Container, run the `Rustix: QEMU Debug Server` task to build the debug image and start QEMU paused with its GDB stub on `127.0.0.1:1234`. Then start the `Rustix: QEMU (CodeLLDB)` launch configuration; it connects to the stub and sets a breakpoint at `rustix_start`. Continue once from QEMU's initial reset stop to reach the Rust entry point. Stop QEMU from the task terminal when finished. The loopback-only GDB stub must not be exposed on a public interface.
 
-`just verify` includes BIOS and OVMF emulator smoke tests and therefore needs Python 3, xorriso, QEMU, OVMF, network access for the first Limine download, and the Rust target. `.github/workflows/ci.yml` installs the system tools, including `ovmf`, on Ubuntu 24.04 and runs the same command. This verifies both boot paths in CI; it is still not a substitute for testing physical hardware.
+`just verify` includes BIOS and OVMF emulator smoke tests, including the read-only virtio-blk/ROFS storage path, and therefore needs Python 3, xorriso, QEMU, OVMF, network access for the first Limine download, and the Rust target. `.github/workflows/ci.yml` installs the system tools, including `ovmf`, on Ubuntu 24.04 and runs the same checks as separate parallel jobs: host formatting/tests/target check/build, boot/input, memory, storage, scheduler, and process/fault smokes. This verifies both boot paths in CI; it is still not a substitute for testing physical hardware.
 
 ## Troubleshooting
 

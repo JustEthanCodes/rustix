@@ -47,6 +47,33 @@ impl Frame {
     }
 }
 
+/// A fixed-count run of physically consecutive frames reserved by one allocator.
+///
+/// Each present token remains independently owned and must be returned after the
+/// device has been quiesced. Dropping the run intentionally does not free frames.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ContiguousFrameRun<const N: usize> {
+    frames: [Option<Frame>; N],
+}
+
+impl<const N: usize> ContiguousFrameRun<N> {
+    pub const fn len(&self) -> usize {
+        N
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        N == 0
+    }
+
+    pub fn frame(&self, index: usize) -> Option<&Frame> {
+        self.frames.get(index).and_then(Option::as_ref)
+    }
+
+    pub fn into_frames(self) -> [Option<Frame>; N] {
+        self.frames
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameError {
     RangeTableFull,
@@ -214,6 +241,38 @@ impl FrameAllocator {
     /// Number of currently unallocated frames.
     pub const fn free_frames(&self) -> u64 {
         self.free_frames
+    }
+
+    /// Allocate a fixed-count, physically contiguous run from one free range.
+    ///
+    /// Zero-length, overflowed, or unavailable runs return `None` without
+    /// changing allocator state.
+    pub fn allocate_contiguous<const N: usize>(&mut self) -> Option<ContiguousFrameRun<N>> {
+        let count = u64::try_from(N).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let byte_length = count.checked_mul(FRAME_SIZE)?;
+        let free_frames = self.free_frames.checked_sub(count)?;
+        let range_index = self.free.iter().take(self.free_count).position(|range| {
+            range
+                .end
+                .checked_sub(range.start)
+                .is_some_and(|len| len >= byte_length)
+        })?;
+        let start = self.free[range_index].start;
+        let mut frames = core::array::from_fn(|_| None);
+        for (index, frame) in frames.iter_mut().enumerate() {
+            let offset = u64::try_from(index).ok()?.checked_mul(FRAME_SIZE)?;
+            *frame = Some(Frame(start.checked_add(offset)?));
+        }
+
+        self.free[range_index].start = start.checked_add(byte_length)?;
+        if self.free[range_index].start == self.free[range_index].end {
+            Self::remove_range(&mut self.free, &mut self.free_count, range_index);
+        }
+        self.free_frames = free_frames;
+        Some(ContiguousFrameRun { frames })
     }
 
     /// Allocate the lowest-address available frame, or return `None` on exhaustion.
@@ -388,6 +447,55 @@ mod tests {
         assert_eq!(allocator.allocate().unwrap().address(), 0x10_4000);
         assert_eq!(allocator.allocate().unwrap().address(), 0x11_0000);
         assert_eq!(allocator.allocate(), None);
+        assert_eq!(allocator.free_frames(), 0);
+    }
+
+    #[test]
+    fn contiguous_run_uses_one_range_and_preserves_accounting_on_exhaustion() {
+        let regions = [
+            RawMemoryRegion {
+                base: 0x10_0000,
+                length: FRAME_SIZE * 2,
+                kind: 0,
+            },
+            RawMemoryRegion {
+                base: 0x20_0000,
+                length: FRAME_SIZE * 3,
+                kind: 0,
+            },
+        ];
+        let mut allocator = allocator_for(&regions);
+        let first = allocator.allocate().unwrap();
+        assert_eq!(first.address(), 0x10_0000);
+        let run = allocator.allocate_contiguous::<3>().unwrap();
+        assert_eq!(run.len(), 3);
+        assert_eq!(run.frame(0).unwrap().address(), 0x20_0000);
+        assert_eq!(run.frame(1).unwrap().address(), 0x20_1000);
+        assert_eq!(run.frame(2).unwrap().address(), 0x20_2000);
+        assert_eq!(run.frame(3), None);
+        assert_eq!(allocator.free_frames(), 1);
+        assert!(allocator.allocate_contiguous::<2>().is_none());
+        assert_eq!(allocator.free_frames(), 1);
+
+        for frame in run.into_frames().into_iter().flatten() {
+            allocator.deallocate(frame).unwrap();
+        }
+        allocator.deallocate(first).unwrap();
+        assert_eq!(allocator.free_frames(), 5);
+    }
+
+    #[test]
+    fn zero_sized_contiguous_run_is_rejected_without_mutation() {
+        let regions = [RawMemoryRegion {
+            base: 0x10_0000,
+            length: FRAME_SIZE,
+            kind: 0,
+        }];
+        let mut allocator = allocator_for(&regions);
+        assert!(allocator.allocate_contiguous::<0>().is_none());
+        assert_eq!(allocator.free_frames(), 1);
+        let run = allocator.allocate_contiguous::<1>().unwrap();
+        assert_eq!(run.frame(0).unwrap().address(), 0x10_0000);
         assert_eq!(allocator.free_frames(), 0);
     }
 

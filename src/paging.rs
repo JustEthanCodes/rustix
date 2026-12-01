@@ -3599,11 +3599,12 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
     ///
     /// # Safety
     /// `span` must have been validated against the physical memory map (see
-    /// `MemoryMap::validate_mmio_page`) for the exact physical page in
-    /// `mapping`; the caller must derive the address from validated
-    /// platform/device data and keep the cache policy consistent with every
-    /// alias. The candidate must remain inactive until the mapping is
-    /// installed; this method never makes an active mapping or invalidates TLBs.
+    /// `MemoryMap::validate_mmio_page` or `validate_mmio_range`) and must fully
+    /// contain the exact physical page in `mapping`; the caller must derive the
+    /// address from validated platform/device data and keep the cache policy
+    /// consistent with every alias. The candidate must remain inactive until
+    /// the mapping is installed; this method never makes an active mapping or
+    /// invalidates TLBs.
     pub unsafe fn map_mmio_page(
         &mut self,
         allocator: &mut FrameAllocator,
@@ -3617,6 +3618,46 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
             || mapping.physical_start.checked_add(PAGE_SIZE) != Some(mapping.physical_end)
             || mapping.physical_address_bits != self.config.physical_address_bits
             || !mapping.permissions.writable
+            || mapping.permissions.executable
+            || mapping.permissions.user_accessible
+            || cache_attributes.effective_type() != EffectiveMemoryType::Uncacheable
+        {
+            return Err(CandidateBorrowedMapFailure {
+                cause: CandidateMapErrorKind::InvalidMapping,
+                rollback_retained_table_frames: 0,
+            });
+        }
+        let backing = CandidateMappingBacking::BorrowedMmio {
+            physical_address: mapping.physical_start,
+        };
+        self.map_page_with_backing(allocator, mapping, cache_attributes, backing, false)
+            .map_err(|failure| CandidateBorrowedMapFailure {
+                cause: failure.cause,
+                rollback_retained_table_frames: failure.rollback_retained_table_frames,
+            })
+    }
+
+    /// Map one explicit device page read-only without transferring frame ownership.
+    /// The page is supervisor, read-only, NX, and must use UC effective memory type.
+    ///
+    /// # Safety
+    /// `span` must have been validated against the physical memory map and fully
+    /// contain the exact physical page in `mapping`. The caller must derive the
+    /// address from validated platform data and keep cache policy consistent
+    /// with aliases. The candidate must remain inactive until installation.
+    pub unsafe fn map_mmio_page_readonly(
+        &mut self,
+        allocator: &mut FrameAllocator,
+        span: ValidatedMmioSpan,
+        mapping: ValidatedMappingRange,
+        cache_attributes: SelectedCacheAttributes,
+    ) -> Result<(), CandidateBorrowedMapFailure<M::Error>> {
+        if mapping.length() != PAGE_SIZE
+            || !span.contains_mapping_page(mapping.physical_start)
+            || mapping.physical_start & (PAGE_SIZE - 1) != 0
+            || mapping.physical_start.checked_add(PAGE_SIZE) != Some(mapping.physical_end)
+            || mapping.physical_address_bits != self.config.physical_address_bits
+            || mapping.permissions.writable
             || mapping.permissions.executable
             || mapping.permissions.user_accessible
             || cache_attributes.effective_type() != EffectiveMemoryType::Uncacheable
@@ -7802,6 +7843,36 @@ mod tests {
         );
         candidate.unmap_mmio_page(virtual_address).unwrap();
         assert_eq!(candidate.mapping_count(), 0);
+
+        let read_only_permissions = PagePermissions {
+            writable: false,
+            executable: false,
+            user_accessible: false,
+        };
+        let read_only_mapping = validate_mapping_range(
+            virtual_address,
+            mmio_physical,
+            PAGE_SIZE,
+            read_only_permissions,
+            Some(40),
+            48,
+        )
+        .unwrap();
+        // SAFETY: The same synthetic device page and UC attributes remain valid;
+        // this mapping is read-only, supervisor-only, and never dereferenced.
+        unsafe {
+            candidate
+                .map_mmio_page_readonly(&mut allocator, mmio_span, read_only_mapping, attributes)
+                .unwrap()
+        };
+        let read_only_translation = match candidate.walk(virtual_address).unwrap() {
+            PageWalkOutcome::Mapped(translation) => translation,
+            PageWalkOutcome::NotPresent { .. } => panic!("read-only MMIO mapping disappeared"),
+        };
+        assert_eq!(read_only_translation.permissions, read_only_permissions);
+        candidate.unmap_mmio_page(virtual_address).unwrap();
+        assert_eq!(candidate.mapping_count(), 0);
+
         candidate.release(&mut allocator).unwrap();
         assert_eq!(allocator.free_frames(), total_frames as u64);
     }

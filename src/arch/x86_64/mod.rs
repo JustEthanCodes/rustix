@@ -9,3 +9,5 @@ pub mod io;
 #[allow(dead_code)]
 pub mod keyboard;
 pub mod serial;
+#[allow(dead_code)]
+pub mod virtio_blk;

@@ -347,9 +347,17 @@ fn report_fs_error(error: FsError) {
         FsError::IsDirectory => "operation requires a file, not a directory",
         FsError::DirectoryNotEmpty => "directory is not empty",
         FsError::NoSpace => "RAM filesystem is full",
+        FsError::NodeIdExhausted => "filesystem node identifier space is exhausted",
         FsError::FileTooLarge => "file exceeds the 1024-byte limit",
         FsError::RootOperation => "operation is not permitted on the root directory",
         FsError::BufferTooSmall => "path exceeds the display buffer",
+        FsError::PathTooLong => "path exceeds the VFS path limit",
+        FsError::MountTableFull => "VFS mount table is full",
+        FsError::BadFileDescriptor => "bad file descriptor",
+        FsError::DescriptorTableFull => "VFS descriptor table is full",
+        FsError::OffsetOverflow => "file offset overflow",
+        FsError::Io => "filesystem I/O failed",
+        FsError::InvalidBackendResponse => "filesystem returned an invalid response",
     };
     crate::kprintln!("crabshell: {}", message);
 }

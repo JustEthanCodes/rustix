@@ -48,6 +48,10 @@ active-map-smoke:
 frame-smoke:
     python3 scripts/boot.py frame-smoke
 
+# Exercise transitional virtio-blk DMA, mount/read ROFS under OVMF, then restore the default image.
+storage-smoke:
+    python3 scripts/boot.py storage-smoke
+
 # Run bundled init in Ring 3 and verify syscalls, nested spawn, reuse, exec, and teardown in QEMU.
 process-smoke:
     python3 scripts/boot.py process-smoke
@@ -81,4 +85,4 @@ test:
     cargo test --workspace --lib
 
 # Run formatting, host tests, target checks, and the boot, scheduler, input, and process QEMU smokes.
-verify: fmt test check smoke uefi-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke
+verify: fmt test check smoke uefi-smoke storage-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke

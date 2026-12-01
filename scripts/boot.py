@@ -20,6 +20,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+import zlib
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,6 +155,48 @@ def ensure_limine() -> tuple[Path, Path]:
     return limine_tool, extracted
 
 
+def build_rofs_image(path: Path) -> None:
+    """Write the deterministic eight-sector M5a read-only filesystem fixture."""
+    sector_size = 512
+    image = bytearray(8 * sector_size)
+    inode_count = 4
+    inode_table = memoryview(image)[sector_size : sector_size + inode_count * 64]
+
+    def write_inode(index: int, kind: int, parent: int, name: bytes,
+                    data_lba: int = 0, size: int = 0, data_blocks: int = 0) -> None:
+        start = index * 64
+        inode = inode_table[start : start + 64]
+        inode[0] = kind
+        inode[1] = len(name)
+        inode[2:4] = parent.to_bytes(2, "little")
+        inode[4 : 4 + len(name)] = name
+        inode[36:44] = data_lba.to_bytes(8, "little")
+        inode[44:52] = size.to_bytes(8, "little")
+        inode[52:56] = data_blocks.to_bytes(4, "little")
+        inode[60:64] = zlib.crc32(inode[:60]).to_bytes(4, "little")
+
+    write_inode(0, 1, 0, b"/")
+    write_inode(1, 1, 0, b"docs")
+    write_inode(2, 2, 1, b"note", 2, 600, 2)
+    write_inode(3, 0, 0, b"")
+    image[2 * sector_size : 3 * sector_size] = b"a" * sector_size
+    image[3 * sector_size : 4 * sector_size] = b"b" * sector_size
+
+    superblock = memoryview(image)[:sector_size]
+    superblock[:8] = b"RUSTIXFS"
+    superblock[8:10] = (1).to_bytes(2, "little")
+    superblock[10:12] = sector_size.to_bytes(2, "little")
+    superblock[16:24] = (8).to_bytes(8, "little")
+    superblock[24:32] = (1).to_bytes(8, "little")
+    superblock[32:36] = inode_count.to_bytes(4, "little")
+    superblock[36:40] = (64).to_bytes(4, "little")
+    superblock[40:44] = zlib.crc32(inode_table).to_bytes(4, "little")
+    superblock[44:48] = zlib.crc32(superblock[:44]).to_bytes(4, "little")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image)
+    print(f"Created deterministic read-only ROFS fixture: {path.relative_to(ROOT)}")
+
+
 def build_image() -> None:
     if not KERNEL.is_file():
         raise BuildError("kernel ELF not found; run 'just build' first")
@@ -241,6 +284,7 @@ def smoke_test(
     *,
     firmware_arguments: tuple[str, ...] = (),
     additional_expected: tuple[str, ...] = (),
+    device_arguments: tuple[str, ...] = (),
     uefi: bool = False,
 ) -> None:
     qemu = require_tool("qemu-system-x86_64")
@@ -275,6 +319,7 @@ def smoke_test(
         "-no-reboot",
         "-no-shutdown",
     ]
+    command.extend(device_arguments)
     command.extend(firmware_arguments)
 
     timed_out = False
@@ -320,12 +365,18 @@ def smoke_test(
     print(f"Captured serial log: {serial_log.relative_to(ROOT)}")
 
 
-def uefi_smoke_test(timeout: int, extra_expected: tuple[str, ...] = ()) -> None:
+def uefi_smoke_test(
+    timeout: int,
+    extra_expected: tuple[str, ...] = (),
+    device_arguments: tuple[str, ...] = (),
+) -> None:
     firmware, variables_template = find_ovmf_firmware()
     expected_madt = (
         "ACPI MADT copied: LAPIC=0xfee00000, 1 local APICs, "
         "1 I/O APICs, 5 overrides"
     )
+    expected_mcfg = "all windows passed physical-width and memory-map validation"
+    expected_pci = "PCI enumeration completed:"
 
     if variables_template is None:
         smoke_test(
@@ -333,9 +384,12 @@ def uefi_smoke_test(timeout: int, extra_expected: tuple[str, ...] = ()) -> None:
             firmware_arguments=("-bios", str(firmware)),
             additional_expected=(
                 expected_madt,
+                expected_mcfg,
+                expected_pci,
                 "timer IRQ path passed: 3 ticks, EOI acknowledged",
                 *extra_expected,
             ),
+            device_arguments=device_arguments,
             uefi=True,
         )
         return
@@ -354,9 +408,12 @@ def uefi_smoke_test(timeout: int, extra_expected: tuple[str, ...] = ()) -> None:
             ),
             additional_expected=(
                 expected_madt,
+                expected_mcfg,
+                expected_pci,
                 "timer IRQ path passed: 3 ticks, EOI acknowledged",
                 *extra_expected,
             ),
+            device_arguments=device_arguments,
             uefi=True,
         )
 
@@ -696,6 +753,48 @@ def frame_smoke_workflow(timeout: int) -> None:
             f"HHDM frame workflow failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after the HHDM frame probe.")
+
+
+def storage_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    try:
+        build_kernel(("probe-storage",), no_default_features=True)
+        build_image()
+        disk_image = TARGET_DIR / "rustix-rofs-smoke.img"
+        build_rofs_image(disk_image)
+        device_arguments = (
+            "-drive",
+            f"file={disk_image},format=raw,if=none,id=rustix-disk,readonly=on",
+            "-device",
+            "virtio-blk-pci,drive=rustix-disk,disable-modern=on,queue-size=8",
+        )
+        uefi_smoke_test(
+            timeout,
+            (
+                "M5a storage error path passed: unsupported request returned device failure",
+                "M5a storage timeout path passed: reset confirmed before DMA frame reclaim",
+                "M5a storage smoke passed: virtio-blk DMA, ROFS mount, /docs/note lookup/read, device error, timeout reset, and frame reclaim",
+            ),
+            device_arguments,
+        )
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        build_kernel()
+        build_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"storage smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"storage smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the storage smoke.")
 
 
 def process_smoke_workflow(timeout: int) -> None:
@@ -1053,6 +1152,10 @@ def main() -> int:
         "frame-smoke", help="probe HHDM access and an inactive candidate root in QEMU"
     )
     frame_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    storage_smoke = subparsers.add_parser(
+        "storage-smoke", help="test QEMU virtio-blk DMA and a read-only ROFS mount under OVMF"
+    )
+    storage_smoke.add_argument("--timeout", type=int, default=40, help="QEMU time limit in seconds")
     process_smoke = subparsers.add_parser(
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
@@ -1097,6 +1200,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             frame_smoke_workflow(args.timeout)
+        elif args.command == "storage-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            storage_smoke_workflow(args.timeout)
         elif args.command == "process-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

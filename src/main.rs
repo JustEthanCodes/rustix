@@ -74,6 +74,28 @@
 ))]
 compile_error!("opt-in QEMU diagnostic features are mutually exclusive");
 
+#[cfg(all(
+    feature = "probe-storage",
+    any(
+        feature = "boot-userspace",
+        feature = "inject-page-fault",
+        feature = "inject-invalid-opcode",
+        feature = "inject-general-protection",
+        feature = "inject-divide-error",
+        feature = "probe-hhdm-frame",
+        feature = "probe-user-process",
+        feature = "probe-userspace-launch-failure",
+        feature = "probe-user-fault",
+        feature = "probe-user-page-fault",
+        feature = "probe-user-general-protection",
+        feature = "probe-user-divide-error",
+        feature = "probe-user-invalid-syscall-return",
+        feature = "probe-active-mapping",
+        feature = "probe-kernel-threads"
+    )
+))]
+compile_error!("the storage probe must run as an isolated no-default-features image");
+
 mod arch;
 mod boot;
 mod kernel_threads;
@@ -88,6 +110,9 @@ const LOCAL_APIC_VIRTUAL_ADDRESS: u64 = 0xffff_c100_0000_0000;
 const IO_APIC_VIRTUAL_ADDRESS: u64 = LOCAL_APIC_VIRTUAL_ADDRESS + rustix_kernel::paging::PAGE_SIZE;
 const KERNEL_HEAP_GROWTH_VIRTUAL_BASE: u64 = 0xffff_c200_0000_0000;
 const KERNEL_HEAP_GROWTH_MAX_PAGES: usize = 256;
+const PCI_CONFIG_WINDOW_VIRTUAL_BASE: u64 =
+    LOCAL_APIC_VIRTUAL_ADDRESS + 2 * rustix_kernel::paging::PAGE_SIZE;
+const PCI_CONFIG_WINDOW_PAGES: usize = 32;
 #[cfg(target_os = "none")]
 const INIT_ELF_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-init.elf"));
 
@@ -981,6 +1006,28 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             }
             Err(error) => kprintln!("ACPI MADT unavailable: {:?}", error),
         }
+        match load_acpi_mcfg(
+            &mut candidate,
+            &mut boot_info.frame_allocator,
+            &boot_info.memory_map,
+            &boot_info.cpu_info,
+            rsdp_physical_address,
+            new_cr3,
+            inherited_cr3,
+            (
+                boot_info.kernel_physical_base,
+                boot_info.kernel_physical_end,
+            ),
+        ) {
+            Ok(mcfg) => {
+                kprintln!(
+                    "ACPI MCFG copied: {} ECAM allocations; all windows passed physical-width and memory-map validation",
+                    mcfg.allocation_count()
+                );
+                boot_info.acpi_mcfg = Some(mcfg);
+            }
+            Err(error) => kprintln!("ACPI MCFG unavailable: {:?}", error),
+        }
     }
     let apic_virtual_addresses = match boot_info.acpi_madt.as_ref() {
         Some(madt) => match map_bootstrap_apic_pages(
@@ -1002,6 +1049,27 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         },
         None => None,
     };
+    if let Some(mcfg) = boot_info.acpi_mcfg {
+        match enumerate_pci_devices(
+            &mut candidate,
+            &mut boot_info.frame_allocator,
+            &boot_info.memory_map,
+            &boot_info.cpu_info,
+            mcfg,
+            new_cr3,
+            inherited_cr3,
+        ) {
+            Ok((inventory, bus_count)) => {
+                kprintln!(
+                    "PCI enumeration completed: {} functions across {} buses",
+                    inventory.device_count(),
+                    bus_count
+                );
+                boot_info.pci_inventory = Some(inventory);
+            }
+            Err(error) => kprintln!("PCI enumeration unavailable: {}", error),
+        }
+    }
     match candidate.validate_supervisor_kernel_half() {
         Ok(table_count) => kprintln!(
             "kernel upper-half preflight passed: {} shared supervisor tables",
@@ -1257,6 +1325,16 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         }
     }
     probe_kernel_heap();
+
+    #[cfg(feature = "probe-storage")]
+    probe_storage_device(
+        boot_info.pci_inventory.as_ref(),
+        &boot_info.memory_map,
+        boot_info.hhdm_offset,
+        boot_info.cpu_info.physical_address_bits,
+        boot_info.cpu_info.active_linear_address_bits,
+        &mut boot_info.frame_allocator,
+    );
 
     #[cfg(all(target_os = "none", feature = "boot-userspace"))]
     {
@@ -1626,6 +1704,325 @@ fn probe_active_mapping<'memory, 'map>(
     Ok(())
 }
 
+fn unmap_ecam_pages(
+    candidate: &mut rustix_kernel::paging::CandidatePageTables<'_, LimineHhdmCandidateMemory<'_>>,
+    mapped: &[bool; PCI_CONFIG_WINDOW_PAGES],
+) {
+    use rustix_kernel::paging::{PageWalkOutcome, PAGE_SIZE};
+
+    for (slot, is_mapped) in mapped.iter().copied().enumerate().rev() {
+        if !is_mapped {
+            continue;
+        }
+        let virtual_address = PCI_CONFIG_WINDOW_VIRTUAL_BASE + slot as u64 * PAGE_SIZE;
+        if candidate.unmap_mmio_page(virtual_address).is_err()
+            || !matches!(
+                candidate.walk(virtual_address),
+                Ok(PageWalkOutcome::NotPresent { .. })
+            )
+        {
+            kprintln!("temporary ECAM mapping could not be removed safely");
+            halt_forever();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ecam_page_group<'memory, 'map>(
+    candidate: &mut rustix_kernel::paging::CandidatePageTables<
+        'memory,
+        LimineHhdmCandidateMemory<'map>,
+    >,
+    allocator: &mut rustix_kernel::frame::FrameAllocator,
+    memory_map: &rustix_kernel::memory::MemoryMap,
+    cpu_info: &arch::x86_64::cpu::CpuInfo,
+    physical_address_bits: u8,
+    cache_layout: &rustix_kernel::paging::ValidatedMtrrLayout,
+    pat: rustix_kernel::paging::PatLayout,
+    physical_pages: [Option<u64>; PCI_CONFIG_WINDOW_PAGES],
+    candidate_cr3: u64,
+    previous_cr3: u64,
+) -> Result<[Option<[u8; 16]>; PCI_CONFIG_WINDOW_PAGES], &'static str> {
+    use rustix_kernel::paging::{
+        validate_mapping_range, CachePolicy, EffectiveMemoryType, PagePermissions, PageWalkOutcome,
+        PAGE_SIZE,
+    };
+
+    let mut mapped = [false; PCI_CONFIG_WINDOW_PAGES];
+    let permissions = PagePermissions {
+        writable: false,
+        executable: false,
+        user_accessible: false,
+    };
+    let map_result = (|| {
+        for (slot, physical_address) in physical_pages.iter().copied().enumerate() {
+            let Some(physical_address) = physical_address else {
+                continue;
+            };
+            let virtual_address = PCI_CONFIG_WINDOW_VIRTUAL_BASE + slot as u64 * PAGE_SIZE;
+            if !matches!(
+                candidate.walk(virtual_address),
+                Ok(PageWalkOutcome::NotPresent { .. })
+            ) {
+                return Err("ECAM virtual aperture is already mapped");
+            }
+            let span = memory_map
+                .validate_mmio_page(physical_address, Some(physical_address_bits))
+                .map_err(|_| "ECAM page failed physical-memory validation")?;
+            let mapping = validate_mapping_range(
+                virtual_address,
+                physical_address,
+                PAGE_SIZE,
+                permissions,
+                Some(physical_address_bits),
+                cpu_info.active_linear_address_bits,
+            )
+            .map_err(|_| "ECAM mapping range rejected")?;
+            let attributes = mapping
+                .select_cache_attributes(
+                    CachePolicy::Uncacheable,
+                    pat,
+                    cache_layout,
+                    cpu_info.normal_caching,
+                )
+                .map_err(|_| "ECAM page has no valid UC cache policy")?;
+            if attributes.effective_type() != EffectiveMemoryType::Uncacheable {
+                return Err("ECAM page is not effectively uncacheable");
+            }
+            // SAFETY: MCFG was parsed and every full allocation passed physical
+            // width/map/kernel-overlap checks. This exact page is revalidated,
+            // mapped R/NX supervisor-only with effective UC, and remains
+            // borrowed (not allocator-owned). The candidate is inactive here.
+            unsafe {
+                candidate
+                    .map_mmio_page_readonly(allocator, span, mapping, attributes)
+                    .map_err(|_| "ECAM page-table mapping failed")?;
+            }
+            mapped[slot] = true;
+            if !matches!(
+                candidate.walk(virtual_address),
+                Ok(PageWalkOutcome::Mapped(translation))
+                    if translation.physical_address == physical_address
+                        && translation.page_size == PAGE_SIZE
+                        && translation.permissions == permissions
+                        && translation.pat_index == attributes.pat_index()
+            ) {
+                return Err("ECAM mapping did not verify");
+            }
+        }
+        Ok(())
+    })();
+    if let Err(error) = map_result {
+        unmap_ecam_pages(candidate, &mapped);
+        return Err(error);
+    }
+
+    if arch::x86_64::cpu::read_cr3_raw() != previous_cr3 {
+        unmap_ecam_pages(candidate, &mapped);
+        return Err("active CR3 changed before ECAM read");
+    }
+    // SAFETY: The candidate is a complete, verified clone; all temporary ECAM
+    // leaves are supervisor R/NX and UC. Boot runs on one CPU with IRQs masked.
+    unsafe { arch::x86_64::cpu::write_cr3_with_global_flush(candidate_cr3) };
+    if arch::x86_64::cpu::read_cr3_raw() != candidate_cr3 {
+        // SAFETY: Restore the previously validated root before touching the
+        // inactive candidate mappings again.
+        unsafe { arch::x86_64::cpu::write_cr3_with_global_flush(previous_cr3) };
+        if arch::x86_64::cpu::read_cr3_raw() != previous_cr3 {
+            halt_forever();
+        }
+        unmap_ecam_pages(candidate, &mapped);
+        return Err("candidate CR3 did not activate for ECAM read");
+    }
+    // SAFETY: CR3 was read back as the candidate root and interrupts remain masked.
+    unsafe { candidate.mark_active() };
+
+    let mut headers = [None; PCI_CONFIG_WINDOW_PAGES];
+    for (slot, is_mapped) in mapped.iter().copied().enumerate() {
+        if !is_mapped {
+            continue;
+        }
+        let virtual_address = PCI_CONFIG_WINDOW_VIRTUAL_BASE + slot as u64 * PAGE_SIZE;
+        let source = virtual_address as *const u8;
+        let mut header = [0u8; 16];
+        for (offset, byte) in header.iter_mut().enumerate() {
+            // SAFETY: The candidate CR3 is active and this exact 16-byte header
+            // lies within the verified, UC-mapped 4 KiB ECAM leaf for this slot.
+            *byte = unsafe { source.add(offset).read_volatile() };
+        }
+        headers[slot] = Some(header);
+    }
+
+    // SAFETY: Restore the still-valid inherited root before removing candidate
+    // mappings; no other CPU can use this candidate.
+    unsafe { arch::x86_64::cpu::write_cr3_with_global_flush(previous_cr3) };
+    if arch::x86_64::cpu::read_cr3_raw() != previous_cr3 {
+        halt_forever();
+    }
+    // SAFETY: The prior root was restored and verified above.
+    unsafe { candidate.mark_inactive() };
+    unmap_ecam_pages(candidate, &mapped);
+    Ok(headers)
+}
+
+// Each bus costs at least one candidate-CR3 activation (global TLB flush) for
+// function-0 headers, plus up to seven more for multifunction functions, so
+// the 256-bus bound makes boot-time PCI discovery deliberately slow but finite.
+fn enumerate_pci_devices<'memory, 'map>(
+    candidate: &mut rustix_kernel::paging::CandidatePageTables<
+        'memory,
+        LimineHhdmCandidateMemory<'map>,
+    >,
+    allocator: &mut rustix_kernel::frame::FrameAllocator,
+    memory_map: &rustix_kernel::memory::MemoryMap,
+    cpu_info: &arch::x86_64::cpu::CpuInfo,
+    mcfg: rustix_kernel::acpi::Mcfg,
+    candidate_cr3: u64,
+    previous_cr3: u64,
+) -> Result<(rustix_kernel::pci::PciInventory, usize), &'static str> {
+    use rustix_kernel::paging::{MtrrState, PageWalkOutcome, PatLayout, PAGE_SIZE};
+    use rustix_kernel::pci::{PciAddress, PciInventory, MAX_PCI_BUS_SCANS};
+
+    let bus_count = rustix_kernel::pci::bounded_bus_count(&mcfg)
+        .filter(|count| *count <= MAX_PCI_BUS_SCANS)
+        .ok_or("MCFG exceeds the bounded PCI bus-scan capacity")?;
+    let physical_address_bits = cpu_info
+        .physical_address_bits
+        .ok_or("physical address width unavailable")?;
+    let pat = PatLayout::from_msr_value(
+        cpu_info
+            .pat_msr_value
+            .ok_or("PAT unavailable for ECAM mapping")?,
+    )
+    .map_err(|_| "invalid PAT state for ECAM mapping")?;
+    let cache_layout = match &cpu_info.mtrr {
+        MtrrState::Captured(registers) => registers
+            .validated_layout(physical_address_bits)
+            .map_err(|_| "invalid MTRR state for ECAM mapping")?,
+        _ => return Err("MTRR state unavailable for ECAM mapping"),
+    };
+
+    for slot in 0..PCI_CONFIG_WINDOW_PAGES {
+        let virtual_address = PCI_CONFIG_WINDOW_VIRTUAL_BASE + slot as u64 * PAGE_SIZE;
+        if !matches!(
+            candidate.walk(virtual_address),
+            Ok(PageWalkOutcome::NotPresent { .. })
+        ) {
+            return Err("reserved PCI ECAM virtual aperture is not unmapped");
+        }
+    }
+
+    let mut inventory = PciInventory::new();
+    for allocation_index in 0..mcfg.allocation_count() {
+        let allocation = mcfg
+            .allocation_at(allocation_index)
+            .ok_or("MCFG allocation index invalid")?;
+        let mut bus = allocation.start_bus;
+        loop {
+            let mut physical_pages = [None; PCI_CONFIG_WINDOW_PAGES];
+            for (device, physical_page) in physical_pages.iter_mut().enumerate() {
+                *physical_page = Some(
+                    mcfg.configuration_address(
+                        allocation.segment_group,
+                        bus,
+                        device as u8,
+                        0,
+                        0,
+                        physical_address_bits,
+                    )
+                    .map_err(|_| "ECAM function-zero address calculation failed")?,
+                );
+            }
+            let headers = read_ecam_page_group(
+                candidate,
+                allocator,
+                memory_map,
+                cpu_info,
+                physical_address_bits,
+                &cache_layout,
+                pat,
+                physical_pages,
+                candidate_cr3,
+                previous_cr3,
+            )?;
+            let mut multifunction = [false; PCI_CONFIG_WINDOW_PAGES];
+            for (device, header) in headers.iter().enumerate() {
+                let Some(header) = header else { continue };
+                let address = PciAddress {
+                    segment_group: allocation.segment_group,
+                    bus,
+                    device: device as u8,
+                    function: 0,
+                };
+                let discovered = inventory
+                    .record_config_header(address, header)
+                    .map_err(|_| "PCI function inventory capacity exceeded")?;
+                multifunction[device] = discovered.is_some_and(|entry| entry.is_multifunction());
+            }
+
+            for function in 1..8u8 {
+                let mut physical_pages = [None; PCI_CONFIG_WINDOW_PAGES];
+                let mut has_pages = false;
+                for (device, is_multifunction) in multifunction.iter().copied().enumerate() {
+                    if !is_multifunction {
+                        continue;
+                    }
+                    physical_pages[device] = Some(
+                        mcfg.configuration_address(
+                            allocation.segment_group,
+                            bus,
+                            device as u8,
+                            function,
+                            0,
+                            physical_address_bits,
+                        )
+                        .map_err(|_| "ECAM multifunction address calculation failed")?,
+                    );
+                    has_pages = true;
+                }
+                if !has_pages {
+                    continue;
+                }
+                let headers = read_ecam_page_group(
+                    candidate,
+                    allocator,
+                    memory_map,
+                    cpu_info,
+                    physical_address_bits,
+                    &cache_layout,
+                    pat,
+                    physical_pages,
+                    candidate_cr3,
+                    previous_cr3,
+                )?;
+                for (device, header) in headers.iter().enumerate() {
+                    if !multifunction[device] {
+                        continue;
+                    }
+                    let Some(header) = header else { continue };
+                    inventory
+                        .record_config_header(
+                            PciAddress {
+                                segment_group: allocation.segment_group,
+                                bus,
+                                device: device as u8,
+                                function,
+                            },
+                            header,
+                        )
+                        .map_err(|_| "PCI function inventory capacity exceeded")?;
+                }
+            }
+
+            if bus == allocation.end_bus {
+                break;
+            }
+            bus = bus.checked_add(1).ok_or("PCI bus number overflow")?;
+        }
+    }
+    Ok((inventory, bus_count))
+}
+
 fn map_bootstrap_apic_pages<'memory, 'map>(
     candidate: &mut rustix_kernel::paging::CandidatePageTables<
         'memory,
@@ -1743,10 +2140,21 @@ enum AcpiBootReadError {
     MtrrUnavailable,
     NoVirtualWindow,
     PageTableWalk,
+    McfgPhysicalAddressWidth(rustix_kernel::acpi::AcpiError),
+    InvalidEcamRange {
+        allocation_index: usize,
+        error: rustix_kernel::memory::MmioSpanError,
+    },
+    EcamOverlapsKernelImage {
+        allocation_index: usize,
+    },
+    InvalidMcfgAllocationIndex {
+        allocation_index: usize,
+    },
     Read(rustix_kernel::acpi::AcpiReadError<AcpiMappingError>),
 }
 
-fn load_acpi_madt<'candidate, 'memory, 'map>(
+fn make_candidate_acpi_reader<'candidate, 'memory, 'map>(
     candidate: &'candidate mut rustix_kernel::paging::CandidatePageTables<
         'memory,
         LimineHhdmCandidateMemory<'map>,
@@ -1754,10 +2162,9 @@ fn load_acpi_madt<'candidate, 'memory, 'map>(
     allocator: &'candidate mut rustix_kernel::frame::FrameAllocator,
     memory_map: &'map rustix_kernel::memory::MemoryMap,
     cpu_info: &arch::x86_64::cpu::CpuInfo,
-    rsdp_physical_address: u64,
     candidate_cr3: u64,
     previous_cr3: u64,
-) -> Result<rustix_kernel::acpi::Madt, AcpiBootReadError> {
+) -> Result<CandidateAcpiReader<'candidate, 'memory, 'map>, AcpiBootReadError> {
     use rustix_kernel::paging::{MtrrState, PageWalkOutcome, PatLayout};
 
     let physical_address_bits = cpu_info
@@ -1795,7 +2202,7 @@ fn load_acpi_madt<'candidate, 'memory, 'map>(
         return Err(AcpiBootReadError::NoVirtualWindow);
     }
 
-    let mut reader = CandidateAcpiReader {
+    Ok(CandidateAcpiReader {
         candidate,
         allocator,
         memory_map,
@@ -1807,10 +2214,83 @@ fn load_acpi_madt<'candidate, 'memory, 'map>(
         candidate_cr3,
         previous_cr3,
         virtual_address,
-    };
+    })
+}
+
+fn load_acpi_madt<'candidate, 'memory, 'map>(
+    candidate: &'candidate mut rustix_kernel::paging::CandidatePageTables<
+        'memory,
+        LimineHhdmCandidateMemory<'map>,
+    >,
+    allocator: &'candidate mut rustix_kernel::frame::FrameAllocator,
+    memory_map: &'map rustix_kernel::memory::MemoryMap,
+    cpu_info: &arch::x86_64::cpu::CpuInfo,
+    rsdp_physical_address: u64,
+    candidate_cr3: u64,
+    previous_cr3: u64,
+) -> Result<rustix_kernel::acpi::Madt, AcpiBootReadError> {
+    let mut reader = make_candidate_acpi_reader(
+        candidate,
+        allocator,
+        memory_map,
+        cpu_info,
+        candidate_cr3,
+        previous_cr3,
+    )?;
     let mut scratch = [0u8; rustix_kernel::acpi::MAX_ACPI_STRUCTURE_SIZE];
     rustix_kernel::acpi::read_madt(&mut reader, rsdp_physical_address, &mut scratch)
         .map_err(AcpiBootReadError::Read)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_acpi_mcfg<'candidate, 'memory, 'map>(
+    candidate: &'candidate mut rustix_kernel::paging::CandidatePageTables<
+        'memory,
+        LimineHhdmCandidateMemory<'map>,
+    >,
+    allocator: &'candidate mut rustix_kernel::frame::FrameAllocator,
+    memory_map: &'map rustix_kernel::memory::MemoryMap,
+    cpu_info: &arch::x86_64::cpu::CpuInfo,
+    rsdp_physical_address: u64,
+    candidate_cr3: u64,
+    previous_cr3: u64,
+    kernel_physical_span: (u64, u64),
+) -> Result<rustix_kernel::acpi::Mcfg, AcpiBootReadError> {
+    let mut reader = make_candidate_acpi_reader(
+        candidate,
+        allocator,
+        memory_map,
+        cpu_info,
+        candidate_cr3,
+        previous_cr3,
+    )?;
+    let mut scratch = [0u8; rustix_kernel::acpi::MAX_ACPI_STRUCTURE_SIZE];
+    let mcfg = rustix_kernel::acpi::read_mcfg(&mut reader, rsdp_physical_address, &mut scratch)
+        .map_err(AcpiBootReadError::Read)?;
+
+    let physical_address_bits = cpu_info
+        .physical_address_bits
+        .ok_or(AcpiBootReadError::PhysicalWidthUnknown)?;
+    mcfg.validate_physical_address_width(physical_address_bits)
+        .map_err(AcpiBootReadError::McfgPhysicalAddressWidth)?;
+    for allocation_index in 0..mcfg.allocation_count() {
+        let allocation = mcfg
+            .allocation_at(allocation_index)
+            .ok_or(AcpiBootReadError::InvalidMcfgAllocationIndex { allocation_index })?;
+        let length = allocation.end_exclusive - allocation.base_address;
+        memory_map
+            .validate_mmio_range(allocation.base_address, length, Some(physical_address_bits))
+            .map_err(|error| AcpiBootReadError::InvalidEcamRange {
+                allocation_index,
+                error,
+            })?;
+        if allocation.base_address < kernel_physical_span.1
+            && kernel_physical_span.0 < allocation.end_exclusive
+        {
+            return Err(AcpiBootReadError::EcamOverlapsKernelImage { allocation_index });
+        }
+    }
+    Ok(mcfg)
 }
 
 struct KernelAliasHardeningContext<'a, R> {
@@ -4114,6 +4594,107 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
         exit_status
     );
     Ok(())
+}
+
+#[cfg(feature = "probe-storage")]
+fn probe_storage_device(
+    pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
+    memory_map: &rustix_kernel::memory::MemoryMap,
+    hhdm_offset: u64,
+    physical_address_bits: Option<u8>,
+    virtual_address_bits: u8,
+    allocator: &mut rustix_kernel::frame::FrameAllocator,
+) {
+    use rustix_kernel::block::{read_blocks_checked, BlockIoError};
+    use rustix_kernel::rofs::Rofs;
+    use rustix_kernel::vfs::ReadOnlyFilesystem;
+
+    let device = pci_inventory.and_then(|inventory| {
+        inventory.devices().copied().find(|device| {
+            device.vendor_id == 0x1af4
+                && device.device_id == 0x1001
+                && device.class_code == 0x01
+                && device.subclass == 0x00
+        })
+    });
+    let Some(device) = device else {
+        kprintln!("storage probe failed: transitional virtio-blk PCI function not discovered");
+        halt_forever();
+    };
+    let Some(physical_address_bits) = physical_address_bits else {
+        kprintln!("storage probe failed: physical-address width unavailable");
+        halt_forever();
+    };
+
+    // SAFETY: The opt-in `just storage-smoke` QEMU configuration uses q35,
+    // transitional virtio-blk with modern mode disabled, a read-only coherent
+    // identity-DMA disk, and the firmware-assigned segment-zero I/O BAR. This is
+    // not a general PCI device-authorization or DMA-isolation boundary.
+    let driver = match unsafe {
+        arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
+            device,
+            memory_map,
+            hhdm_offset,
+            physical_address_bits,
+            virtual_address_bits,
+            allocator,
+        )
+    } {
+        Ok(driver) => driver,
+        Err(error) => {
+            kprintln!("storage probe failed to initialize virtio-blk: {:?}", error);
+            halt_forever();
+        }
+    };
+    let filesystem = match Rofs::mount_checked(driver) {
+        Ok(filesystem) => filesystem,
+        Err(error) => {
+            kprintln!("storage probe failed to mount read-only ROFS: {:?}", error);
+            halt_forever();
+        }
+    };
+    let docs = match filesystem.lookup(filesystem.root_node(), "docs") {
+        Ok(node) => node,
+        Err(error) => {
+            kprintln!("storage probe failed to look up /docs: {:?}", error);
+            halt_forever();
+        }
+    };
+    let note = match filesystem.lookup(docs, "note") {
+        Ok(node) => node,
+        Err(error) => {
+            kprintln!("storage probe failed to look up /docs/note: {:?}", error);
+            halt_forever();
+        }
+    };
+    let mut bytes = [0u8; 8];
+    if filesystem.read_at(note, 510, &mut bytes) != Ok(bytes.len()) || &bytes != b"aabbbbbb" {
+        kprintln!("storage probe failed to read expected /docs/note bytes");
+        halt_forever();
+    }
+    let mut driver = filesystem.into_device();
+    driver.probe_unsupported_request_next();
+    let mut sector = [0u8; 512];
+    if read_blocks_checked(&mut driver, 0, &mut sector) != Err(BlockIoError::DeviceFailure) {
+        kprintln!("storage probe failed to report an unsupported virtio request");
+        halt_forever();
+    }
+    kprintln!("M5a storage error path passed: unsupported request returned device failure");
+
+    driver.probe_timeout_next();
+    if read_blocks_checked(&mut driver, 0, &mut sector) != Err(BlockIoError::TimedOut) {
+        kprintln!("storage probe failed to time out and reset a suppressed virtio request");
+        halt_forever();
+    }
+    kprintln!("M5a storage timeout path passed: reset confirmed before DMA frame reclaim");
+    if let Err(error) = driver.shutdown(allocator) {
+        kprintln!(
+            "storage probe could not stop/reclaim virtio-blk DMA: {:?}",
+            error
+        );
+        halt_forever();
+    }
+    kprintln!("M5a storage smoke passed: virtio-blk DMA, ROFS mount, /docs/note lookup/read, device error, timeout reset, and frame reclaim");
 }
 
 #[cfg(feature = "probe-hhdm-frame")]

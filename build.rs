@@ -5,6 +5,7 @@ use std::process::Command;
 
 /// Compile one static user payload from the shared rustix-init source with the
 /// given variant cfgs, linking the prebuilt rustix-user runtime.
+#[allow(clippy::too_many_arguments)]
 fn build_payload(
     rustc: &OsStr,
     root: &Path,

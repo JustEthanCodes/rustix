@@ -1,6 +1,8 @@
 #![no_std]
 
 pub mod acpi;
+pub mod block;
+pub mod dma;
 pub mod elf;
 pub mod frame;
 pub mod heap;
@@ -8,7 +10,9 @@ pub mod input;
 pub mod irq;
 pub mod memory;
 pub mod paging;
+pub mod pci;
 pub mod process;
+pub mod rofs;
 pub mod scheduler;
 pub mod sync;
 pub mod syscall;

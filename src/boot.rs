@@ -199,6 +199,11 @@ pub struct BootInfo {
     pub rsdp_physical_address: Option<u64>,
     /// Copied xAPIC topology used by the later interrupt-controller setup.
     pub acpi_madt: Option<rustix_kernel::acpi::Madt>,
+    /// Parsed MCFG allocations after ECAM windows pass memory-map validation.
+    /// This is metadata only; it does not authorize access outside the boot mapping path.
+    pub acpi_mcfg: Option<rustix_kernel::acpi::Mcfg>,
+    /// Bounded, copied PCI function headers discovered through temporary ECAM mappings.
+    pub pci_inventory: Option<rustix_kernel::pci::PciInventory>,
     pub memory_map: MemoryMap,
     pub frame_allocator: FrameAllocator,
     pub cpu_info: crate::arch::x86_64::cpu::CpuInfo,
@@ -545,6 +550,8 @@ pub fn capture_boot_information(entry_rsp: u64) -> Result<BootInfo, BootInfoErro
         memory_map_revision: response.revision,
         rsdp_physical_address,
         acpi_madt: None,
+        acpi_mcfg: None,
+        pci_inventory: None,
         memory_map,
         frame_allocator,
         cpu_info,

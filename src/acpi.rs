@@ -8,6 +8,10 @@ pub const MAX_ACPI_STRUCTURE_SIZE: usize = 64 * 1024;
 const RSDP_V1_SIZE: usize = 20;
 const RSDP_V2_MIN_SIZE: usize = 36;
 const SDT_HEADER_SIZE: usize = 36;
+const MCFG_FIXED_SIZE: usize = 44;
+const MCFG_ALLOCATION_SIZE: usize = 16;
+const MAX_MCFG_ALLOCATIONS: usize = 16;
+const ECAM_BUS_SIZE: u64 = 1 << 20;
 const MADT_FIXED_SIZE: usize = 44;
 const MAX_MADT_ENTRIES: usize = 256;
 pub const MAX_ACPI_ROOT_ENTRIES: usize = 1024;
@@ -44,6 +48,17 @@ pub enum AcpiError {
     DuplicateInterruptOverride,
     InvalidLocalApicAddress,
     DuplicateLocalApicAddressOverride,
+    NotMcfg,
+    InvalidMcfgLength,
+    InvalidMcfgReservedField,
+    TooManyMcfgAllocations,
+    InvalidMcfgBaseAddress,
+    InvalidMcfgBusRange,
+    OverlappingMcfgBusRanges,
+    OverlappingMcfgAddressRanges,
+    McfgAddressOverflow,
+    InvalidPhysicalAddressWidth,
+    McfgAddressOutOfRange,
 }
 
 /// Physical-memory access supplied by the platform-specific ACPI integration.
@@ -76,6 +91,7 @@ pub enum AcpiReadError<E> {
     InvalidPhysicalExtent,
     ZeroRootPointer,
     MissingMadt,
+    MissingMcfg,
 }
 
 /// Validated root-system-description pointer fields copied out of the ACPI bytes.
@@ -244,6 +260,195 @@ impl<'a> RootPointerTable<'a> {
     }
 }
 
+/// One validated PCI Express ECAM allocation from an MCFG table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct McfgAllocation {
+    pub base_address: u64,
+    pub segment_group: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+    pub end_exclusive: u64,
+}
+
+/// Failure while deriving a function's 4 KiB ECAM configuration address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McfgAddressError {
+    BusNotCovered,
+    DeviceOutOfRange,
+    FunctionOutOfRange,
+    RegisterOffsetOutOfRange,
+    InvalidPhysicalAddressWidth,
+    PhysicalAddressOutOfRange,
+    AddressOverflow,
+}
+
+/// Fixed-capacity, copied PCI Express ECAM allocations from an ACPI MCFG.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mcfg {
+    allocations: [Option<McfgAllocation>; MAX_MCFG_ALLOCATIONS],
+    allocation_count: usize,
+}
+
+impl Mcfg {
+    /// Parse the already checksum-validated MCFG table body.
+    ///
+    /// At most [`MAX_MCFG_ALLOCATIONS`] non-overlapping bus allocations are
+    /// retained. This validates table structure and checked ECAM extents only;
+    /// it does not authorize mapping or accessing the reported physical ranges.
+    pub fn parse(table: Sdt<'_>) -> Result<Self, AcpiError> {
+        if table.signature != *b"MCFG" {
+            return Err(AcpiError::NotMcfg);
+        }
+        if table.bytes.len() < MCFG_FIXED_SIZE
+            || !(table.bytes.len() - MCFG_FIXED_SIZE).is_multiple_of(MCFG_ALLOCATION_SIZE)
+        {
+            return Err(AcpiError::InvalidMcfgLength);
+        }
+        if table.bytes[SDT_HEADER_SIZE..MCFG_FIXED_SIZE]
+            .iter()
+            .any(|byte| *byte != 0)
+        {
+            return Err(AcpiError::InvalidMcfgReservedField);
+        }
+        let allocation_count = (table.bytes.len() - MCFG_FIXED_SIZE) / MCFG_ALLOCATION_SIZE;
+        if allocation_count > MAX_MCFG_ALLOCATIONS {
+            return Err(AcpiError::TooManyMcfgAllocations);
+        }
+
+        let mut mcfg = Self {
+            allocations: [None; MAX_MCFG_ALLOCATIONS],
+            allocation_count: 0,
+        };
+        for index in 0..allocation_count {
+            let offset = MCFG_FIXED_SIZE + index * MCFG_ALLOCATION_SIZE;
+            let base_address = read_u64(table.bytes, offset);
+            let segment_group = read_u16(table.bytes, offset + 8);
+            let start_bus = table.bytes[offset + 10];
+            let end_bus = table.bytes[offset + 11];
+            if read_u32(table.bytes, offset + 12) != 0 {
+                return Err(AcpiError::InvalidMcfgReservedField);
+            }
+            if base_address == 0 || base_address & (ECAM_BUS_SIZE - 1) != 0 {
+                return Err(AcpiError::InvalidMcfgBaseAddress);
+            }
+            if start_bus > end_bus {
+                return Err(AcpiError::InvalidMcfgBusRange);
+            }
+            let bus_count = u64::from(end_bus - start_bus) + 1;
+            let range_length = bus_count
+                .checked_mul(ECAM_BUS_SIZE)
+                .ok_or(AcpiError::McfgAddressOverflow)?;
+            let end_exclusive = base_address
+                .checked_add(range_length)
+                .ok_or(AcpiError::McfgAddressOverflow)?;
+            let allocation = McfgAllocation {
+                base_address,
+                segment_group,
+                start_bus,
+                end_bus,
+                end_exclusive,
+            };
+            for previous in mcfg.allocations[..mcfg.allocation_count]
+                .iter()
+                .flatten()
+                .copied()
+            {
+                if previous.segment_group == segment_group
+                    && start_bus <= previous.end_bus
+                    && previous.start_bus <= end_bus
+                {
+                    return Err(AcpiError::OverlappingMcfgBusRanges);
+                }
+                if base_address < previous.end_exclusive && previous.base_address < end_exclusive {
+                    return Err(AcpiError::OverlappingMcfgAddressRanges);
+                }
+            }
+            mcfg.allocations[mcfg.allocation_count] = Some(allocation);
+            mcfg.allocation_count += 1;
+        }
+        Ok(mcfg)
+    }
+
+    pub const fn allocation_count(&self) -> usize {
+        self.allocation_count
+    }
+
+    pub fn allocation_at(&self, index: usize) -> Option<McfgAllocation> {
+        self.allocations.get(index).copied().flatten()
+    }
+
+    pub fn allocation_for_bus(&self, segment_group: u16, bus: u8) -> Option<McfgAllocation> {
+        self.allocations[..self.allocation_count]
+            .iter()
+            .flatten()
+            .find(|allocation| {
+                allocation.segment_group == segment_group
+                    && (allocation.start_bus..=allocation.end_bus).contains(&bus)
+            })
+            .copied()
+    }
+
+    /// Ensure every complete ECAM window fits the CPU's physical-address width.
+    pub fn validate_physical_address_width(&self, bits: u8) -> Result<(), AcpiError> {
+        if bits == 0 || bits > 64 {
+            return Err(AcpiError::InvalidPhysicalAddressWidth);
+        }
+        if bits == 64 {
+            return Ok(());
+        }
+        let limit = 1u64 << bits;
+        if self.allocations[..self.allocation_count]
+            .iter()
+            .flatten()
+            .any(|allocation| allocation.end_exclusive > limit)
+        {
+            return Err(AcpiError::McfgAddressOutOfRange);
+        }
+        Ok(())
+    }
+
+    /// Compute, but do not access, a PCI function's ECAM physical address.
+    pub fn configuration_address(
+        &self,
+        segment_group: u16,
+        bus: u8,
+        device: u8,
+        function: u8,
+        register_offset: u16,
+        physical_address_bits: u8,
+    ) -> Result<u64, McfgAddressError> {
+        match self.validate_physical_address_width(physical_address_bits) {
+            Ok(()) => {}
+            Err(AcpiError::InvalidPhysicalAddressWidth) => {
+                return Err(McfgAddressError::InvalidPhysicalAddressWidth)
+            }
+            Err(_) => return Err(McfgAddressError::PhysicalAddressOutOfRange),
+        }
+        if device >= 32 {
+            return Err(McfgAddressError::DeviceOutOfRange);
+        }
+        if function >= 8 {
+            return Err(McfgAddressError::FunctionOutOfRange);
+        }
+        if register_offset >= 4096 {
+            return Err(McfgAddressError::RegisterOffsetOutOfRange);
+        }
+        let allocation = self
+            .allocation_for_bus(segment_group, bus)
+            .ok_or(McfgAddressError::BusNotCovered)?;
+        let bus_offset = u64::from(bus - allocation.start_bus)
+            .checked_mul(ECAM_BUS_SIZE)
+            .ok_or(McfgAddressError::AddressOverflow)?;
+        allocation
+            .base_address
+            .checked_add(bus_offset)
+            .and_then(|address| address.checked_add(u64::from(device) << 15))
+            .and_then(|address| address.checked_add(u64::from(function) << 12))
+            .and_then(|address| address.checked_add(u64::from(register_offset)))
+            .ok_or(McfgAddressError::AddressOverflow)
+    }
+}
+
 /// Read, validate, and parse the MADT reachable from a physical RSDP address.
 ///
 /// The caller provides fixed-size scratch storage; no allocation or physical
@@ -255,6 +460,31 @@ pub fn read_madt<R: AcpiPhysicalReader>(
     rsdp_physical: u64,
     scratch: &mut [u8; MAX_ACPI_STRUCTURE_SIZE],
 ) -> Result<Madt, AcpiReadError<R::Error>> {
+    let table = read_sdt_from_rsdp(reader, rsdp_physical, *b"APIC", scratch)?
+        .ok_or(AcpiReadError::MissingMadt)?;
+    Madt::parse(table).map_err(AcpiReadError::Parse)
+}
+
+/// Read, validate, and parse the MCFG reachable from a physical RSDP address.
+///
+/// This copies only bounded ACPI metadata and computes ECAM addresses. It does
+/// not validate those addresses against the physical map or map/access ECAM.
+pub fn read_mcfg<R: AcpiPhysicalReader>(
+    reader: &mut R,
+    rsdp_physical: u64,
+    scratch: &mut [u8; MAX_ACPI_STRUCTURE_SIZE],
+) -> Result<Mcfg, AcpiReadError<R::Error>> {
+    let table = read_sdt_from_rsdp(reader, rsdp_physical, *b"MCFG", scratch)?
+        .ok_or(AcpiReadError::MissingMcfg)?;
+    Mcfg::parse(table).map_err(AcpiReadError::Parse)
+}
+
+fn read_sdt_from_rsdp<'a, R: AcpiPhysicalReader>(
+    reader: &mut R,
+    rsdp_physical: u64,
+    signature: [u8; 4],
+    scratch: &'a mut [u8; MAX_ACPI_STRUCTURE_SIZE],
+) -> Result<Option<Sdt<'a>>, AcpiReadError<R::Error>> {
     read_rsdp(reader, rsdp_physical, &mut scratch[..RSDP_V1_SIZE])?;
     let revision = scratch[15];
     let rsdp = if revision >= 2 {
@@ -296,16 +526,16 @@ pub fn read_madt<R: AcpiPhysicalReader>(
 
     for child_physical in child_addresses[..child_count].iter().copied() {
         read_physical(reader, child_physical, &mut scratch[..SDT_HEADER_SIZE])?;
-        if scratch[..4] != *b"APIC" {
+        if scratch[..4] != signature {
             continue;
         }
         let child_length = checked_sdt_length(scratch)?;
         read_physical(reader, child_physical, &mut scratch[..child_length])?;
         let child_sdt = Sdt::parse(&scratch[..child_length]).map_err(AcpiReadError::Parse)?;
-        return Madt::parse(child_sdt).map_err(AcpiReadError::Parse);
+        return Ok(Some(child_sdt));
     }
 
-    Err(AcpiReadError::MissingMadt)
+    Ok(None)
 }
 
 fn read_rsdp<R: AcpiPhysicalReader>(
@@ -635,8 +865,9 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        read_madt, AcpiError, AcpiPhysicalReader, AcpiReadError, Madt, Rsdp, Sdt,
-        MAX_ACPI_ROOT_ENTRIES, MAX_ACPI_STRUCTURE_SIZE, RSDP_V1_SIZE,
+        read_madt, read_mcfg, AcpiError, AcpiPhysicalReader, AcpiReadError, Madt, Mcfg,
+        McfgAddressError, Rsdp, Sdt, MAX_ACPI_ROOT_ENTRIES, MAX_ACPI_STRUCTURE_SIZE,
+        MAX_MCFG_ALLOCATIONS, RSDP_V1_SIZE,
     };
     use core::assert_eq;
     extern crate std;
@@ -728,12 +959,15 @@ mod tests {
     }
 
     fn traversal_fixture(xsdt: bool, child_signature: [u8; 4]) -> FakeReader {
+        let mut child_body = std::vec![0; 8];
+        child_body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
+        traversal_fixture_with_child(xsdt, make_sdt(child_signature, &child_body))
+    }
+
+    fn traversal_fixture_with_child(xsdt: bool, child: std::vec::Vec<u8>) -> FakeReader {
         let rsdp_address = 0x1000;
         let root_address = if xsdt { 0x2_0000_0000 } else { 0x2000 };
         let child_address = 0x3000;
-        let mut child_body = std::vec![0; 8];
-        child_body[..4].copy_from_slice(&0xfee0_0000u32.to_le_bytes());
-        let child = make_sdt(child_signature, &child_body);
         let root_body = if xsdt {
             root_address_entry_u64(child_address)
         } else {
@@ -746,6 +980,23 @@ mod tests {
         reader.add_region(root_address, root);
         reader.add_region(child_address, child);
         reader
+    }
+
+    fn mcfg_allocation(base: u64, segment: u16, start_bus: u8, end_bus: u8) -> std::vec::Vec<u8> {
+        let mut bytes = std::vec![0; 16];
+        bytes[..8].copy_from_slice(&base.to_le_bytes());
+        bytes[8..10].copy_from_slice(&segment.to_le_bytes());
+        bytes[10] = start_bus;
+        bytes[11] = end_bus;
+        bytes
+    }
+
+    fn make_mcfg(allocations: &[std::vec::Vec<u8>]) -> std::vec::Vec<u8> {
+        let mut body = std::vec![0; 8];
+        for allocation in allocations {
+            body.extend_from_slice(allocation);
+        }
+        make_sdt(*b"MCFG", &body)
     }
 
     fn root_address_entry_u32(address: u64) -> std::vec::Vec<u8> {
@@ -799,6 +1050,168 @@ mod tests {
         assert_eq!(
             read_madt(&mut reader, 0x1000, &mut scratch),
             Err(AcpiReadError::ZeroRootPointer)
+        );
+    }
+
+    #[test]
+    fn traverses_rsdt_and_xsdt_to_mcfg() {
+        let table = make_mcfg(&[mcfg_allocation(0xe000_0000, 3, 0x20, 0x2f)]);
+        for xsdt in [false, true] {
+            let mut reader = traversal_fixture_with_child(xsdt, table.clone());
+            let mut scratch = [0; MAX_ACPI_STRUCTURE_SIZE];
+            let mcfg = read_mcfg(&mut reader, 0x1000, &mut scratch).unwrap();
+            assert_eq!(mcfg.allocation_count(), 1);
+            assert_eq!(
+                mcfg.allocation_for_bus(3, 0x2f).unwrap().base_address,
+                0xe000_0000
+            );
+        }
+
+        let mut reader = traversal_fixture(false, *b"APIC");
+        let mut scratch = [0; MAX_ACPI_STRUCTURE_SIZE];
+        assert_eq!(
+            read_mcfg(&mut reader, 0x1000, &mut scratch),
+            Err(AcpiReadError::MissingMcfg)
+        );
+    }
+
+    #[test]
+    fn parses_mcfg_allocations_and_derives_checked_ecam_addresses() {
+        let bytes = make_mcfg(&[
+            mcfg_allocation(0xe000_0000, 2, 0x20, 0x2f),
+            mcfg_allocation(0xe100_0000, 7, 0, 0),
+        ]);
+        let mcfg = Mcfg::parse(Sdt::parse(&bytes).unwrap()).unwrap();
+        assert_eq!(mcfg.allocation_count(), 2);
+        assert_eq!(mcfg.allocation_at(2), None);
+        assert_eq!(mcfg.allocation_for_bus(2, 0x1f), None);
+        assert_eq!(
+            mcfg.allocation_for_bus(7, 0).unwrap().end_exclusive,
+            0xe110_0000
+        );
+        assert_eq!(mcfg.validate_physical_address_width(32), Ok(()));
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 31, 7, 0x0fff, 32),
+            Ok(0xe000_0000 + (5 << 20) + (31 << 15) + (7 << 12) + 0x0fff)
+        );
+        assert_eq!(
+            mcfg.configuration_address(9, 0, 0, 0, 0, 32),
+            Err(McfgAddressError::BusNotCovered)
+        );
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 32, 0, 0, 32),
+            Err(McfgAddressError::DeviceOutOfRange)
+        );
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 0, 8, 0, 32),
+            Err(McfgAddressError::FunctionOutOfRange)
+        );
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 0, 0, 4096, 32),
+            Err(McfgAddressError::RegisterOffsetOutOfRange)
+        );
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 0, 0, 0, 0),
+            Err(McfgAddressError::InvalidPhysicalAddressWidth)
+        );
+        assert_eq!(
+            mcfg.configuration_address(2, 0x25, 0, 0, 0, 28),
+            Err(McfgAddressError::PhysicalAddressOutOfRange)
+        );
+        assert_eq!(
+            mcfg.validate_physical_address_width(0),
+            Err(AcpiError::InvalidPhysicalAddressWidth)
+        );
+        assert_eq!(
+            mcfg.validate_physical_address_width(28),
+            Err(AcpiError::McfgAddressOutOfRange)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_mcfg_lengths_reserved_fields_and_ranges() {
+        let bytes = make_sdt(*b"MCFG", &[]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::InvalidMcfgLength)
+        );
+        let bytes = make_sdt(*b"MCFG", &[0; 9]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::InvalidMcfgLength)
+        );
+        let bytes = make_sdt(*b"TEST", &[0; 8]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::NotMcfg)
+        );
+
+        let mut body = std::vec![0; 8];
+        body[0] = 1;
+        let bytes = make_sdt(*b"MCFG", &body);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::InvalidMcfgReservedField)
+        );
+
+        let mut entry = mcfg_allocation(0xe000_0000, 0, 0, 0);
+        entry[12] = 1;
+        let bytes = make_mcfg(&[entry]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::InvalidMcfgReservedField)
+        );
+        for allocation in [
+            mcfg_allocation(0, 0, 0, 0),
+            mcfg_allocation(0xe000_0001, 0, 0, 0),
+        ] {
+            let bytes = make_mcfg(&[allocation]);
+            assert_eq!(
+                Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+                Err(AcpiError::InvalidMcfgBaseAddress)
+            );
+        }
+        let bytes = make_mcfg(&[mcfg_allocation(0xe000_0000, 0, 2, 1)]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::InvalidMcfgBusRange)
+        );
+        let bytes = make_mcfg(&[mcfg_allocation(0xffff_ffff_fff0_0000, 0, 0, 0)]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::McfgAddressOverflow)
+        );
+    }
+
+    #[test]
+    fn rejects_mcfg_overlapping_ranges_and_capacity_exhaustion() {
+        let bytes = make_mcfg(&[
+            mcfg_allocation(0xe000_0000, 1, 0, 10),
+            mcfg_allocation(0xe100_0000, 1, 10, 20),
+        ]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::OverlappingMcfgBusRanges)
+        );
+
+        let bytes = make_mcfg(&[
+            mcfg_allocation(0xe000_0000, 1, 0, 0),
+            mcfg_allocation(0xe000_0000, 2, 1, 1),
+        ]);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::OverlappingMcfgAddressRanges)
+        );
+
+        let allocations = (0..=MAX_MCFG_ALLOCATIONS)
+            .map(|index| {
+                mcfg_allocation(0x1000_0000 + (index as u64) * (1 << 20), index as u16, 0, 0)
+            })
+            .collect::<std::vec::Vec<_>>();
+        let bytes = make_mcfg(&allocations);
+        assert_eq!(
+            Mcfg::parse(Sdt::parse(&bytes).unwrap()),
+            Err(AcpiError::TooManyMcfgAllocations)
         );
     }
 

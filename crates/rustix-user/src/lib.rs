@@ -539,6 +539,12 @@ impl UserAllocator {
     }
 }
 
+impl Default for UserAllocator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // SAFETY: Allocation and deallocation follow the `GlobalAlloc` contract: blocks
 // returned by `alloc` satisfy `layout`, and `dealloc` is only given blocks from
 // the same size class.

@@ -484,6 +484,7 @@ impl ValidatedAcpiSpan {
 /// Errors from validating a physical page span for MMIO mapping.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MmioSpanError {
+    EmptyRange,
     Misaligned,
     AddressOverflow,
     PhysicalRangeOutOfBounds,
@@ -491,13 +492,12 @@ pub enum MmioSpanError {
     OverlapsNonMmioMemory,
 }
 
-/// A physical page authorized for MMIO mapping: 4 KiB aligned, fits the known
+/// A physical range authorized for MMIO mapping: page-aligned, fits the known
 /// physical-address width, and does not intersect a known memory-map region
 /// other than `Reserved` or `Unknown`. Unreported ranges are also permitted.
 ///
-/// This does not prove the page is a device register (firmware could omit a
-/// RAM range from the map); callers must only use it with addresses from
-/// validated platform data (MADT, CPUID).
+/// This does not prove the range is device space (firmware could omit a RAM
+/// range from the map); callers must only use validated platform/device data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ValidatedMmioSpan {
     mapping_start: u64,
@@ -513,9 +513,15 @@ impl ValidatedMmioSpan {
         self.mapping_end
     }
 
-    /// Whether one aligned 4 KiB physical page equals this validated span.
+    /// Whether one aligned 4 KiB physical page is fully covered by this span.
     pub fn contains_mapping_page(self, physical_page: u64) -> bool {
-        physical_page == self.mapping_start
+        const PAGE_SIZE: u64 = 4096;
+        physical_page & (PAGE_SIZE - 1) == 0
+            && physical_page
+                .checked_add(PAGE_SIZE)
+                .is_some_and(|page_end| {
+                    physical_page >= self.mapping_start && page_end <= self.mapping_end
+                })
     }
 }
 
@@ -554,31 +560,45 @@ impl MemoryMap {
                 .any(|region| region.start <= start && end <= region.end && region.kind == kind)
     }
 
-    /// Validate one aligned 4 KiB physical page as an MMIO page. The page must
-    /// fit the known physical-address width and must not intersect any known
-    /// memory-map region except `Reserved` or `Unknown`. Device registers are
-    /// expected to lie in reserved, unknown, or unreported address space.
+    /// Validate one aligned 4 KiB physical page as MMIO.
     pub fn validate_mmio_page(
         &self,
         physical_address: u64,
         physical_address_bits: Option<u8>,
     ) -> Result<ValidatedMmioSpan, MmioSpanError> {
+        self.validate_mmio_range(physical_address, 4096, physical_address_bits)
+    }
+
+    /// Validate a complete page-aligned physical range as MMIO. Every known
+    /// overlapping memory-map region must be `Reserved` or `Unknown`; gaps are
+    /// accepted as in `validate_mmio_page` and remain a platform-data trust
+    /// assumption. This is metadata authorization only, not a device identity
+    /// proof or a mapping operation.
+    pub fn validate_mmio_range(
+        &self,
+        physical_start: u64,
+        length: u64,
+        physical_address_bits: Option<u8>,
+    ) -> Result<ValidatedMmioSpan, MmioSpanError> {
         const PAGE_SIZE: u64 = 4096;
 
-        if physical_address & (PAGE_SIZE - 1) != 0 {
+        if length == 0 {
+            return Err(MmioSpanError::EmptyRange);
+        }
+        if physical_start & (PAGE_SIZE - 1) != 0 || length & (PAGE_SIZE - 1) != 0 {
             return Err(MmioSpanError::Misaligned);
         }
-        let mapping_end = physical_address
-            .checked_add(PAGE_SIZE)
+        let mapping_end = physical_start
+            .checked_add(length)
             .ok_or(MmioSpanError::AddressOverflow)?;
         if physical_address_bits.is_some_and(|bits| {
-            !physical_range_fits_address_width(physical_address, mapping_end, bits)
+            !physical_range_fits_address_width(physical_start, mapping_end, bits)
         }) {
             return Err(MmioSpanError::PhysicalRangeOutOfBounds);
         }
         for region in self.regions() {
             if region.start < mapping_end
-                && physical_address < region.end
+                && physical_start < region.end
                 && !matches!(region.kind, RegionKind::Reserved | RegionKind::Unknown(_))
             {
                 return Err(MmioSpanError::OverlapsNonMmioMemory);
@@ -586,7 +606,7 @@ impl MemoryMap {
         }
 
         Ok(ValidatedMmioSpan {
-            mapping_start: physical_address,
+            mapping_start: physical_start,
             mapping_end,
         })
     }
@@ -1571,6 +1591,62 @@ mod tests {
         assert_eq!(
             map.validate_mmio_page(0xfee0_0000, Some(12)),
             Err(MmioSpanError::PhysicalRangeOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn mmio_range_validation_checks_full_ecam_extent_and_page_membership() {
+        let reserved_map = MemoryMap::from_raw(&[RawMemoryRegion {
+            base: 0x1000_0000,
+            length: 0x20_0000,
+            kind: 1, // Reserved
+        }])
+        .unwrap();
+        let span = reserved_map
+            .validate_mmio_range(0x1000_0000, 0x20_0000, Some(36))
+            .unwrap();
+        assert!(span.contains_mapping_page(0x1000_0000));
+        assert!(span.contains_mapping_page(0x101f_f000));
+        assert!(!span.contains_mapping_page(0x1020_0000));
+        assert!(!span.contains_mapping_page(0x1000_0001));
+
+        assert_eq!(
+            reserved_map.validate_mmio_range(0x1000_0000, 0, Some(36)),
+            Err(MmioSpanError::EmptyRange)
+        );
+        assert_eq!(
+            reserved_map.validate_mmio_range(0x1000_0001, 0x1000, Some(36)),
+            Err(MmioSpanError::Misaligned)
+        );
+        assert_eq!(
+            reserved_map.validate_mmio_range(0x1000_0000, 0x1001, Some(36)),
+            Err(MmioSpanError::Misaligned)
+        );
+        assert_eq!(
+            reserved_map.validate_mmio_range(u64::MAX - 0xfff, 0x2000, Some(64)),
+            Err(MmioSpanError::AddressOverflow)
+        );
+        assert_eq!(
+            reserved_map.validate_mmio_range(0x1000_0000, 0x20_0000, Some(28)),
+            Err(MmioSpanError::PhysicalRangeOutOfBounds)
+        );
+
+        let ram_overlap = MemoryMap::from_raw(&[
+            RawMemoryRegion {
+                base: 0x1000_0000,
+                length: 0x1000,
+                kind: 1, // Reserved
+            },
+            RawMemoryRegion {
+                base: 0x1000_1000,
+                length: 0x1000,
+                kind: 0, // Usable
+            },
+        ])
+        .unwrap();
+        assert_eq!(
+            ram_overlap.validate_mmio_range(0x1000_0000, 0x2000, Some(36)),
+            Err(MmioSpanError::OverlapsNonMmioMemory)
         );
     }
 

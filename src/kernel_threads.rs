@@ -1004,8 +1004,7 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
         executable: false,
         user_accessible: false,
     };
-    let mut mapped_pages = 0usize;
-    for page in 0..THREAD_STACK_PAGES {
+    for (mapped_pages, page) in (0..THREAD_STACK_PAGES).enumerate() {
         let virtual_address = stack_start + page as u64 * PAGE_SIZE;
         let frame = allocator.allocate().ok_or_else(|| {
             rollback_stack(candidate, allocator, stack_start, mapped_pages);
@@ -1059,7 +1058,6 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
                 return Err("thread stack page-table verification failed");
             }
         }
-        mapped_pages += 1;
     }
     Ok(stack_start)
 }
@@ -1113,10 +1111,7 @@ fn spawn_thread<M: CandidatePageTableMemory>(
         THREAD_STACK_VIRTUAL_BASE,
     )?;
     let saved_rsp =
-        match initialize_thread_stack(candidate, allocator, stack_start, slot, runtime_pointer) {
-            Ok(saved_rsp) => saved_rsp,
-            Err(error) => return Err(error),
-        };
+        initialize_thread_stack(candidate, allocator, stack_start, slot, runtime_pointer)?;
     let thread = match runtime.policy.create_thread() {
         Ok(thread) if thread.slot_index() == slot => thread,
         Ok(_) => {
