@@ -4605,7 +4605,9 @@ fn probe_storage_device(
     virtual_address_bits: u8,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
 ) {
-    use rustix_kernel::block::{read_blocks_checked, BlockIoError};
+    use rustix_kernel::block::{
+        read_blocks_checked, write_blocks_checked, BlockIoError, WritableBlockDevice,
+    };
     use rustix_kernel::rofs::Rofs;
     use rustix_kernel::vfs::ReadOnlyFilesystem;
 
@@ -4626,10 +4628,11 @@ fn probe_storage_device(
         halt_forever();
     };
 
-    // SAFETY: The opt-in `just storage-smoke` QEMU configuration uses q35,
-    // transitional virtio-blk with modern mode disabled, a read-only coherent
-    // identity-DMA disk, and the firmware-assigned segment-zero I/O BAR. This is
-    // not a general PCI device-authorization or DMA-isolation boundary.
+    // SAFETY: The opt-in storage QEMU configurations use q35, transitional
+    // virtio-blk with modern mode disabled, a coherent identity-DMA disk, and
+    // the firmware-assigned segment-zero I/O BAR. `storage-smoke` attaches it
+    // read-only; `storage-write-smoke` attaches only its disposable fixture
+    // read-write. This is not a general PCI authorization or DMA-isolation boundary.
     let driver = match unsafe {
         arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
             device,
@@ -4673,6 +4676,37 @@ fn probe_storage_device(
         halt_forever();
     }
     let mut driver = filesystem.into_device();
+    #[cfg(not(feature = "probe-storage-write"))]
+    {
+        let rejected_sector = [0xa5; 512];
+        if write_blocks_checked(&mut driver, 7, &rejected_sector)
+            != Err(BlockIoError::WriteProtected)
+        {
+            kprintln!("read-only storage probe failed to reject writes");
+            halt_forever();
+        }
+        kprintln!("M5a storage write protection passed: read-only device rejected writes");
+    }
+    #[cfg(feature = "probe-storage-write")]
+    {
+        let expected_sector = [0x5a; 512];
+        if write_blocks_checked(&mut driver, 7, &expected_sector).is_err() {
+            kprintln!("storage write probe failed to write sector 7");
+            halt_forever();
+        }
+        if driver.flush().is_err() {
+            kprintln!("storage write probe failed to flush completed writes");
+            halt_forever();
+        }
+        let mut actual_sector = [0; 512];
+        if read_blocks_checked(&mut driver, 7, &mut actual_sector).is_err()
+            || actual_sector != expected_sector
+        {
+            kprintln!("storage write probe failed to read back sector 7 after flush");
+            halt_forever();
+        }
+        kprintln!("M5b storage write/flush probe passed: sector 7 read back after flush");
+    }
     driver.probe_unsupported_request_next();
     let mut sector = [0u8; 512];
     if read_blocks_checked(&mut driver, 0, &mut sector) != Err(BlockIoError::DeviceFailure) {

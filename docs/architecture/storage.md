@@ -1,12 +1,20 @@
-# Read-only storage slice (M5a)
+# Storage architecture
+
+## M5b write/flush contract foundation
+
+`src/block.rs` now defines an opt-in `WritableBlockDevice` capability alongside the existing read-only `BlockDevice` contract. Checked writes validate sector alignment, range, and transfer bounds before dispatch. A completed write is not necessarily durable; `flush` must make all earlier completed writes durable, and must return `FlushUnsupported` when it cannot provide that guarantee. Host tests exercise validation and device/flush error propagation.
+
+The checked contract and opt-in QEMU probe are block-layer foundations, and the default M5a smoke remains read-only. The separate RWFS implementation is described below; host tests validate format, mount, and replacement against simulated stable media, but no QEMU RWFS reboot smoke or physical-hardware proof exists. A writable filesystem must refuse writable mounting when it cannot establish the flush guarantee; it must not infer durability from a successful write request.
+
+## M5a read-only storage slice
 
 ## Supported QEMU device path
 
 The opt-in `just storage-smoke` workflow configures QEMU `q35` with one transitional `virtio-blk-pci` device (`disable-modern=on`, queue size 8) and an eight-sector raw image attached read-only. OVMF assigns its segment-0 I/O BAR. Rustix selects only the enumerated `1af4:1001` PCI function with mass-storage/SCSI class codes, reads its firmware-assigned I/O BAR without probing or rewriting it, and uses PCI configuration mechanism 1 for the selected function only.
 
-The driver is deliberately narrow: one queue, 3–8 descriptors, one 512-byte sector per polled request, a bounded completion loop, 32-bit DMA addresses, and no optional virtio features. Two contiguous allocator-owned frames hold the legacy split queue; a separate allocator-owned frame holds the request header, data sector, and status. The queue remains protocol-shared until reset. Request data uses the `DmaBuffer` CPU/device handoff. On timeout, the driver requests a device reset and clears PCI bus mastering; it returns tokens only after reset and command-register readback confirm quiescence. If that cannot be confirmed, frames are intentionally leaked rather than reused. `shutdown` performs the same stop-before-reclaim sequence.
+The driver is deliberately narrow: one queue, 3–8 descriptors, one 512-byte sector per polled request, a bounded completion loop, 32-bit DMA addresses, and only the read-only and flush feature bits needed by these probes. Two contiguous allocator-owned frames hold the legacy split queue; a separate allocator-owned frame holds the request header, data sector, and status. The queue remains protocol-shared until reset. Request data uses the `DmaBuffer` CPU/device handoff. On timeout, the driver requests a device reset and clears PCI bus mastering; it returns tokens only after reset and command-register readback confirm quiescence. If that cannot be confirmed, frames are intentionally leaked rather than reused. `shutdown` performs the same stop-before-reclaim sequence.
 
-This is a QEMU test path, not a general PCI authorization policy. Its `IdentityDmaPolicy` assertion is justified only by this configured coherent identity-DMA emulator path. There is no IOMMU setup, isolation from other physical memory, non-coherent cache maintenance, general BAR assignment/probing, capability traversal, writable request support, partition discovery, interrupt-driven block I/O, or physical-hardware validation. A timeout by itself is never treated as proof that DMA has stopped.
+This is a QEMU test path, not a general PCI authorization policy. Its `IdentityDmaPolicy` assertion is justified only by this configured coherent identity-DMA emulator path. There is no IOMMU setup, isolation from other physical memory, non-coherent cache maintenance, general BAR assignment/probing, capability traversal, partition discovery, interrupt-driven block I/O, or physical-hardware validation. The default `storage-smoke` remains read-only. A separate `storage-write-smoke` negotiates only the virtio-blk read-only/flush features it understands and tests one sector write plus flush on its disposable fixture; it is not a writable filesystem or crash-safe transaction test. A timeout by itself is never treated as proof that DMA has stopped.
 
 ## ROFS v1 on-disk format
 
@@ -48,4 +56,84 @@ Inode zero is the root directory: parent zero, name `/`, and no data extent. Oth
 
 Mounting validates geometry, every checksum, reserved bytes, names, parent chains, duplicate siblings, and extents before publishing a filesystem. Reads are synchronous and read-only; errors propagate as `FsError::Io`. Corrupt metadata or device errors fail the mount/read and are not repaired. The format has no timestamps, permissions, links, writes, flush semantics, or crash-recovery protocol.
 
-`scripts/boot.py storage-smoke` deterministically emits the fixture image `target/rustix-rofs-smoke.img`: eight sectors containing `/docs/note`, with 600 bytes whose sector boundary at offset 512 is `a` then `b`. The QEMU probe reads eight bytes at offset 510 and requires `aabbbbbb`; it then submits an unsupported request and verifies device-error reporting, suppresses a queue notification to exercise the bounded timeout/reset path, and confirms allocator frame return. The timeout case validates the driver's bounded recovery path after a deliberate missing notification; it does not simulate an arbitrary physical device hang. Host tests independently cover valid mount/lookup/read, malformed metadata, block I/O failures, and DMA ownership transitions.
+`scripts/boot.py storage-smoke` deterministically emits the fixture image `target/rustix-rofs-smoke.img`: eight sectors containing `/docs/note`, with 600 bytes whose sector boundary at offset 512 is `a` then `b`. The QEMU probe reads eight bytes at offset 510 and requires `aabbbbbb`, verifies that the read-only device rejects writes, then submits an unsupported request and verifies device-error reporting, suppresses a queue notification to exercise the bounded timeout/reset path, and confirms allocator frame return. `storage-write-smoke` attaches the same disposable fixture read-write, writes and flushes sector 7, reads it back in-kernel, then verifies the raw image after QEMU stops. This proves the configured QEMU block write/flush path only; it does not prove filesystem atomicity or reboot recovery. The timeout case validates the driver's bounded recovery path after a deliberate missing notification; it does not simulate an arbitrary physical device hang. Host tests independently cover valid mount/lookup/read, malformed metadata, block I/O failures, and DMA ownership transitions.
+
+## Planned filesystem layout (M5b)
+
+This is a target layout, not a claim that these directories or services exist in the current image. The present ROFS v1 fixture contains only `/docs/note`; the volatile RAM filesystem remains a separate bootstrap/test backend.
+
+| Path | Planned role and constraints |
+|---|---|
+| `/home` | User home directories; `/home/Public/` is planned as a shared sticky directory later. |
+| `/root` | Root user's home directory. |
+| `/etc` | Root-owned configuration; normal users may read permitted files but cannot modify them. |
+| `/usr` | Root-owned system software and shared data; normal users may read and execute permitted files. |
+| `/usr/Apps` | Globally installed `.app` GUI applications. |
+| `/usr/bin` | Globally installed `.bin` command-line tools. |
+| `/usr/sbin` | Reserved for system-administration tools if needed. |
+| `/dev` | Device interfaces; it is not ordinary persistent file storage. |
+| `/proc`, `/sys` | Future virtual interfaces, not ordinary on-disk directories. |
+| `/tmp` | Volatile temporary storage with sticky-directory semantics (mode equivalent to `01777`). |
+| `/var` | Variable system data; contents and persistence policy remain to be defined. |
+| `/run` | Volatile runtime state. |
+| `/mnt`, `/media` | Mount points; actual usage depends on later storage and device policy. |
+| `/boot` | Boot files; placement and update behavior depend on later storage/boot design. |
+
+The layout reserves names and records intended semantics only. Mount construction, directory creation, ownership enforcement, and permission checks remain unimplemented.
+
+### Ownership and permissions
+
+Persistent inode records store a `u32` owner UID, a `u32` primary GID, and mode bits `0o777` plus the directory sticky bit `0o1000`. Setuid/setgid bits and supplementary groups are unsupported in the initial policy; access selects owner, primary-group, or other bits. UID 0 bypasses read/write checks and may execute only when at least one execute bit is set. File creation defaults to `0o666 & !umask`, directory creation to `0o777 & !umask`, and umask is restricted to `0o777`. RWFS create, read, and replace APIs persist and enforce ownership/mode checks. Sticky-directory checks are host-tested in `src/permissions.rs`, but RWFS has no remove/rename operation yet, so sticky semantics are not integrated into filesystem mutations.
+
+### Planned account and system-file policy
+
+`/etc` and `/usr` are root-owned and writable only by root; ordinary users may read permitted configuration and execute permitted programs. Readable account identifiers, home paths, and shell names are separate from a root-only credential file containing password hashes (planned paths: `/etc/passwd` and `/etc/shadow`). `/usr/Apps` reserves globally installed `.app` GUI applications, `/usr/bin` reserves `.bin` command-line tools, and `/usr/sbin` remains reserved for administration tools if needed. This is a policy specification, not an implemented account database or authorization boundary.
+
+### No-space and partial-write contract
+
+The RWFS whole-file create/replace API reserves append-only data sectors and validates the candidate metadata snapshot before writing. If the complete data extent does not fit, it returns `NoSpace` without issuing writes; the prior file and checkpoint remain unchanged. Streaming writes and appends are not implemented yet, so the specified positive-short-count contract for those future APIs is not currently exercised. No operation silently truncates, overwrites unrelated files, or reclaims live data to make room. Host tests cover persistent-device no-space rejection and all-or-nothing replacement recovery on a simulated stable disk.
+
+## M5b bounded writable filesystem (initial implementation)
+
+ROFS v1 remains immutable. `src/rwfs.rs` now provides an opt-in formatted/mounted filesystem with a fixed 64-inode table, directory lookup, create-directory/create-file, permission-checked read, and whole-file replacement. Inode records persist owner UID, primary GID, mode, file size, and extents; create modes apply the requested umask, and read/create/replace operations use the shared permission policy. There is no generic VFS integration, delete/rename, streaming write, or user-facing syscall path.
+
+The metadata snapshot has a 32-byte header followed by 80-byte inode records, capped by the checkpoint layer's 32 KiB limit. Record CRCs, the enclosing root metadata CRC, reserved bytes, UTF-8 component names, parent chains, duplicate siblings, permission modes, and extent bounds/overlap are validated before mount. The root inode is record zero. The initial volume has a monotonic append-only data allocator starting at LBA 130; replaced and orphaned extents are not reclaimed, so the volume eventually returns `NoSpace` rather than reusing data that may still be reachable from a fallback generation.
+
+Whole-file replacement follows this implemented order:
+
+1. Reserve an append-only data extent and validate the candidate metadata before any write. Return `NoSpace` with no writes if the full extent cannot fit.
+2. Write the complete new file contents to the fresh extent and flush them. The active file and its data remain untouched.
+3. Invalidate the inactive root and flush; write and flush the candidate metadata bank; write and flush the next-generation root record.
+4. Publish the new in-memory generation only after the final flush succeeds. After any I/O failure, the handle requires remount before further use.
+
+Host failure-injection tests cut each of the eight one-sector replacement write/flush operations, simulate recovery from the stable disk image, and verify the old or new complete file is selected. Other tests verify persistent UID/mode across remount, permission denial, corruption fallback, I/O error propagation, and no-space behavior. This is not QEMU reboot validation or physical-media power-loss proof. Checksums detect accidental damage; they are not authentication.
+
+### RWFS metadata snapshot v1
+
+The current inode table uses 80-byte records after a 32-byte header. All integers are little-endian and all CRCs use the ROFS v1 reflected IEEE parameters. Header fields are: magic `RWMETA01` (bytes 0–7), version 1 (8–9), inode count 1–64 (10–11), inode record size 80 (12–13), header size 32 (14–15), next free data LBA (16–23), and volume sector count (24–31).
+
+Each inode record stores kind (byte 0: 1 directory, 2 file), component length (1), parent index (2–3), UTF-8 name padded to 32 bytes (4–35), owner UID (36–39), primary GID (40–43), mode (44–45), zero reserved bytes (46–47), data start LBA (48–55), size (56–63), data sectors (64–67), zero reserved bytes (68–75), and CRC-32 of bytes 0–75 (76–79). Directories and empty files have no extent; nonempty file extents are append-only, bounded by the volume, and non-overlapping. Root is inode zero with name `/` and parent zero.
+
+The checkpoint layout reserves root sectors at LBA 0 and 1. Each root points to its own 64-sector metadata bank: slot A begins at LBA 2, slot B at LBA 66, and file-data allocation begins at or after LBA 130. Metadata is capped at 32 KiB.
+
+### Checkpoint root record encoding v1
+
+A committed root sector is little-endian and uses CRC-32 with the same parameters:
+
+| Byte range | Field |
+|---|---|
+| 0–7 | Magic `RUSTIXW1` |
+| 8–9 | Format version (`1`) |
+| 10–11 | Sector size (`512`) |
+| 12–15 | State (`1` = committed) |
+| 16–23 | Generation (`u64`, nonzero) |
+| 24–31 | Metadata-bank LBA (fixed by root slot) |
+| 32–35 | Metadata byte length (`u32`, 1–32768) |
+| 36–39 | Metadata sector count (`u32`, exactly `ceil(length / 512)`) |
+| 40–43 | CRC-32 of exactly the metadata bytes |
+| 44–47 | CRC-32 of bytes 0–43 |
+| 48–511 | Reserved; must be zero |
+
+An all-zero root sector denotes an unused slot. `rwfs` implements this root-record codec, validates metadata-bank checksums and the RWFS inode schema on mount, and writes checkpoint snapshots with the ordering above. A valid root paired with an invalid nonzero root is selected read-only; duplicate generations also disable writes. A corrupt newest metadata snapshot can fall back to a valid older snapshot read-only. No automatic repair is attempted.
+
+The checkpoint layer failure-injects interruption/device errors at each invalidation, metadata-write, and flush boundary; file replacement tests additionally inject failures after the file-data write/flush and each checkpoint operation, then remount from the stable image. This validates old-or-new behavior on the host test device. QEMU reboot recovery, broad persistence integration, data reclamation, and physical-media power-loss behavior remain pending.

@@ -755,28 +755,37 @@ def frame_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the HHDM frame probe.")
 
 
-def storage_smoke_workflow(timeout: int) -> None:
+def storage_smoke_workflow(timeout: int, *, writable: bool = False) -> None:
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     try:
-        build_kernel(("probe-storage",), no_default_features=True)
+        feature = "probe-storage-write" if writable else "probe-storage"
+        build_kernel((feature,), no_default_features=True)
         build_image()
         disk_image = TARGET_DIR / "rustix-rofs-smoke.img"
         build_rofs_image(disk_image)
+        readonly_option = "" if writable else ",readonly=on"
         device_arguments = (
             "-drive",
-            f"file={disk_image},format=raw,if=none,id=rustix-disk,readonly=on",
+            f"file={disk_image},format=raw,if=none,id=rustix-disk{readonly_option}",
             "-device",
             "virtio-blk-pci,drive=rustix-disk,disable-modern=on,queue-size=8",
         )
-        uefi_smoke_test(
-            timeout,
-            (
-                "M5a storage error path passed: unsupported request returned device failure",
-                "M5a storage timeout path passed: reset confirmed before DMA frame reclaim",
-                "M5a storage smoke passed: virtio-blk DMA, ROFS mount, /docs/note lookup/read, device error, timeout reset, and frame reclaim",
-            ),
-            device_arguments,
+        expected = (
+            "M5a storage error path passed: unsupported request returned device failure",
+            "M5a storage timeout path passed: reset confirmed before DMA frame reclaim",
+            "M5a storage smoke passed: virtio-blk DMA, ROFS mount, /docs/note lookup/read, device error, timeout reset, and frame reclaim",
         )
+        if writable:
+            expected += ("M5b storage write/flush probe passed: sector 7 read back after flush",)
+        else:
+            expected += ("M5a storage write protection passed: read-only device rejected writes",)
+        uefi_smoke_test(timeout, expected, device_arguments)
+        if writable:
+            with disk_image.open("rb") as image:
+                image.seek(7 * 512)
+                if image.read(512) != bytes([0x5A]) * 512:
+                    raise BuildError("sector 7 did not persist the expected write")
+            print("M5b write/flush smoke confirmed sector 7 in the image after QEMU stopped.")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
 
@@ -1156,6 +1165,10 @@ def main() -> int:
         "storage-smoke", help="test QEMU virtio-blk DMA and a read-only ROFS mount under OVMF"
     )
     storage_smoke.add_argument("--timeout", type=int, default=40, help="QEMU time limit in seconds")
+    storage_write_smoke = subparsers.add_parser(
+        "storage-write-smoke", help="test QEMU virtio-blk write/flush on a disposable ROFS fixture"
+    )
+    storage_write_smoke.add_argument("--timeout", type=int, default=40, help="QEMU time limit in seconds")
     process_smoke = subparsers.add_parser(
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
@@ -1204,6 +1217,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             storage_smoke_workflow(args.timeout)
+        elif args.command == "storage-write-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            storage_smoke_workflow(args.timeout, writable=True)
         elif args.command == "process-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

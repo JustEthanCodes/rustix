@@ -1,4 +1,4 @@
-//! QEMU-only legacy virtio-blk polling path used by the M5a storage smoke.
+//! QEMU-only legacy virtio-blk polling path used by the storage smokes.
 //!
 //! This driver accepts only the transitional virtio-blk PCI function in segment
 //! zero with a firmware-assigned I/O BAR. It relies on the caller's documented
@@ -10,7 +10,7 @@ use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{fence, Ordering};
 
 use crate::arch::x86_64::io;
-use rustix_kernel::block::{BlockDevice, BlockGeometry, BlockIoError};
+use rustix_kernel::block::{BlockDevice, BlockGeometry, BlockIoError, WritableBlockDevice};
 use rustix_kernel::dma::{DmaBuffer, IdentityDmaPolicy};
 use rustix_kernel::frame::{Frame, FrameAllocator, FRAME_SIZE};
 use rustix_kernel::memory::MemoryMap;
@@ -30,6 +30,11 @@ const AVAILABLE_OFFSET: usize = 128;
 const USED_OFFSET: usize = FRAME_SIZE as usize;
 const REQUEST_DATA_OFFSET: usize = 64;
 const REQUEST_STATUS_OFFSET: usize = REQUEST_DATA_OFFSET + 512;
+const VIRTIO_BLK_F_RO: u32 = 1 << 5;
+const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const POLL_LIMIT: usize = 10_000_000;
 const RESET_POLL_LIMIT: usize = 100_000;
 
@@ -78,6 +83,8 @@ pub struct VirtioBlkDevice {
     last_used_index: u16,
     started: bool,
     stopped: bool,
+    write_protected: bool,
+    flush_supported: bool,
     #[cfg(feature = "probe-storage")]
     test_request_type: Option<u32>,
     #[cfg(feature = "probe-storage")]
@@ -211,6 +218,8 @@ impl VirtioBlkDevice {
             last_used_index: 0,
             started: false,
             stopped: false,
+            write_protected: false,
+            flush_supported: false,
             #[cfg(feature = "probe-storage")]
             test_request_type: None,
             #[cfg(feature = "probe-storage")]
@@ -268,9 +277,14 @@ impl VirtioBlkDevice {
         unsafe { io::write_u8(self.io_base + 0x12, 1) };
         unsafe { io::write_u8(self.io_base + 0x12, 3) };
 
-        // Negotiate no optional features. The driver issues only standard
-        // sector-read requests and does not use indirect descriptors or events.
-        unsafe { io::write_u32(self.io_base + 0x04, 0) };
+        // Accept only the read-only and flush features understood by this
+        // driver. Flush is required by persistent filesystems before they can
+        // claim a completed update is durable.
+        let device_features = unsafe { io::read_u32(self.io_base) };
+        self.write_protected = device_features & VIRTIO_BLK_F_RO != 0;
+        self.flush_supported = device_features & VIRTIO_BLK_F_FLUSH != 0;
+        let accepted_features = device_features & (VIRTIO_BLK_F_RO | VIRTIO_BLK_F_FLUSH);
+        unsafe { io::write_u32(self.io_base + 0x04, accepted_features) };
         unsafe { io::write_u16(self.io_base + 0x0e, 0) };
         let queue_size = unsafe { io::read_u16(self.io_base + 0x0c) };
         if !(3..=VIRTIO_QUEUE_MAX).contains(&queue_size) {
@@ -353,32 +367,30 @@ impl VirtioBlkDevice {
     }
 }
 
-impl BlockDevice for VirtioBlkDevice {
-    fn geometry(&self) -> BlockGeometry {
-        self.geometry
-    }
-
-    unsafe fn read_blocks_unchecked(
+impl VirtioBlkDevice {
+    /// Submit one request through the retained single queue. `&mut self`
+    /// serializes requests; initialization owns and validates the queue/request
+    /// mappings for the device lifetime.
+    fn submit_request(
         &mut self,
+        request_type: u32,
         lba: u64,
-        output: &mut [u8],
+        data_len: usize,
+        device_writes_data: bool,
     ) -> Result<(), BlockIoError> {
         if !self.started || self.stopped {
             return Err(BlockIoError::DeviceFailure);
         }
-        if output.len() != 512 || lba >= self.geometry.block_count() {
+        if lba >= self.geometry.block_count() || (data_len != 0 && data_len != 512) {
             return Err(BlockIoError::OutOfRange);
         }
-
         let request = self.request.as_mut().ok_or(BlockIoError::DeviceFailure)?;
         let request_frame = request.frame().map_err(|_| BlockIoError::DeviceFailure)?;
         let request_address = request_frame.address();
         #[cfg(feature = "probe-storage")]
-        let request_type = self.test_request_type.take().unwrap_or(0);
-        #[cfg(not(feature = "probe-storage"))]
-        let request_type = 0;
+        let request_type = self.test_request_type.take().unwrap_or(request_type);
         unsafe {
-            write_volatile(self.request_virtual.cast::<u32>(), request_type); // IN
+            write_volatile(self.request_virtual.cast::<u32>(), request_type);
             write_volatile(self.request_virtual.add(4).cast::<u32>(), 0);
             write_volatile(self.request_virtual.add(8).cast::<u64>(), lba);
             self.request_virtual
@@ -387,7 +399,8 @@ impl BlockDevice for VirtioBlkDevice {
         }
 
         let queue = self.queue_virtual;
-        let descriptor_table = queue.add(DESCRIPTORS_OFFSET).cast::<Descriptor>();
+        let descriptor_table = unsafe { queue.add(DESCRIPTORS_OFFSET).cast::<Descriptor>() };
+        let status_index = if data_len == 0 { 1 } else { 2 };
         unsafe {
             write_volatile(
                 descriptor_table,
@@ -398,17 +411,19 @@ impl BlockDevice for VirtioBlkDevice {
                     next: 1,
                 },
             );
+            if data_len != 0 {
+                write_volatile(
+                    descriptor_table.add(1),
+                    Descriptor {
+                        address: request_address + REQUEST_DATA_OFFSET as u64,
+                        length: data_len as u32,
+                        flags: 1 | if device_writes_data { 2 } else { 0 },
+                        next: 2,
+                    },
+                );
+            }
             write_volatile(
-                descriptor_table.add(1),
-                Descriptor {
-                    address: request_address + REQUEST_DATA_OFFSET as u64,
-                    length: 512,
-                    flags: 1 | 2,
-                    next: 2,
-                },
-            );
-            write_volatile(
-                descriptor_table.add(2),
+                descriptor_table.add(status_index),
                 Descriptor {
                     address: request_address + REQUEST_STATUS_OFFSET as u64,
                     length: 1,
@@ -470,8 +485,8 @@ impl BlockDevice for VirtioBlkDevice {
         }
         self.last_used_index = expected_index;
         let used_element_id = unsafe { read_volatile(queue.add(USED_OFFSET + 4).cast::<u32>()) };
-        // Completion was observed in the used ring; this device cannot continue
-        // accessing this request's data/status descriptors.
+        // Completion was observed in the used ring; the device cannot continue
+        // accessing this request's descriptors.
         unsafe { lease.complete_after_device_quiesced() };
         if used_element_id != 0 {
             return Err(BlockIoError::DeviceFailure);
@@ -484,6 +499,26 @@ impl BlockDevice for VirtioBlkDevice {
         if status != 0 {
             return Err(BlockIoError::DeviceFailure);
         }
+        Ok(())
+    }
+}
+
+impl BlockDevice for VirtioBlkDevice {
+    fn geometry(&self) -> BlockGeometry {
+        self.geometry
+    }
+
+    unsafe fn read_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        output: &mut [u8],
+    ) -> Result<(), BlockIoError> {
+        if output.len() != 512 {
+            return Err(BlockIoError::OutOfRange);
+        }
+        self.submit_request(VIRTIO_BLK_T_IN, lba, output.len(), true)?;
+        // SAFETY: The successful request completion returned CPU ownership of
+        // this validated allocator-owned frame before the output copy.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 self.request_virtual.add(REQUEST_DATA_OFFSET),
@@ -492,6 +527,50 @@ impl BlockDevice for VirtioBlkDevice {
             )
         };
         Ok(())
+    }
+}
+
+impl WritableBlockDevice for VirtioBlkDevice {
+    fn is_write_protected(&self) -> bool {
+        self.write_protected
+    }
+
+    fn supports_flush(&self) -> bool {
+        self.flush_supported
+    }
+
+    unsafe fn write_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        input: &[u8],
+    ) -> Result<(), BlockIoError> {
+        if self.write_protected {
+            return Err(BlockIoError::WriteProtected);
+        }
+        if input.len() != 512 {
+            return Err(BlockIoError::OutOfRange);
+        }
+        let request = self.request.as_ref().ok_or(BlockIoError::DeviceFailure)?;
+        request.frame().map_err(|_| BlockIoError::DeviceFailure)?;
+        // SAFETY: The request frame is allocator-owned, CPU-owned, and sized for
+        // one sector plus the request/status metadata.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                input.as_ptr(),
+                self.request_virtual.add(REQUEST_DATA_OFFSET),
+                input.len(),
+            )
+        };
+        self.submit_request(VIRTIO_BLK_T_OUT, lba, input.len(), false)
+    }
+
+    fn flush(&mut self) -> Result<(), BlockIoError> {
+        if !self.flush_supported {
+            return Err(BlockIoError::FlushUnsupported);
+        }
+        // A flush request has no data payload and uses the same allocator-owned
+        // request/status frame as ordinary block requests.
+        self.submit_request(VIRTIO_BLK_T_FLUSH, 0, 0, false)
     }
 }
 

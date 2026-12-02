@@ -1,0 +1,1619 @@
+//! Bounded append-only writable filesystem over a checked block device.
+//!
+//! The filesystem persists a small inode table and file data through a two-root
+//! checkpoint. It is not yet connected to the generic VFS and never reclaims data.
+
+use crate::block::{
+    read_blocks_checked, write_blocks_checked, BlockDevice, BlockIoError, WritableBlockDevice,
+};
+use crate::permissions::{
+    allows, creation_mode, Access, Credentials, FileIdentity, FileMode, PermissionError,
+};
+
+pub const RWFS_SECTOR_SIZE: usize = 512;
+pub const RWFS_MAX_INODES: usize = 64;
+const FS_METADATA_MAGIC: &[u8; 8] = b"RWMETA01";
+const FS_METADATA_VERSION: u16 = 1;
+const FS_METADATA_HEADER_BYTES: usize = 32;
+const FS_INODE_RECORD_BYTES: usize = 80;
+pub const RWFS_ROOT_SLOTS: usize = 2;
+pub const RWFS_METADATA_BANK_SECTORS: u64 = 64;
+pub const RWFS_ROOT_A_LBA: u64 = 0;
+pub const RWFS_ROOT_B_LBA: u64 = 1;
+pub const RWFS_METADATA_A_LBA: u64 = 2;
+pub const RWFS_METADATA_B_LBA: u64 = RWFS_METADATA_A_LBA + RWFS_METADATA_BANK_SECTORS;
+pub const RWFS_DATA_START_LBA: u64 = RWFS_METADATA_B_LBA + RWFS_METADATA_BANK_SECTORS;
+pub const RWFS_METADATA_MAX_BYTES: usize = RWFS_METADATA_BANK_SECTORS as usize * RWFS_SECTOR_SIZE;
+
+const ROOT_MAGIC: &[u8; 8] = b"RUSTIXW1";
+const ROOT_VERSION: u16 = 1;
+const ROOT_COMMITTED: u32 = 1;
+const ROOT_CHECKSUM_OFFSET: usize = 44;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckpointError {
+    InvalidSlot,
+    BadMagic,
+    UnsupportedVersion,
+    InvalidRecord,
+    ChecksumMismatch,
+    MetadataTooLarge,
+    OutOfRange,
+    Unformatted,
+    CorruptRoots,
+    InvalidGeometry,
+    BufferTooSmall,
+    MetadataChecksumMismatch,
+    BlockIo(BlockIoError),
+    ReadOnly,
+    NoSpace,
+    GenerationExhausted,
+    StaleCheckpoint,
+    InvalidMetadata,
+    InvalidName,
+    PermissionDenied,
+    NotFound,
+    NotDirectory,
+    IsDirectory,
+    AlreadyExists,
+    InodeTableFull,
+    InvalidMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RwfsNode(usize);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RwfsNodeKind {
+    Directory,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RwfsNodeMetadata {
+    pub kind: RwfsNodeKind,
+    pub size: u64,
+    pub identity: FileIdentity,
+}
+
+#[derive(Clone, Copy)]
+struct RwfsInode {
+    kind: u8,
+    name: [u8; 32],
+    name_len: u8,
+    parent: u16,
+    owner_uid: u32,
+    owner_gid: u32,
+    mode: u16,
+    data_lba: u64,
+    size: u64,
+    data_sectors: u32,
+}
+
+impl RwfsInode {
+    const EMPTY: Self = Self {
+        kind: 0,
+        name: [0; 32],
+        name_len: 0,
+        parent: 0,
+        owner_uid: 0,
+        owner_gid: 0,
+        mode: 0,
+        data_lba: 0,
+        size: 0,
+        data_sectors: 0,
+    };
+
+    fn identity(self) -> Result<FileIdentity, CheckpointError> {
+        let mode = FileMode::new(self.mode).map_err(|_| CheckpointError::InvalidMetadata)?;
+        Ok(FileIdentity {
+            owner_uid: self.owner_uid,
+            owner_gid: self.owner_gid,
+            mode,
+        })
+    }
+
+    fn kind(self) -> Result<RwfsNodeKind, CheckpointError> {
+        match self.kind {
+            1 => Ok(RwfsNodeKind::Directory),
+            2 => Ok(RwfsNodeKind::File),
+            _ => Err(CheckpointError::InvalidMetadata),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RwfsMetadata {
+    inodes: [RwfsInode; RWFS_MAX_INODES],
+    inode_count: usize,
+    next_free_lba: u64,
+    volume_sectors: u64,
+}
+
+impl RwfsMetadata {
+    fn empty(volume_sectors: u64) -> Self {
+        let mut metadata = Self {
+            inodes: [RwfsInode::EMPTY; RWFS_MAX_INODES],
+            inode_count: 1,
+            next_free_lba: RWFS_DATA_START_LBA,
+            volume_sectors,
+        };
+        let mut root_name = [0; 32];
+        root_name[0] = b'/';
+        metadata.inodes[0] = RwfsInode {
+            kind: 1,
+            name: root_name,
+            name_len: 1,
+            parent: 0,
+            owner_uid: 0,
+            owner_gid: 0,
+            mode: 0o755,
+            ..RwfsInode::EMPTY
+        };
+        metadata
+    }
+}
+
+pub struct Rwfs<D> {
+    device: D,
+    checkpoint: CheckpointMount,
+    metadata: RwfsMetadata,
+    stale: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointRecord {
+    slot: usize,
+    generation: u64,
+    metadata_lba: u64,
+    metadata_len: u32,
+    metadata_sectors: u32,
+    metadata_crc: u32,
+}
+
+impl CheckpointRecord {
+    pub const fn slot(self) -> usize {
+        self.slot
+    }
+
+    pub const fn generation(self) -> u64 {
+        self.generation
+    }
+
+    pub const fn metadata_lba(self) -> u64 {
+        self.metadata_lba
+    }
+
+    pub const fn metadata_len(self) -> u32 {
+        self.metadata_len
+    }
+
+    pub const fn metadata_sectors(self) -> u32 {
+        self.metadata_sectors
+    }
+
+    pub const fn metadata_crc(self) -> u32 {
+        self.metadata_crc
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecoverySelection {
+    pub active: CheckpointRecord,
+    /// False when a non-empty root record is invalid or both roots have the
+    /// same generation. A future mount must not permit writes in that state.
+    pub writable: bool,
+}
+
+pub fn encode_root_record(
+    slot: usize,
+    generation: u64,
+    metadata: &[u8],
+    output: &mut [u8; RWFS_SECTOR_SIZE],
+) -> Result<CheckpointRecord, CheckpointError> {
+    if slot >= RWFS_ROOT_SLOTS {
+        return Err(CheckpointError::InvalidSlot);
+    }
+    if generation == 0 || metadata.is_empty() {
+        return Err(CheckpointError::InvalidRecord);
+    }
+    if metadata.len() > RWFS_METADATA_MAX_BYTES {
+        return Err(CheckpointError::MetadataTooLarge);
+    }
+    let sectors = metadata
+        .len()
+        .checked_add(RWFS_SECTOR_SIZE - 1)
+        .ok_or(CheckpointError::MetadataTooLarge)?
+        / RWFS_SECTOR_SIZE;
+    let metadata_lba = metadata_lba_for_slot(slot);
+    let mut record = [0u8; RWFS_SECTOR_SIZE];
+    record[..8].copy_from_slice(ROOT_MAGIC);
+    record[8..10].copy_from_slice(&ROOT_VERSION.to_le_bytes());
+    record[10..12].copy_from_slice(&(RWFS_SECTOR_SIZE as u16).to_le_bytes());
+    record[12..16].copy_from_slice(&ROOT_COMMITTED.to_le_bytes());
+    record[16..24].copy_from_slice(&generation.to_le_bytes());
+    record[24..32].copy_from_slice(&metadata_lba.to_le_bytes());
+    record[32..36].copy_from_slice(&(metadata.len() as u32).to_le_bytes());
+    record[36..40].copy_from_slice(&(sectors as u32).to_le_bytes());
+    let metadata_crc = crc32(metadata);
+    record[40..44].copy_from_slice(&metadata_crc.to_le_bytes());
+    let record_crc = crc32(&record[..ROOT_CHECKSUM_OFFSET]);
+    record[ROOT_CHECKSUM_OFFSET..ROOT_CHECKSUM_OFFSET + 4]
+        .copy_from_slice(&record_crc.to_le_bytes());
+    output.copy_from_slice(&record);
+    Ok(CheckpointRecord {
+        slot,
+        generation,
+        metadata_lba,
+        metadata_len: metadata.len() as u32,
+        metadata_sectors: sectors as u32,
+        metadata_crc,
+    })
+}
+
+pub fn decode_root_record(
+    slot: usize,
+    sector: &[u8; RWFS_SECTOR_SIZE],
+    device_sectors: u64,
+) -> Result<Option<CheckpointRecord>, CheckpointError> {
+    if slot >= RWFS_ROOT_SLOTS {
+        return Err(CheckpointError::InvalidSlot);
+    }
+    if sector.iter().all(|byte| *byte == 0) {
+        return Ok(None);
+    }
+    if &sector[..8] != ROOT_MAGIC {
+        return Err(CheckpointError::BadMagic);
+    }
+    if read_u16(sector, 8) != ROOT_VERSION {
+        return Err(CheckpointError::UnsupportedVersion);
+    }
+    if read_u16(sector, 10) != RWFS_SECTOR_SIZE as u16
+        || read_u32(sector, 12) != ROOT_COMMITTED
+        || sector[48..].iter().any(|byte| *byte != 0)
+    {
+        return Err(CheckpointError::InvalidRecord);
+    }
+    if crc32(&sector[..ROOT_CHECKSUM_OFFSET]) != read_u32(sector, ROOT_CHECKSUM_OFFSET) {
+        return Err(CheckpointError::ChecksumMismatch);
+    }
+    let generation = read_u64(sector, 16);
+    let metadata_lba = read_u64(sector, 24);
+    let metadata_len = read_u32(sector, 32);
+    let metadata_sectors = read_u32(sector, 36);
+    let metadata_crc = read_u32(sector, 40);
+    let expected_sectors = metadata_len
+        .checked_add(RWFS_SECTOR_SIZE as u32 - 1)
+        .ok_or(CheckpointError::InvalidRecord)?
+        / RWFS_SECTOR_SIZE as u32;
+    let metadata_end = metadata_lba
+        .checked_add(u64::from(metadata_sectors))
+        .ok_or(CheckpointError::OutOfRange)?;
+    if generation == 0
+        || metadata_len == 0
+        || metadata_len as usize > RWFS_METADATA_MAX_BYTES
+        || metadata_sectors == 0
+        || metadata_sectors != expected_sectors
+        || metadata_lba != metadata_lba_for_slot(slot)
+        || metadata_end > device_sectors
+    {
+        return Err(CheckpointError::InvalidRecord);
+    }
+    Ok(Some(CheckpointRecord {
+        slot,
+        generation,
+        metadata_lba,
+        metadata_len,
+        metadata_sectors,
+        metadata_crc,
+    }))
+}
+
+pub fn load_checkpoint_metadata<D: BlockDevice>(
+    device: &mut D,
+    record: CheckpointRecord,
+    output: &mut [u8],
+) -> Result<usize, CheckpointError> {
+    let geometry = device.geometry();
+    if geometry.block_size() != RWFS_SECTOR_SIZE as u32 {
+        return Err(CheckpointError::InvalidGeometry);
+    }
+    let metadata_len = record.metadata_len as usize;
+    if output.len() < metadata_len {
+        return Err(CheckpointError::BufferTooSmall);
+    }
+    let mut sector = [0u8; RWFS_SECTOR_SIZE];
+    let mut copied = 0usize;
+    for index in 0..record.metadata_sectors {
+        read_blocks_checked(device, record.metadata_lba + u64::from(index), &mut sector)
+            .map_err(CheckpointError::BlockIo)?;
+        let count = (metadata_len - copied).min(RWFS_SECTOR_SIZE);
+        output[copied..copied + count].copy_from_slice(&sector[..count]);
+        copied += count;
+    }
+    if crc32(&output[..metadata_len]) != record.metadata_crc {
+        return Err(CheckpointError::MetadataChecksumMismatch);
+    }
+    Ok(metadata_len)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckpointMount {
+    active: CheckpointRecord,
+    writable: bool,
+}
+
+impl CheckpointMount {
+    pub const fn generation(self) -> u64 {
+        self.active.generation
+    }
+
+    pub const fn metadata_len(self) -> usize {
+        self.active.metadata_len as usize
+    }
+
+    pub const fn writable(self) -> bool {
+        self.writable
+    }
+}
+
+/// Validate root records and their metadata before exposing a checkpoint.
+/// Corrupt roots force read-only recovery from the other valid root when possible.
+pub fn mount_checkpoint<D: crate::block::WritableBlockDevice>(
+    device: &mut D,
+    metadata_output: &mut [u8],
+) -> Result<CheckpointMount, CheckpointError> {
+    if device.geometry().block_size() != RWFS_SECTOR_SIZE as u32 {
+        return Err(CheckpointError::InvalidGeometry);
+    }
+    let mut root_a_sector = [0u8; RWFS_SECTOR_SIZE];
+    let mut root_b_sector = [0u8; RWFS_SECTOR_SIZE];
+    read_blocks_checked(device, RWFS_ROOT_A_LBA, &mut root_a_sector)
+        .map_err(CheckpointError::BlockIo)?;
+    read_blocks_checked(device, RWFS_ROOT_B_LBA, &mut root_b_sector)
+        .map_err(CheckpointError::BlockIo)?;
+    let root_a = decode_root_record(0, &root_a_sector, device.geometry().block_count());
+    let root_b = decode_root_record(1, &root_b_sector, device.geometry().block_count());
+    let mut selection = select_recovery_root(root_a, root_b)?;
+    if let Err(error) = load_checkpoint_metadata(device, selection.active, metadata_output) {
+        if error != CheckpointError::MetadataChecksumMismatch {
+            return Err(error);
+        }
+        let fallback = if selection.active.slot == 0 {
+            root_b
+        } else {
+            root_a
+        };
+        let Ok(Some(fallback)) = fallback else {
+            return Err(error);
+        };
+        load_checkpoint_metadata(device, fallback, metadata_output)?;
+        selection.active = fallback;
+        selection.writable = false;
+    }
+    Ok(CheckpointMount {
+        active: selection.active,
+        writable: selection.writable && !device.is_write_protected() && device.supports_flush(),
+    })
+}
+
+/// Atomically publish a metadata snapshot using the inactive root slot.
+/// On any I/O error, callers must remount before attempting another write.
+pub fn commit_checkpoint<D: crate::block::WritableBlockDevice>(
+    device: &mut D,
+    current: CheckpointMount,
+    metadata: &[u8],
+) -> Result<CheckpointMount, CheckpointError> {
+    if !current.writable || device.is_write_protected() || !device.supports_flush() {
+        return Err(CheckpointError::ReadOnly);
+    }
+    let geometry = device.geometry();
+    if geometry.block_size() != RWFS_SECTOR_SIZE as u32 {
+        return Err(CheckpointError::InvalidGeometry);
+    }
+    if geometry.block_count() < RWFS_DATA_START_LBA {
+        return Err(CheckpointError::NoSpace);
+    }
+    if metadata.is_empty() || metadata.len() > RWFS_METADATA_MAX_BYTES {
+        return Err(CheckpointError::NoSpace);
+    }
+    let generation = current
+        .active
+        .generation
+        .checked_add(1)
+        .ok_or(CheckpointError::GenerationExhausted)?;
+    let target_slot = 1 - current.active.slot;
+    let target_root_lba = target_slot as u64;
+    let target_metadata_lba = metadata_lba_for_slot(target_slot);
+    let sectors = metadata
+        .len()
+        .checked_add(RWFS_SECTOR_SIZE - 1)
+        .ok_or(CheckpointError::NoSpace)?
+        / RWFS_SECTOR_SIZE;
+    if target_metadata_lba
+        .checked_add(sectors as u64)
+        .is_none_or(|end| end > geometry.block_count())
+    {
+        return Err(CheckpointError::NoSpace);
+    }
+    let mut current_metadata = [0u8; RWFS_METADATA_MAX_BYTES];
+    let latest = mount_checkpoint(device, &mut current_metadata)?;
+    if latest.active != current.active || !latest.writable {
+        return Err(CheckpointError::StaleCheckpoint);
+    }
+    let mut inactive_root = [0u8; RWFS_SECTOR_SIZE];
+
+    write_blocks_checked(device, target_root_lba, &inactive_root)
+        .map_err(CheckpointError::BlockIo)?;
+    device.flush().map_err(CheckpointError::BlockIo)?;
+
+    let mut sector = [0u8; RWFS_SECTOR_SIZE];
+    for index in 0..sectors {
+        sector.fill(0);
+        let start = index * RWFS_SECTOR_SIZE;
+        let end = (start + RWFS_SECTOR_SIZE).min(metadata.len());
+        sector[..end - start].copy_from_slice(&metadata[start..end]);
+        write_blocks_checked(device, target_metadata_lba + index as u64, &sector)
+            .map_err(CheckpointError::BlockIo)?;
+    }
+    device.flush().map_err(CheckpointError::BlockIo)?;
+
+    encode_root_record(target_slot, generation, metadata, &mut inactive_root)?;
+    write_blocks_checked(device, target_root_lba, &inactive_root)
+        .map_err(CheckpointError::BlockIo)?;
+    device.flush().map_err(CheckpointError::BlockIo)?;
+    let active = decode_root_record(target_slot, &inactive_root, device.geometry().block_count())?
+        .ok_or(CheckpointError::InvalidRecord)?;
+    Ok(CheckpointMount {
+        active,
+        writable: true,
+    })
+}
+
+/// Format a blank checkpoint volume with an empty root directory.
+/// This overwrites the root and metadata-bank regions; the caller must choose
+/// the target device intentionally.
+pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, CheckpointError> {
+    let geometry = device.geometry();
+    if geometry.block_size() != RWFS_SECTOR_SIZE as u32 {
+        return Err(CheckpointError::InvalidGeometry);
+    }
+    if geometry.block_count() < RWFS_DATA_START_LBA {
+        return Err(CheckpointError::NoSpace);
+    }
+    if device.is_write_protected() || !device.supports_flush() {
+        return Err(CheckpointError::ReadOnly);
+    }
+
+    let mut root_a = [0; RWFS_SECTOR_SIZE];
+    let mut root_b = [0; RWFS_SECTOR_SIZE];
+    read_blocks_checked(&mut device, RWFS_ROOT_A_LBA, &mut root_a)
+        .map_err(CheckpointError::BlockIo)?;
+    read_blocks_checked(&mut device, RWFS_ROOT_B_LBA, &mut root_b)
+        .map_err(CheckpointError::BlockIo)?;
+    if root_a.iter().any(|byte| *byte != 0) || root_b.iter().any(|byte| *byte != 0) {
+        return Err(CheckpointError::InvalidRecord);
+    }
+
+    let metadata = RwfsMetadata::empty(geometry.block_count());
+    let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+    let metadata_len = encode_fs_metadata(&metadata, &mut encoded)?;
+    let mut sector = [0; RWFS_SECTOR_SIZE];
+    let sectors = metadata_len.div_ceil(RWFS_SECTOR_SIZE);
+    for index in 0..sectors {
+        sector.fill(0);
+        let start = index * RWFS_SECTOR_SIZE;
+        let end = (start + RWFS_SECTOR_SIZE).min(metadata_len);
+        sector[..end - start].copy_from_slice(&encoded[start..end]);
+        write_blocks_checked(&mut device, RWFS_METADATA_A_LBA + index as u64, &sector)
+            .map_err(CheckpointError::BlockIo)?;
+    }
+    device.flush().map_err(CheckpointError::BlockIo)?;
+    let mut root_sector = [0; RWFS_SECTOR_SIZE];
+    let active = encode_root_record(0, 1, &encoded[..metadata_len], &mut root_sector)?;
+    write_blocks_checked(&mut device, RWFS_ROOT_A_LBA, &root_sector)
+        .map_err(CheckpointError::BlockIo)?;
+    device.flush().map_err(CheckpointError::BlockIo)?;
+
+    Ok(Rwfs {
+        device,
+        checkpoint: CheckpointMount {
+            active,
+            writable: true,
+        },
+        metadata,
+        stale: false,
+    })
+}
+
+pub fn mount_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, CheckpointError> {
+    let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+    let checkpoint = mount_checkpoint(&mut device, &mut encoded)?;
+    let metadata = decode_fs_metadata(
+        &encoded[..checkpoint.metadata_len()],
+        device.geometry().block_count(),
+    )?;
+    Ok(Rwfs {
+        device,
+        checkpoint,
+        metadata,
+        stale: false,
+    })
+}
+
+impl<D: WritableBlockDevice> Rwfs<D> {
+    pub const fn root_node(&self) -> RwfsNode {
+        RwfsNode(0)
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.checkpoint.generation()
+    }
+
+    pub const fn writable(&self) -> bool {
+        !self.stale && self.checkpoint.writable()
+    }
+
+    pub fn into_device(self) -> D {
+        self.device
+    }
+
+    pub fn lookup(
+        &self,
+        directory: RwfsNode,
+        name: &str,
+        credentials: Credentials,
+    ) -> Result<RwfsNode, CheckpointError> {
+        self.ensure_fresh()?;
+        let parent = self.inode(directory)?;
+        if parent.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        validate_component(name)?;
+        self.require_access(directory.0, credentials, Access::Execute)?;
+        self.metadata.inodes[..self.metadata.inode_count]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, inode)| {
+                usize::from(inode.parent) == directory.0
+                    && inode.name_len as usize == name.len()
+                    && &inode.name[..name.len()] == name.as_bytes()
+            })
+            .map(|(index, _)| RwfsNode(index))
+            .ok_or(CheckpointError::NotFound)
+    }
+
+    pub fn metadata(&self, node: RwfsNode) -> Result<RwfsNodeMetadata, CheckpointError> {
+        self.ensure_fresh()?;
+        let inode = self.inode(node)?;
+        Ok(RwfsNodeMetadata {
+            kind: inode.kind()?,
+            size: inode.size,
+            identity: inode.identity()?,
+        })
+    }
+
+    pub fn read_file(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+        offset: u64,
+        destination: &mut [u8],
+    ) -> Result<usize, CheckpointError> {
+        self.ensure_fresh()?;
+        let inode = *self.inode(node)?;
+        if inode.kind()? != RwfsNodeKind::File {
+            return Err(CheckpointError::IsDirectory);
+        }
+        self.require_access(node.0, credentials, Access::Read)?;
+        if offset >= inode.size || destination.is_empty() {
+            return Ok(0);
+        }
+        let count = usize::try_from((inode.size - offset).min(destination.len() as u64))
+            .map_err(|_| CheckpointError::InvalidMetadata)?;
+        let mut copied = 0;
+        let mut sector = [0; RWFS_SECTOR_SIZE];
+        while copied < count {
+            let file_offset = offset + copied as u64;
+            let sector_index = file_offset / RWFS_SECTOR_SIZE as u64;
+            let within_sector = (file_offset % RWFS_SECTOR_SIZE as u64) as usize;
+            read_blocks_checked(&mut self.device, inode.data_lba + sector_index, &mut sector)
+                .map_err(CheckpointError::BlockIo)?;
+            let chunk = (RWFS_SECTOR_SIZE - within_sector).min(count - copied);
+            destination[copied..copied + chunk]
+                .copy_from_slice(&sector[within_sector..within_sector + chunk]);
+            copied += chunk;
+        }
+        Ok(copied)
+    }
+
+    pub fn create_directory(
+        &mut self,
+        parent: RwfsNode,
+        name: &str,
+        credentials: Credentials,
+        umask: u16,
+    ) -> Result<RwfsNode, CheckpointError> {
+        self.ensure_writable()?;
+        let mode = creation_mode(true, umask).map_err(map_permission_error)?;
+        let mut candidate = self.metadata;
+        let node = self.prepare_child(&mut candidate, parent, name, credentials, 1, mode.bits())?;
+        self.commit_candidate(candidate, None)?;
+        Ok(node)
+    }
+
+    pub fn create_file(
+        &mut self,
+        parent: RwfsNode,
+        name: &str,
+        credentials: Credentials,
+        umask: u16,
+        contents: &[u8],
+    ) -> Result<RwfsNode, CheckpointError> {
+        self.ensure_writable()?;
+        let mode = creation_mode(false, umask).map_err(map_permission_error)?;
+        let mut candidate = self.metadata;
+        let node = self.prepare_child(&mut candidate, parent, name, credentials, 2, mode.bits())?;
+        self.store_file_contents(&mut candidate, node, contents)?;
+        self.commit_candidate(candidate, Some((node.0, contents)))?;
+        Ok(node)
+    }
+
+    pub fn replace_file(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+        contents: &[u8],
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        let inode = *self.inode(node)?;
+        if inode.kind()? != RwfsNodeKind::File {
+            return Err(CheckpointError::IsDirectory);
+        }
+        self.require_access(node.0, credentials, Access::Write)?;
+        let mut candidate = self.metadata;
+        self.store_file_contents(&mut candidate, node, contents)?;
+        self.commit_candidate(candidate, Some((node.0, contents)))
+    }
+
+    fn prepare_child(
+        &self,
+        candidate: &mut RwfsMetadata,
+        parent: RwfsNode,
+        name: &str,
+        credentials: Credentials,
+        kind: u8,
+        mode: u16,
+    ) -> Result<RwfsNode, CheckpointError> {
+        let parent_inode = self.inode(parent)?;
+        if parent_inode.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        self.require_access(parent.0, credentials, Access::Write)?;
+        self.require_access(parent.0, credentials, Access::Execute)?;
+        validate_component(name)?;
+        if candidate.inodes[..candidate.inode_count]
+            .iter()
+            .any(|inode| {
+                inode.parent as usize == parent.0
+                    && inode.name_len as usize == name.len()
+                    && &inode.name[..name.len()] == name.as_bytes()
+            })
+        {
+            return Err(CheckpointError::AlreadyExists);
+        }
+        if candidate.inode_count == RWFS_MAX_INODES {
+            return Err(CheckpointError::InodeTableFull);
+        }
+        let mut name_bytes = [0; 32];
+        name_bytes[..name.len()].copy_from_slice(name.as_bytes());
+        let index = candidate.inode_count;
+        candidate.inodes[index] = RwfsInode {
+            kind,
+            name: name_bytes,
+            name_len: name.len() as u8,
+            parent: parent.0 as u16,
+            owner_uid: credentials.uid,
+            owner_gid: credentials.primary_gid,
+            mode,
+            ..RwfsInode::EMPTY
+        };
+        candidate.inode_count += 1;
+        Ok(RwfsNode(index))
+    }
+
+    fn store_file_contents(
+        &self,
+        candidate: &mut RwfsMetadata,
+        node: RwfsNode,
+        contents: &[u8],
+    ) -> Result<(), CheckpointError> {
+        let size = u64::try_from(contents.len()).map_err(|_| CheckpointError::NoSpace)?;
+        let sectors = contents
+            .len()
+            .checked_add(RWFS_SECTOR_SIZE - 1)
+            .ok_or(CheckpointError::NoSpace)?
+            / RWFS_SECTOR_SIZE;
+        let sectors_u32 = u32::try_from(sectors).map_err(|_| CheckpointError::NoSpace)?;
+        let start = candidate.next_free_lba;
+        let end = start
+            .checked_add(sectors as u64)
+            .ok_or(CheckpointError::NoSpace)?;
+        if end > self.device.geometry().block_count() {
+            return Err(CheckpointError::NoSpace);
+        }
+        let inode = &mut candidate.inodes[node.0];
+        inode.data_lba = if sectors == 0 { 0 } else { start };
+        inode.size = size;
+        inode.data_sectors = sectors_u32;
+        candidate.next_free_lba = end;
+        Ok(())
+    }
+
+    fn commit_candidate(
+        &mut self,
+        candidate: RwfsMetadata,
+        file_data: Option<(usize, &[u8])>,
+    ) -> Result<(), CheckpointError> {
+        let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+        let metadata_len = encode_fs_metadata(&candidate, &mut encoded)?;
+        if let Some((node, contents)) = file_data {
+            let inode = candidate.inodes[node];
+            let mut sector = [0; RWFS_SECTOR_SIZE];
+            for index in 0..inode.data_sectors as usize {
+                sector.fill(0);
+                let start = index * RWFS_SECTOR_SIZE;
+                let end = (start + RWFS_SECTOR_SIZE).min(contents.len());
+                if start < end {
+                    sector[..end - start].copy_from_slice(&contents[start..end]);
+                }
+                if let Err(error) =
+                    write_blocks_checked(&mut self.device, inode.data_lba + index as u64, &sector)
+                {
+                    self.stale = true;
+                    return Err(CheckpointError::BlockIo(error));
+                }
+            }
+            if let Err(error) = self.device.flush() {
+                self.stale = true;
+                return Err(CheckpointError::BlockIo(error));
+            }
+        }
+        match commit_checkpoint(&mut self.device, self.checkpoint, &encoded[..metadata_len]) {
+            Ok(checkpoint) => {
+                self.checkpoint = checkpoint;
+                self.metadata = candidate;
+                Ok(())
+            }
+            Err(error) => {
+                self.stale = true;
+                Err(error)
+            }
+        }
+    }
+
+    fn inode(&self, node: RwfsNode) -> Result<&RwfsInode, CheckpointError> {
+        self.metadata
+            .inodes
+            .get(node.0)
+            .filter(|_| node.0 < self.metadata.inode_count)
+            .ok_or(CheckpointError::NotFound)
+    }
+
+    fn require_access(
+        &self,
+        node: usize,
+        credentials: Credentials,
+        access: Access,
+    ) -> Result<(), CheckpointError> {
+        let inode = self.metadata.inodes[node];
+        if allows(inode.identity()?, credentials, access) {
+            Ok(())
+        } else {
+            Err(CheckpointError::PermissionDenied)
+        }
+    }
+
+    fn ensure_fresh(&self) -> Result<(), CheckpointError> {
+        if self.stale {
+            Err(CheckpointError::StaleCheckpoint)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn ensure_writable(&self) -> Result<(), CheckpointError> {
+        self.ensure_fresh()?;
+        if self.checkpoint.writable {
+            Ok(())
+        } else {
+            Err(CheckpointError::ReadOnly)
+        }
+    }
+}
+
+fn map_permission_error(error: PermissionError) -> CheckpointError {
+    match error {
+        PermissionError::InvalidMode | PermissionError::InvalidUmask => {
+            CheckpointError::InvalidMode
+        }
+    }
+}
+
+fn encode_fs_metadata(
+    metadata: &RwfsMetadata,
+    output: &mut [u8; RWFS_METADATA_MAX_BYTES],
+) -> Result<usize, CheckpointError> {
+    validate_fs_metadata(metadata)?;
+    let length = FS_METADATA_HEADER_BYTES
+        .checked_add(
+            metadata
+                .inode_count
+                .checked_mul(FS_INODE_RECORD_BYTES)
+                .ok_or(CheckpointError::InvalidMetadata)?,
+        )
+        .ok_or(CheckpointError::InvalidMetadata)?;
+    if length > output.len() {
+        return Err(CheckpointError::MetadataTooLarge);
+    }
+    output.fill(0);
+    output[..8].copy_from_slice(FS_METADATA_MAGIC);
+    output[8..10].copy_from_slice(&FS_METADATA_VERSION.to_le_bytes());
+    output[10..12].copy_from_slice(&(metadata.inode_count as u16).to_le_bytes());
+    output[12..14].copy_from_slice(&(FS_INODE_RECORD_BYTES as u16).to_le_bytes());
+    output[14..16].copy_from_slice(&(FS_METADATA_HEADER_BYTES as u16).to_le_bytes());
+    output[16..24].copy_from_slice(&metadata.next_free_lba.to_le_bytes());
+    output[24..32].copy_from_slice(&metadata.volume_sectors.to_le_bytes());
+    for index in 0..metadata.inode_count {
+        let inode = metadata.inodes[index];
+        let start = FS_METADATA_HEADER_BYTES + index * FS_INODE_RECORD_BYTES;
+        let record = &mut output[start..start + FS_INODE_RECORD_BYTES];
+        record[0] = inode.kind;
+        record[1] = inode.name_len;
+        record[2..4].copy_from_slice(&inode.parent.to_le_bytes());
+        record[4..36].copy_from_slice(&inode.name);
+        record[36..40].copy_from_slice(&inode.owner_uid.to_le_bytes());
+        record[40..44].copy_from_slice(&inode.owner_gid.to_le_bytes());
+        record[44..46].copy_from_slice(&inode.mode.to_le_bytes());
+        record[48..56].copy_from_slice(&inode.data_lba.to_le_bytes());
+        record[56..64].copy_from_slice(&inode.size.to_le_bytes());
+        record[64..68].copy_from_slice(&inode.data_sectors.to_le_bytes());
+        let checksum = crc32(&record[..76]);
+        record[76..80].copy_from_slice(&checksum.to_le_bytes());
+    }
+    Ok(length)
+}
+
+fn decode_fs_metadata(bytes: &[u8], volume_sectors: u64) -> Result<RwfsMetadata, CheckpointError> {
+    if bytes.len() < FS_METADATA_HEADER_BYTES
+        || &bytes[..8] != FS_METADATA_MAGIC
+        || read_u16(bytes, 8) != FS_METADATA_VERSION
+        || read_u16(bytes, 12) as usize != FS_INODE_RECORD_BYTES
+        || read_u16(bytes, 14) as usize != FS_METADATA_HEADER_BYTES
+    {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    let inode_count = read_u16(bytes, 10) as usize;
+    let expected_len = FS_METADATA_HEADER_BYTES
+        .checked_add(
+            inode_count
+                .checked_mul(FS_INODE_RECORD_BYTES)
+                .ok_or(CheckpointError::InvalidMetadata)?,
+        )
+        .ok_or(CheckpointError::InvalidMetadata)?;
+    if !(1..=RWFS_MAX_INODES).contains(&inode_count)
+        || bytes.len() != expected_len
+        || read_u64(bytes, 24) != volume_sectors
+    {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    let mut metadata = RwfsMetadata {
+        inodes: [RwfsInode::EMPTY; RWFS_MAX_INODES],
+        inode_count,
+        next_free_lba: read_u64(bytes, 16),
+        volume_sectors,
+    };
+    for index in 0..inode_count {
+        let start = FS_METADATA_HEADER_BYTES + index * FS_INODE_RECORD_BYTES;
+        let record = &bytes[start..start + FS_INODE_RECORD_BYTES];
+        if record[46..48].iter().any(|byte| *byte != 0)
+            || record[68..76].iter().any(|byte| *byte != 0)
+            || crc32(&record[..76]) != read_u32(record, 76)
+        {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        let mut name = [0; 32];
+        name.copy_from_slice(&record[4..36]);
+        metadata.inodes[index] = RwfsInode {
+            kind: record[0],
+            name,
+            name_len: record[1],
+            parent: read_u16(record, 2),
+            owner_uid: read_u32(record, 36),
+            owner_gid: read_u32(record, 40),
+            mode: read_u16(record, 44),
+            data_lba: read_u64(record, 48),
+            size: read_u64(record, 56),
+            data_sectors: read_u32(record, 64),
+        };
+    }
+    validate_fs_metadata(&metadata)?;
+    Ok(metadata)
+}
+
+fn validate_fs_metadata(metadata: &RwfsMetadata) -> Result<(), CheckpointError> {
+    if !(1..=RWFS_MAX_INODES).contains(&metadata.inode_count)
+        || metadata.volume_sectors < RWFS_DATA_START_LBA
+        || metadata.next_free_lba < RWFS_DATA_START_LBA
+        || metadata.next_free_lba > metadata.volume_sectors
+    {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    let root = metadata.inodes[0];
+    if root.kind != 1
+        || root.name_len != 1
+        || root.name[0] != b'/'
+        || root.name[1..].iter().any(|byte| *byte != 0)
+        || root.parent != 0
+        || root.data_lba != 0
+        || root.size != 0
+        || root.data_sectors != 0
+    {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    root.identity()?;
+
+    let mut highest_extent_end = RWFS_DATA_START_LBA;
+    for index in 1..metadata.inode_count {
+        let inode = metadata.inodes[index];
+        let kind = inode.kind()?;
+        let name_len = inode.name_len as usize;
+        if name_len == 0 || name_len > inode.name.len() {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        validate_component_bytes(&inode.name[..name_len])?;
+        if inode.name[name_len..].iter().any(|byte| *byte != 0)
+            || usize::from(inode.parent) >= metadata.inode_count
+            || metadata.inodes[inode.parent as usize].kind != 1
+        {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        let identity = inode.identity()?;
+        if kind == RwfsNodeKind::File && identity.mode.is_sticky() {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        if kind == RwfsNodeKind::Directory {
+            if inode.data_lba != 0 || inode.size != 0 || inode.data_sectors != 0 {
+                return Err(CheckpointError::InvalidMetadata);
+            }
+        } else {
+            let expected_sectors = inode
+                .size
+                .checked_add(RWFS_SECTOR_SIZE as u64 - 1)
+                .ok_or(CheckpointError::InvalidMetadata)?
+                / RWFS_SECTOR_SIZE as u64;
+            if expected_sectors != u64::from(inode.data_sectors)
+                || (inode.data_sectors == 0) != (inode.data_lba == 0)
+            {
+                return Err(CheckpointError::InvalidMetadata);
+            }
+            if inode.data_sectors != 0 {
+                let end = inode
+                    .data_lba
+                    .checked_add(u64::from(inode.data_sectors))
+                    .ok_or(CheckpointError::InvalidMetadata)?;
+                if inode.data_lba < RWFS_DATA_START_LBA || end > metadata.next_free_lba {
+                    return Err(CheckpointError::InvalidMetadata);
+                }
+                highest_extent_end = highest_extent_end.max(end);
+            }
+        }
+        for other in metadata.inodes[1..index].iter() {
+            if other.parent == inode.parent
+                && other.name_len == inode.name_len
+                && other.name[..name_len] == inode.name[..name_len]
+            {
+                return Err(CheckpointError::InvalidMetadata);
+            }
+            if inode.data_sectors != 0 && other.data_sectors != 0 {
+                let end = inode.data_lba + u64::from(inode.data_sectors);
+                let other_end = other.data_lba + u64::from(other.data_sectors);
+                if inode.data_lba < other_end && other.data_lba < end {
+                    return Err(CheckpointError::InvalidMetadata);
+                }
+            }
+        }
+        let mut ancestor = inode.parent as usize;
+        for _ in 0..metadata.inode_count {
+            if ancestor == 0 {
+                break;
+            }
+            ancestor = metadata.inodes[ancestor].parent as usize;
+        }
+        if ancestor != 0 {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+    }
+    if highest_extent_end > metadata.next_free_lba {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    Ok(())
+}
+
+fn validate_component(name: &str) -> Result<(), CheckpointError> {
+    validate_component_bytes(name.as_bytes())?;
+    if name.is_empty() || name.len() > 32 {
+        return Err(CheckpointError::InvalidName);
+    }
+    Ok(())
+}
+
+fn validate_component_bytes(bytes: &[u8]) -> Result<(), CheckpointError> {
+    let name = core::str::from_utf8(bytes).map_err(|_| CheckpointError::InvalidName)?;
+    if name.is_empty()
+        || name.len() > 32
+        || matches!(name, "." | ".." | "/")
+        || name.bytes().any(|byte| byte == 0 || byte == b'/')
+    {
+        return Err(CheckpointError::InvalidName);
+    }
+    Ok(())
+}
+
+pub fn select_recovery_root(
+    slot_a: Result<Option<CheckpointRecord>, CheckpointError>,
+    slot_b: Result<Option<CheckpointRecord>, CheckpointError>,
+) -> Result<RecoverySelection, CheckpointError> {
+    match (slot_a, slot_b) {
+        (Ok(None), Ok(None)) => Err(CheckpointError::Unformatted),
+        (Ok(Some(active)), Ok(None)) | (Ok(None), Ok(Some(active))) => Ok(RecoverySelection {
+            active,
+            writable: true,
+        }),
+        (Ok(Some(a)), Ok(Some(b))) if a.generation != b.generation => Ok(RecoverySelection {
+            active: if a.generation > b.generation { a } else { b },
+            writable: true,
+        }),
+        (Ok(Some(a)), Ok(Some(_))) => Ok(RecoverySelection {
+            active: a,
+            writable: false,
+        }),
+        (Ok(Some(active)), Err(_)) | (Err(_), Ok(Some(active))) => Ok(RecoverySelection {
+            active,
+            writable: false,
+        }),
+        (Err(_), Err(_)) | (Ok(None), Err(_)) | (Err(_), Ok(None)) => {
+            Err(CheckpointError::CorruptRoots)
+        }
+    }
+}
+
+const fn metadata_lba_for_slot(slot: usize) -> u64 {
+    RWFS_METADATA_A_LBA + slot as u64 * RWFS_METADATA_BANK_SECTORS
+}
+
+fn read_u16(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn read_u32(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+        bytes[offset + 4],
+        bytes[offset + 5],
+        bytes[offset + 6],
+        bytes[offset + 7],
+    ])
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for byte in bytes {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (0u32.wrapping_sub(crc & 1)));
+        }
+    }
+    !crc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEST_DISK_SECTORS: usize = 132;
+
+    struct MemoryDisk {
+        sectors: [[u8; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+        stable: [[u8; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+        write_protected: bool,
+        flush_supported: bool,
+        fail_after: Option<usize>,
+        operations: usize,
+        fail_read_at: Option<u64>,
+    }
+
+    impl BlockDevice for MemoryDisk {
+        fn geometry(&self) -> crate::block::BlockGeometry {
+            crate::block::BlockGeometry::new(
+                RWFS_SECTOR_SIZE as u32,
+                TEST_DISK_SECTORS as u64,
+                RWFS_SECTOR_SIZE as u32,
+            )
+            .unwrap()
+        }
+
+        unsafe fn read_blocks_unchecked(
+            &mut self,
+            lba: u64,
+            output: &mut [u8],
+        ) -> Result<(), BlockIoError> {
+            if self.fail_read_at == Some(lba) {
+                return Err(BlockIoError::DeviceFailure);
+            }
+            let start = lba as usize;
+            for (index, chunk) in output.chunks_exact_mut(RWFS_SECTOR_SIZE).enumerate() {
+                chunk.copy_from_slice(&self.sectors[start + index]);
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::block::WritableBlockDevice for MemoryDisk {
+        fn is_write_protected(&self) -> bool {
+            self.write_protected
+        }
+
+        fn supports_flush(&self) -> bool {
+            self.flush_supported
+        }
+
+        unsafe fn write_blocks_unchecked(
+            &mut self,
+            lba: u64,
+            input: &[u8],
+        ) -> Result<(), BlockIoError> {
+            if self
+                .fail_after
+                .is_some_and(|limit| self.operations >= limit)
+            {
+                return Err(BlockIoError::DeviceFailure);
+            }
+            let start = lba as usize;
+            for (index, chunk) in input.chunks_exact(RWFS_SECTOR_SIZE).enumerate() {
+                self.sectors[start + index].copy_from_slice(chunk);
+            }
+            self.operations += 1;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> Result<(), BlockIoError> {
+            if !self.flush_supported {
+                return Err(BlockIoError::FlushUnsupported);
+            }
+            if self
+                .fail_after
+                .is_some_and(|limit| self.operations >= limit)
+            {
+                return Err(BlockIoError::DeviceFailure);
+            }
+            self.stable = self.sectors;
+            self.operations += 1;
+            Ok(())
+        }
+    }
+
+    fn empty_disk() -> MemoryDisk {
+        MemoryDisk {
+            sectors: [[0; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+            stable: [[0; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+            write_protected: false,
+            flush_supported: true,
+            fail_after: None,
+            operations: 0,
+            fail_read_at: None,
+        }
+    }
+
+    fn disk_with_metadata(metadata: &[u8]) -> MemoryDisk {
+        let mut disk = empty_disk();
+        encode_root_record(0, 1, metadata, &mut disk.sectors[0]).unwrap();
+        for (index, chunk) in metadata.chunks(RWFS_SECTOR_SIZE).enumerate() {
+            disk.sectors[2 + index][..chunk.len()].copy_from_slice(chunk);
+        }
+        disk.stable = disk.sectors;
+        disk
+    }
+
+    fn record(slot: usize, generation: u64, metadata: &[u8]) -> CheckpointRecord {
+        let mut bytes = [0; RWFS_SECTOR_SIZE];
+        encode_root_record(slot, generation, metadata, &mut bytes).unwrap()
+    }
+
+    #[test]
+    fn encodes_and_decodes_bounded_root_records() {
+        let metadata = [0x5a; 513];
+        let mut sector = [0; RWFS_SECTOR_SIZE];
+        let encoded = encode_root_record(1, 7, &metadata, &mut sector).unwrap();
+        assert_eq!(encoded.metadata_lba(), RWFS_METADATA_B_LBA);
+        assert_eq!(encoded.metadata_sectors(), 2);
+        assert_eq!(decode_root_record(1, &sector, 130).unwrap(), Some(encoded));
+        assert_eq!(
+            decode_root_record(0, &sector, 130),
+            Err(CheckpointError::InvalidRecord)
+        );
+    }
+
+    #[test]
+    fn loads_and_checksums_metadata_snapshot_before_exposing_it() {
+        let metadata = [0x3c; 513];
+        let checkpoint = record(0, 1, &metadata);
+        let mut disk = MemoryDisk {
+            sectors: [[0; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+            stable: [[0; RWFS_SECTOR_SIZE]; TEST_DISK_SECTORS],
+            write_protected: false,
+            flush_supported: true,
+            fail_after: None,
+            operations: 0,
+            fail_read_at: None,
+        };
+        disk.sectors[2].copy_from_slice(&metadata[..RWFS_SECTOR_SIZE]);
+        disk.sectors[3][0] = metadata[RWFS_SECTOR_SIZE];
+        encode_root_record(0, 1, &metadata, &mut disk.sectors[0]).unwrap();
+
+        let mut output = [0; 513];
+        assert_eq!(
+            load_checkpoint_metadata(&mut disk, checkpoint, &mut output),
+            Ok(metadata.len())
+        );
+        assert_eq!(output, metadata);
+        let mounted = mount_checkpoint(&mut disk, &mut output).unwrap();
+        assert_eq!(mounted.generation(), 1);
+        assert!(mounted.writable());
+        disk.sectors[1][0] = 1;
+        let recovered = mount_checkpoint(&mut disk, &mut output).unwrap();
+        assert_eq!(recovered.generation(), 1);
+        assert!(!recovered.writable());
+        disk.sectors[1] = [0; RWFS_SECTOR_SIZE];
+        assert_eq!(
+            load_checkpoint_metadata(&mut disk, checkpoint, &mut [0; 512]),
+            Err(CheckpointError::BufferTooSmall)
+        );
+        disk.sectors[3][0] ^= 1;
+        assert_eq!(
+            load_checkpoint_metadata(&mut disk, checkpoint, &mut output),
+            Err(CheckpointError::MetadataChecksumMismatch)
+        );
+    }
+
+    #[test]
+    fn rejects_bad_checksum_reserved_bytes_and_out_of_range_metadata() {
+        let metadata = [0x33; 512];
+        let mut sector = [0; RWFS_SECTOR_SIZE];
+        encode_root_record(0, 1, &metadata, &mut sector).unwrap();
+        sector[40] ^= 1;
+        assert_eq!(
+            decode_root_record(0, &sector, 130),
+            Err(CheckpointError::ChecksumMismatch)
+        );
+        encode_root_record(0, 1, &metadata, &mut sector).unwrap();
+        sector[100] = 1;
+        let checksum = crc32(&sector[..ROOT_CHECKSUM_OFFSET]);
+        sector[ROOT_CHECKSUM_OFFSET..ROOT_CHECKSUM_OFFSET + 4]
+            .copy_from_slice(&checksum.to_le_bytes());
+        assert_eq!(
+            decode_root_record(0, &sector, 130),
+            Err(CheckpointError::InvalidRecord)
+        );
+        encode_root_record(0, 1, &metadata, &mut sector).unwrap();
+        assert_eq!(
+            decode_root_record(0, &sector, 2),
+            Err(CheckpointError::InvalidRecord)
+        );
+    }
+
+    #[test]
+    fn rejects_empty_oversized_and_invalid_generation_inputs() {
+        let mut sector = [0; RWFS_SECTOR_SIZE];
+        assert_eq!(
+            encode_root_record(0, 1, &[], &mut sector),
+            Err(CheckpointError::InvalidRecord)
+        );
+        assert_eq!(
+            encode_root_record(0, 0, &[1], &mut sector),
+            Err(CheckpointError::InvalidRecord)
+        );
+        assert_eq!(
+            encode_root_record(0, 1, &[0; RWFS_METADATA_MAX_BYTES + 1], &mut sector),
+            Err(CheckpointError::MetadataTooLarge)
+        );
+        assert_eq!(
+            encode_root_record(2, 1, &[1], &mut sector),
+            Err(CheckpointError::InvalidSlot)
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_persistent_inode_records_without_panicking() {
+        let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
+        let mut child_name = [0; 32];
+        child_name[0] = b'x';
+        metadata.inodes[1] = RwfsInode {
+            kind: 1,
+            name: child_name,
+            name_len: 1,
+            parent: 0,
+            owner_uid: 0,
+            owner_gid: 0,
+            mode: 0o755,
+            ..RwfsInode::EMPTY
+        };
+        metadata.inode_count = 2;
+        let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+        let length = encode_fs_metadata(&metadata, &mut encoded).unwrap();
+        let record_start = FS_METADATA_HEADER_BYTES + FS_INODE_RECORD_BYTES;
+        encoded[record_start + 1] = u8::MAX;
+        let checksum = crc32(&encoded[record_start..record_start + 76]);
+        encoded[record_start + 76..record_start + 80].copy_from_slice(&checksum.to_le_bytes());
+        assert!(matches!(
+            decode_fs_metadata(&encoded[..length], TEST_DISK_SECTORS as u64),
+            Err(CheckpointError::InvalidMetadata)
+        ));
+    }
+
+    #[test]
+    fn file_replacement_survives_every_injected_write_and_flush_cut() {
+        let root_credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        for cut_after in 0..=8 {
+            let mut filesystem = format_rwfs(empty_disk()).unwrap();
+            filesystem
+                .create_file(
+                    filesystem.root_node(),
+                    "shadow",
+                    root_credentials,
+                    0o077,
+                    b"old credentials",
+                )
+                .unwrap();
+            filesystem.device.operations = 0;
+            filesystem.device.fail_after = Some(cut_after);
+            let node = filesystem
+                .lookup(filesystem.root_node(), "shadow", root_credentials)
+                .unwrap();
+            let result = filesystem.replace_file(node, root_credentials, b"new credentials");
+            if cut_after < 8 {
+                assert!(result.is_err(), "cut after operation {cut_after}");
+                assert!(!filesystem.writable());
+                assert_eq!(
+                    filesystem.lookup(filesystem.root_node(), "shadow", root_credentials),
+                    Err(CheckpointError::StaleCheckpoint)
+                );
+            } else {
+                result.unwrap();
+            }
+
+            let mut disk = filesystem.into_device();
+            disk.sectors = disk.stable;
+            disk.fail_after = None;
+            disk.operations = 0;
+            let mut recovered = mount_rwfs(disk).unwrap();
+            let node = recovered
+                .lookup(recovered.root_node(), "shadow", root_credentials)
+                .unwrap();
+            let mut contents = [0; 32];
+            let read = recovered
+                .read_file(node, root_credentials, 0, &mut contents)
+                .unwrap();
+            let expected = if cut_after < 8 {
+                b"old credentials".as_slice()
+            } else {
+                b"new credentials".as_slice()
+            };
+            assert_eq!(
+                &contents[..read],
+                expected,
+                "cut after operation {cut_after}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_space_exhaustion_does_not_issue_any_writes() {
+        let root_credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let filesystem = format_rwfs(empty_disk()).unwrap();
+        let mut disk = filesystem.into_device();
+        disk.operations = 0;
+        let before = disk.sectors;
+        let mut filesystem = mount_rwfs(disk).unwrap();
+        let too_large =
+            [0x5a; (TEST_DISK_SECTORS - RWFS_DATA_START_LBA as usize + 1) * RWFS_SECTOR_SIZE];
+        assert_eq!(
+            filesystem.create_file(
+                filesystem.root_node(),
+                "too-large",
+                root_credentials,
+                0,
+                &too_large,
+            ),
+            Err(CheckpointError::NoSpace)
+        );
+        let disk = filesystem.into_device();
+        assert_eq!(disk.operations, 0);
+        assert_eq!(disk.sectors, before);
+    }
+
+    #[test]
+    fn formats_replaces_reads_and_remounts_permissioned_files() {
+        let root_credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let user_credentials = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let etc = filesystem
+            .create_directory(filesystem.root_node(), "etc", root_credentials, 0o022)
+            .unwrap();
+        let shadow = filesystem
+            .create_file(
+                etc,
+                "shadow",
+                root_credentials,
+                0o077,
+                b"old credential data",
+            )
+            .unwrap();
+        let before = filesystem.metadata(shadow).unwrap();
+        assert_eq!(before.identity.owner_uid, 0);
+        assert_eq!(before.identity.mode.bits(), 0o600);
+        assert_eq!(
+            filesystem.read_file(shadow, user_credentials, 0, &mut [0; 8]),
+            Err(CheckpointError::PermissionDenied)
+        );
+
+        filesystem
+            .replace_file(shadow, root_credentials, b"new credential data")
+            .unwrap();
+        let mut disk = filesystem.into_device();
+        disk.sectors = disk.stable;
+        let mut filesystem = mount_rwfs(disk).unwrap();
+        let etc = filesystem
+            .lookup(filesystem.root_node(), "etc", root_credentials)
+            .unwrap();
+        let shadow = filesystem.lookup(etc, "shadow", root_credentials).unwrap();
+        let persisted = filesystem.metadata(shadow).unwrap();
+        assert_eq!(persisted.identity.owner_uid, 0);
+        assert_eq!(persisted.identity.mode.bits(), 0o600);
+        assert_eq!(
+            filesystem.read_file(shadow, user_credentials, 0, &mut [0; 8]),
+            Err(CheckpointError::PermissionDenied)
+        );
+        let mut contents = [0; 32];
+        let read = filesystem
+            .read_file(shadow, root_credentials, 0, &mut contents)
+            .unwrap();
+        assert_eq!(&contents[..read], b"new credential data");
+        assert_eq!(filesystem.generation(), 4);
+    }
+
+    #[test]
+    fn mount_falls_back_read_only_on_metadata_corruption_and_propagates_io_errors() {
+        let old_metadata = b"previous snapshot";
+        let new_metadata = b"current snapshot";
+        let mut disk = disk_with_metadata(old_metadata);
+        encode_root_record(1, 2, new_metadata, &mut disk.sectors[1]).unwrap();
+        disk.sectors[RWFS_METADATA_B_LBA as usize][..new_metadata.len()]
+            .copy_from_slice(new_metadata);
+        disk.sectors[RWFS_METADATA_B_LBA as usize][0] ^= 1;
+        disk.stable = disk.sectors;
+
+        let mut output = [0; RWFS_METADATA_MAX_BYTES];
+        let recovered = mount_checkpoint(&mut disk, &mut output).unwrap();
+        assert_eq!(recovered.generation(), 1);
+        assert!(!recovered.writable());
+        assert_eq!(&output[..old_metadata.len()], old_metadata);
+        assert_eq!(disk.operations, 0);
+
+        let mut corrupt_only_root = disk_with_metadata(new_metadata);
+        corrupt_only_root.sectors[RWFS_METADATA_A_LBA as usize][0] ^= 1;
+        assert_eq!(
+            mount_checkpoint(&mut corrupt_only_root, &mut output),
+            Err(CheckpointError::MetadataChecksumMismatch)
+        );
+        assert_eq!(corrupt_only_root.operations, 0);
+
+        disk.fail_read_at = Some(RWFS_METADATA_B_LBA);
+        assert_eq!(
+            mount_checkpoint(&mut disk, &mut output),
+            Err(CheckpointError::BlockIo(BlockIoError::DeviceFailure))
+        );
+    }
+
+    #[test]
+    fn metadata_commit_recovers_old_or_new_snapshot_at_each_io_boundary() {
+        let old_metadata = [0x11; 7];
+        let new_metadata = [0x22; 513];
+        for cut_after in 0..=7 {
+            let mut disk = disk_with_metadata(&old_metadata);
+            disk.fail_after = Some(cut_after);
+            let mut initial_metadata = [0; RWFS_METADATA_MAX_BYTES];
+            let mounted = mount_checkpoint(&mut disk, &mut initial_metadata).unwrap();
+            let result = commit_checkpoint(&mut disk, mounted, &new_metadata);
+            if cut_after < 7 {
+                assert!(result.is_err(), "cut after operation {cut_after}");
+            } else {
+                assert_eq!(result.unwrap().generation(), 2);
+            }
+
+            disk.sectors = disk.stable;
+            disk.fail_after = None;
+            disk.operations = 0;
+            let mut recovered_metadata = [0; RWFS_METADATA_MAX_BYTES];
+            let recovered = mount_checkpoint(&mut disk, &mut recovered_metadata).unwrap();
+            if cut_after < 7 {
+                assert_eq!(recovered.generation(), 1);
+                assert_eq!(&recovered_metadata[..old_metadata.len()], &old_metadata);
+            } else {
+                assert_eq!(recovered.generation(), 2);
+                assert_eq!(&recovered_metadata[..new_metadata.len()], &new_metadata);
+            }
+        }
+    }
+
+    #[test]
+    fn no_space_is_reported_before_any_checkpoint_write() {
+        let mut disk = disk_with_metadata(b"old");
+        let mut metadata = [0; RWFS_METADATA_MAX_BYTES];
+        let mounted = mount_checkpoint(&mut disk, &mut metadata).unwrap();
+        let too_large = [0; RWFS_METADATA_MAX_BYTES + 1];
+        assert_eq!(
+            commit_checkpoint(&mut disk, mounted, &too_large),
+            Err(CheckpointError::NoSpace)
+        );
+        assert_eq!(disk.operations, 0);
+        assert_eq!(disk.sectors, disk.stable);
+    }
+
+    #[test]
+    fn selects_newest_valid_root_and_disables_writes_on_corruption() {
+        let a = record(0, 3, b"old");
+        let b = record(1, 4, b"new");
+        let newest = select_recovery_root(Ok(Some(a)), Ok(Some(b))).unwrap();
+        assert_eq!(newest.active, b);
+        assert!(newest.writable);
+
+        let fallback =
+            select_recovery_root(Ok(Some(a)), Err(CheckpointError::ChecksumMismatch)).unwrap();
+        assert_eq!(fallback.active, a);
+        assert!(!fallback.writable);
+        assert_eq!(
+            select_recovery_root(Ok(None), Ok(None)),
+            Err(CheckpointError::Unformatted)
+        );
+        assert_eq!(
+            select_recovery_root(Err(CheckpointError::BadMagic), Ok(None)),
+            Err(CheckpointError::CorruptRoots)
+        );
+    }
+}

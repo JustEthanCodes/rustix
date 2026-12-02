@@ -52,6 +52,10 @@ frame-smoke:
 storage-smoke:
     python3 scripts/boot.py storage-smoke
 
+# Exercise opt-in virtio-blk writes and flush on a disposable image, then restore the default image.
+storage-write-smoke:
+    python3 scripts/boot.py storage-write-smoke
+
 # Run bundled init in Ring 3 and verify syscalls, nested spawn, reuse, exec, and teardown in QEMU.
 process-smoke:
     python3 scripts/boot.py process-smoke
