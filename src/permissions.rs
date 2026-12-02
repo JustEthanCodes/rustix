@@ -1,7 +1,7 @@
-//! Allocation-free POSIX-like permission policy for planned Rustix filesystems.
+//! Allocation-free POSIX-like permission policy used by RWFS and planned VFS layers.
 //!
-//! This policy is host-testable but is not yet attached to persistent inode
-//! metadata or the VFS. Supplementary groups and setuid/setgid are unsupported.
+//! Persistent RWFS inodes use this policy for access checks and sticky-directory
+//! mutations. Supplementary groups and setuid/setgid are unsupported.
 
 const RWX_MASK: u16 = 0o777;
 const STICKY_BIT: u16 = 0o1000;

@@ -7,13 +7,14 @@ use crate::block::{
     read_blocks_checked, write_blocks_checked, BlockDevice, BlockIoError, WritableBlockDevice,
 };
 use crate::permissions::{
-    allows, creation_mode, Access, Credentials, FileIdentity, FileMode, PermissionError,
+    allows, creation_mode, may_remove, Access, Credentials, FileIdentity, FileMode, PermissionError,
 };
 
 pub const RWFS_SECTOR_SIZE: usize = 512;
 pub const RWFS_MAX_INODES: usize = 64;
 const FS_METADATA_MAGIC: &[u8; 8] = b"RWMETA01";
-const FS_METADATA_VERSION: u16 = 1;
+const FS_METADATA_VERSION: u16 = 2;
+const FS_METADATA_VERSION_INITIAL: u16 = 1;
 const FS_METADATA_HEADER_BYTES: usize = 32;
 const FS_INODE_RECORD_BYTES: usize = 80;
 pub const RWFS_ROOT_SLOTS: usize = 2;
@@ -56,6 +57,9 @@ pub enum CheckpointError {
     NotDirectory,
     IsDirectory,
     AlreadyExists,
+    DirectoryNotEmpty,
+    IsRoot,
+    RenameCycle,
     InodeTableFull,
     InvalidMode,
 }
@@ -119,6 +123,19 @@ impl RwfsInode {
             2 => Ok(RwfsNodeKind::File),
             _ => Err(CheckpointError::InvalidMetadata),
         }
+    }
+
+    fn is_empty(self) -> bool {
+        self.kind == 0
+            && self.name.iter().all(|byte| *byte == 0)
+            && self.name_len == 0
+            && self.parent == 0
+            && self.owner_uid == 0
+            && self.owner_gid == 0
+            && self.mode == 0
+            && self.data_lba == 0
+            && self.size == 0
+            && self.data_sectors == 0
     }
 }
 
@@ -576,7 +593,8 @@ impl<D: WritableBlockDevice> Rwfs<D> {
             .enumerate()
             .skip(1)
             .find(|(_, inode)| {
-                usize::from(inode.parent) == directory.0
+                inode.kind != 0
+                    && usize::from(inode.parent) == directory.0
                     && inode.name_len as usize == name.len()
                     && &inode.name[..name.len()] == name.as_bytes()
             })
@@ -592,6 +610,36 @@ impl<D: WritableBlockDevice> Rwfs<D> {
             size: inode.size,
             identity: inode.identity()?,
         })
+    }
+
+    pub fn check_access(
+        &self,
+        node: RwfsNode,
+        credentials: Credentials,
+        access: Access,
+    ) -> Result<(), CheckpointError> {
+        self.ensure_fresh()?;
+        self.inode(node)?;
+        self.require_access(node.0, credentials, access)
+    }
+
+    pub fn set_mode(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+        mode: FileMode,
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        let inode = *self.inode(node)?;
+        if credentials.uid != 0 && credentials.uid != inode.owner_uid {
+            return Err(CheckpointError::PermissionDenied);
+        }
+        if inode.kind()? == RwfsNodeKind::File && mode.is_sticky() {
+            return Err(CheckpointError::InvalidMode);
+        }
+        let mut candidate = self.metadata;
+        candidate.inodes[node.0].mode = mode.bits();
+        self.commit_candidate(candidate, None)
     }
 
     pub fn read_file(
@@ -677,6 +725,116 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         self.commit_candidate(candidate, Some((node.0, contents)))
     }
 
+    pub fn remove(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        if node.0 == 0 {
+            return Err(CheckpointError::IsRoot);
+        }
+        let inode = *self.inode(node)?;
+        let parent = self.inode(RwfsNode(usize::from(inode.parent)))?;
+        if parent.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        if !may_remove(parent.identity()?, inode.identity()?, credentials) {
+            return Err(CheckpointError::PermissionDenied);
+        }
+        if inode.kind()? == RwfsNodeKind::Directory
+            && self.metadata.inodes[1..self.metadata.inode_count]
+                .iter()
+                .any(|child| child.kind != 0 && usize::from(child.parent) == node.0)
+        {
+            return Err(CheckpointError::DirectoryNotEmpty);
+        }
+        let mut candidate = self.metadata;
+        candidate.inodes[node.0] = RwfsInode::EMPTY;
+        self.commit_candidate(candidate, None)
+    }
+
+    pub fn rename(
+        &mut self,
+        node: RwfsNode,
+        new_parent: RwfsNode,
+        new_name: &str,
+        credentials: Credentials,
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        if node.0 == 0 {
+            return Err(CheckpointError::IsRoot);
+        }
+        validate_component(new_name)?;
+        let inode = *self.inode(node)?;
+        let source_parent = self.inode(RwfsNode(usize::from(inode.parent)))?;
+        if source_parent.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::InvalidMetadata);
+        }
+        if !may_remove(source_parent.identity()?, inode.identity()?, credentials) {
+            return Err(CheckpointError::PermissionDenied);
+        }
+        if self.inode(new_parent)?.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        self.require_access(new_parent.0, credentials, Access::Write)?;
+        self.require_access(new_parent.0, credentials, Access::Execute)?;
+
+        if inode.parent as usize == new_parent.0
+            && inode.name_len as usize == new_name.len()
+            && &inode.name[..new_name.len()] == new_name.as_bytes()
+        {
+            return Ok(());
+        }
+        if self.metadata.inodes[1..self.metadata.inode_count]
+            .iter()
+            .enumerate()
+            .any(|(index, other)| {
+                index + 1 != node.0
+                    && other.kind != 0
+                    && usize::from(other.parent) == new_parent.0
+                    && other.name_len as usize == new_name.len()
+                    && &other.name[..new_name.len()] == new_name.as_bytes()
+            })
+        {
+            return Err(CheckpointError::AlreadyExists);
+        }
+        if inode.kind()? == RwfsNodeKind::Directory
+            && self.is_descendant_or_self(node.0, new_parent.0)?
+        {
+            return Err(CheckpointError::RenameCycle);
+        }
+
+        let mut candidate = self.metadata;
+        let moved = &mut candidate.inodes[node.0];
+        moved.parent = new_parent.0 as u16;
+        moved.name = [0; 32];
+        moved.name[..new_name.len()].copy_from_slice(new_name.as_bytes());
+        moved.name_len = new_name.len() as u8;
+        self.commit_candidate(candidate, None)
+    }
+
+    fn is_descendant_or_self(
+        &self,
+        ancestor: usize,
+        mut node: usize,
+    ) -> Result<bool, CheckpointError> {
+        for _ in 0..=self.metadata.inode_count {
+            if node == ancestor {
+                return Ok(true);
+            }
+            if node == 0 {
+                return Ok(false);
+            }
+            let inode = self.inode(RwfsNode(node))?;
+            if inode.kind()? != RwfsNodeKind::Directory {
+                return Err(CheckpointError::InvalidMetadata);
+            }
+            node = usize::from(inode.parent);
+        }
+        Err(CheckpointError::InvalidMetadata)
+    }
+
     fn prepare_child(
         &self,
         candidate: &mut RwfsMetadata,
@@ -696,7 +854,8 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         if candidate.inodes[..candidate.inode_count]
             .iter()
             .any(|inode| {
-                inode.parent as usize == parent.0
+                inode.kind != 0
+                    && inode.parent as usize == parent.0
                     && inode.name_len as usize == name.len()
                     && &inode.name[..name.len()] == name.as_bytes()
             })
@@ -797,7 +956,7 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         self.metadata
             .inodes
             .get(node.0)
-            .filter(|_| node.0 < self.metadata.inode_count)
+            .filter(|inode| node.0 < self.metadata.inode_count && inode.kind != 0)
             .ok_or(CheckpointError::NotFound)
     }
 
@@ -845,7 +1004,7 @@ fn encode_fs_metadata(
     metadata: &RwfsMetadata,
     output: &mut [u8; RWFS_METADATA_MAX_BYTES],
 ) -> Result<usize, CheckpointError> {
-    validate_fs_metadata(metadata)?;
+    validate_fs_metadata(metadata, true)?;
     let length = FS_METADATA_HEADER_BYTES
         .checked_add(
             metadata
@@ -886,9 +1045,11 @@ fn encode_fs_metadata(
 }
 
 fn decode_fs_metadata(bytes: &[u8], volume_sectors: u64) -> Result<RwfsMetadata, CheckpointError> {
-    if bytes.len() < FS_METADATA_HEADER_BYTES
-        || &bytes[..8] != FS_METADATA_MAGIC
-        || read_u16(bytes, 8) != FS_METADATA_VERSION
+    if bytes.len() < FS_METADATA_HEADER_BYTES || &bytes[..8] != FS_METADATA_MAGIC {
+        return Err(CheckpointError::InvalidMetadata);
+    }
+    let version = read_u16(bytes, 8);
+    if !(FS_METADATA_VERSION_INITIAL..=FS_METADATA_VERSION).contains(&version)
         || read_u16(bytes, 12) as usize != FS_INODE_RECORD_BYTES
         || read_u16(bytes, 14) as usize != FS_METADATA_HEADER_BYTES
     {
@@ -938,11 +1099,14 @@ fn decode_fs_metadata(bytes: &[u8], volume_sectors: u64) -> Result<RwfsMetadata,
             data_sectors: read_u32(record, 64),
         };
     }
-    validate_fs_metadata(&metadata)?;
+    validate_fs_metadata(&metadata, version >= FS_METADATA_VERSION)?;
     Ok(metadata)
 }
 
-fn validate_fs_metadata(metadata: &RwfsMetadata) -> Result<(), CheckpointError> {
+fn validate_fs_metadata(
+    metadata: &RwfsMetadata,
+    allow_tombstones: bool,
+) -> Result<(), CheckpointError> {
     if !(1..=RWFS_MAX_INODES).contains(&metadata.inode_count)
         || metadata.volume_sectors < RWFS_DATA_START_LBA
         || metadata.next_free_lba < RWFS_DATA_START_LBA
@@ -967,6 +1131,12 @@ fn validate_fs_metadata(metadata: &RwfsMetadata) -> Result<(), CheckpointError> 
     let mut highest_extent_end = RWFS_DATA_START_LBA;
     for index in 1..metadata.inode_count {
         let inode = metadata.inodes[index];
+        if inode.kind == 0 {
+            if !allow_tombstones || !inode.is_empty() {
+                return Err(CheckpointError::InvalidMetadata);
+            }
+            continue;
+        }
         let kind = inode.kind()?;
         let name_len = inode.name_len as usize;
         if name_len == 0 || name_len > inode.name.len() {
@@ -1009,7 +1179,10 @@ fn validate_fs_metadata(metadata: &RwfsMetadata) -> Result<(), CheckpointError> 
                 highest_extent_end = highest_extent_end.max(end);
             }
         }
-        for other in metadata.inodes[1..index].iter() {
+        for other in metadata.inodes[1..index]
+            .iter()
+            .filter(|other| other.kind != 0)
+        {
             if other.parent == inode.parent
                 && other.name_len == inode.name_len
                 && other.name[..name_len] == inode.name[..name_len]
@@ -1347,6 +1520,25 @@ mod tests {
     }
 
     #[test]
+    fn metadata_v2_accepts_v1_images_but_v1_rejects_tombstones() {
+        let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
+        let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+        let length = encode_fs_metadata(&metadata, &mut encoded).unwrap();
+        encoded[8..10].copy_from_slice(&FS_METADATA_VERSION_INITIAL.to_le_bytes());
+        let decoded = decode_fs_metadata(&encoded[..length], TEST_DISK_SECTORS as u64).unwrap();
+        assert_eq!(decoded.inode_count, 1);
+        assert_eq!(decoded.inodes[0].kind, 1);
+
+        metadata.inode_count = 2;
+        let length = encode_fs_metadata(&metadata, &mut encoded).unwrap();
+        encoded[8..10].copy_from_slice(&FS_METADATA_VERSION_INITIAL.to_le_bytes());
+        assert!(matches!(
+            decode_fs_metadata(&encoded[..length], TEST_DISK_SECTORS as u64),
+            Err(CheckpointError::InvalidMetadata)
+        ));
+    }
+
+    #[test]
     fn rejects_malformed_persistent_inode_records_without_panicking() {
         let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
         let mut child_name = [0; 32];
@@ -1515,6 +1707,225 @@ mod tests {
             .unwrap();
         assert_eq!(&contents[..read], b"new credential data");
         assert_eq!(filesystem.generation(), 4);
+    }
+
+    #[test]
+    fn rwfs_sticky_mutations_enforce_owners_and_persist_without_reusing_nodes() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let alice = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let bob = Credentials {
+            uid: 2000,
+            primary_gid: 2000,
+        };
+        let mallory = Credentials {
+            uid: 3000,
+            primary_gid: 3000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let tmp = filesystem
+            .create_directory(filesystem.root_node(), "tmp", root, 0)
+            .unwrap();
+        filesystem
+            .set_mode(tmp, root, FileMode::new(0o1777).unwrap())
+            .unwrap();
+        let alice_file = filesystem.create_file(tmp, "alice", alice, 0, b"").unwrap();
+        let bob_file = filesystem.create_file(tmp, "bob", bob, 0, b"").unwrap();
+
+        assert_eq!(
+            filesystem.remove(bob_file, mallory),
+            Err(CheckpointError::PermissionDenied)
+        );
+        assert_eq!(
+            filesystem.rename(bob_file, tmp, "stolen", mallory),
+            Err(CheckpointError::PermissionDenied)
+        );
+        assert_eq!(
+            filesystem.set_mode(tmp, bob, FileMode::new(0o700).unwrap()),
+            Err(CheckpointError::PermissionDenied)
+        );
+        assert_eq!(
+            filesystem.set_mode(bob_file, bob, FileMode::new(0o1000).unwrap()),
+            Err(CheckpointError::InvalidMode)
+        );
+
+        filesystem.rename(bob_file, tmp, "renamed", bob).unwrap();
+        assert_eq!(
+            filesystem.lookup(tmp, "bob", root),
+            Err(CheckpointError::NotFound)
+        );
+        assert_eq!(filesystem.lookup(tmp, "renamed", root), Ok(bob_file));
+        assert_eq!(
+            filesystem.remove(alice_file, bob),
+            Err(CheckpointError::PermissionDenied)
+        );
+        filesystem.remove(alice_file, alice).unwrap();
+        assert_eq!(
+            filesystem.metadata(alice_file),
+            Err(CheckpointError::NotFound)
+        );
+
+        let disk = filesystem.into_device();
+        let mut filesystem = mount_rwfs(disk).unwrap();
+        let tmp = filesystem
+            .lookup(filesystem.root_node(), "tmp", root)
+            .unwrap();
+        assert_eq!(
+            filesystem.metadata(tmp).unwrap().identity.mode.bits(),
+            0o1777
+        );
+        let renamed = filesystem.lookup(tmp, "renamed", mallory).unwrap();
+        assert_eq!(
+            filesystem.metadata(renamed).unwrap().identity.owner_uid,
+            bob.uid
+        );
+        assert_eq!(filesystem.remove(renamed, root), Ok(()));
+        assert_eq!(
+            filesystem.remove(renamed, bob),
+            Err(CheckpointError::NotFound)
+        );
+        let replacement = filesystem
+            .create_file(tmp, "renamed", bob, 0, b"new")
+            .unwrap();
+        assert_ne!(replacement, renamed);
+        assert_eq!(filesystem.metadata(renamed), Err(CheckpointError::NotFound));
+        assert_eq!(filesystem.lookup(tmp, "renamed", root), Ok(replacement));
+    }
+
+    #[test]
+    fn rwfs_mutations_require_directory_access_and_sticky_directory_owner_can_remove() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let alice = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let bob = Credentials {
+            uid: 2000,
+            primary_gid: 2000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root_directory = filesystem.root_node();
+        filesystem
+            .set_mode(root_directory, root, FileMode::new(0o777).unwrap())
+            .unwrap();
+        let public = filesystem
+            .create_directory(root_directory, "public", alice, 0)
+            .unwrap();
+        filesystem
+            .set_mode(root_directory, root, FileMode::new(0o755).unwrap())
+            .unwrap();
+        filesystem
+            .set_mode(public, alice, FileMode::new(0o1777).unwrap())
+            .unwrap();
+        let bob_file = filesystem
+            .create_file(public, "bob-file", bob, 0, b"")
+            .unwrap();
+        let executable = filesystem
+            .create_file(public, "tool", alice, 0, b"")
+            .unwrap();
+        filesystem
+            .set_mode(executable, alice, FileMode::new(0o750).unwrap())
+            .unwrap();
+        assert_eq!(
+            filesystem.check_access(executable, alice, Access::Execute),
+            Ok(())
+        );
+        assert_eq!(
+            filesystem.check_access(
+                executable,
+                Credentials {
+                    uid: 3000,
+                    primary_gid: alice.primary_gid,
+                },
+                Access::Execute,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            filesystem.check_access(executable, bob, Access::Execute),
+            Err(CheckpointError::PermissionDenied)
+        );
+        filesystem.remove(bob_file, alice).unwrap();
+        assert_eq!(
+            filesystem.metadata(bob_file),
+            Err(CheckpointError::NotFound)
+        );
+
+        let protected = filesystem
+            .create_directory(root_directory, "protected", root, 0o022)
+            .unwrap();
+        let protected_file = filesystem
+            .create_file(protected, "file", root, 0o077, b"")
+            .unwrap();
+        assert_eq!(
+            filesystem.remove(protected_file, bob),
+            Err(CheckpointError::PermissionDenied)
+        );
+        assert_eq!(
+            filesystem.rename(protected_file, public, "moved", bob),
+            Err(CheckpointError::PermissionDenied)
+        );
+    }
+
+    #[test]
+    fn rwfs_removal_requires_empty_directories_and_rename_prevents_cycles() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let parent = filesystem
+            .create_directory(filesystem.root_node(), "parent", root, 0o022)
+            .unwrap();
+        let child = filesystem
+            .create_directory(parent, "child", root, 0o022)
+            .unwrap();
+        let file = filesystem
+            .create_file(child, "file", root, 0o077, b"x")
+            .unwrap();
+
+        assert_eq!(
+            filesystem.remove(filesystem.root_node(), root),
+            Err(CheckpointError::IsRoot)
+        );
+        assert_eq!(
+            filesystem.rename(filesystem.root_node(), parent, "root", root),
+            Err(CheckpointError::IsRoot)
+        );
+        assert_eq!(
+            filesystem.remove(child, root),
+            Err(CheckpointError::DirectoryNotEmpty)
+        );
+        assert_eq!(
+            filesystem.rename(parent, child, "parent", root),
+            Err(CheckpointError::RenameCycle)
+        );
+        assert_eq!(
+            filesystem.rename(parent, file, "parent", root),
+            Err(CheckpointError::NotDirectory)
+        );
+
+        filesystem.remove(file, root).unwrap();
+        filesystem.remove(child, root).unwrap();
+        filesystem
+            .rename(parent, filesystem.root_node(), "moved", root)
+            .unwrap();
+        assert_eq!(
+            filesystem.lookup(filesystem.root_node(), "moved", root),
+            Ok(parent)
+        );
+        assert_eq!(
+            filesystem.lookup(parent, "child", root),
+            Err(CheckpointError::NotFound)
+        );
     }
 
     #[test]

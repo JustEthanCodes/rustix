@@ -197,6 +197,15 @@ def build_rofs_image(path: Path) -> None:
     print(f"Created deterministic read-only ROFS fixture: {path.relative_to(ROOT)}")
 
 
+def build_rwfs_image(path: Path) -> None:
+    """Create a blank disposable volume for the two-boot RWFS persistence smoke."""
+    sector_size = 512
+    sector_count = 2048
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(sector_size * sector_count))
+    print(f"Created blank {sector_count}-sector RWFS fixture: {path.relative_to(ROOT)}")
+
+
 def build_image() -> None:
     if not KERNEL.is_file():
         raise BuildError("kernel ELF not found; run 'just build' first")
@@ -806,6 +815,64 @@ def storage_smoke_workflow(timeout: int, *, writable: bool = False) -> None:
     print("Restored the default release kernel and ISO after the storage smoke.")
 
 
+def rwfs_storage_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-rwfs-smoke.img"
+    expected_contents = b"new credential data"
+    try:
+        build_rwfs_image(disk_image)
+        device_arguments = (
+            "-drive",
+            f"file={disk_image},format=raw,if=none,id=rustix-disk",
+            "-device",
+            "virtio-blk-pci,drive=rustix-disk,disable-modern=on,queue-size=8",
+        )
+        build_kernel(("probe-storage-rwfs-prepare",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS prepare passed: committed /etc/shadow generation 4",),
+            device_arguments,
+        )
+
+        with disk_image.open("rb") as image:
+            image.seek(0)
+            if image.read(8) != b"RUSTIXW1":
+                raise BuildError("the first RWFS boot did not persist a committed root record")
+
+        build_kernel(("probe-storage-rwfs-verify",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS reboot/remount verified: /etc/shadow generation 4",),
+            device_arguments,
+        )
+        with disk_image.open("rb") as image:
+            image.seek(131 * 512)
+            expected_sector = expected_contents + bytes(512 - len(expected_contents))
+            if image.read(512) != expected_sector:
+                raise BuildError("the replaced /etc/shadow data extent did not persist after reboot")
+        print("M5b RWFS QEMU two-boot remount and raw-image persistence checks passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        build_kernel()
+        build_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"RWFS storage smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"RWFS storage smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the RWFS smoke.")
+
+
 def process_smoke_workflow(timeout: int) -> None:
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     try:
@@ -1169,6 +1236,10 @@ def main() -> int:
         "storage-write-smoke", help="test QEMU virtio-blk write/flush on a disposable ROFS fixture"
     )
     storage_write_smoke.add_argument("--timeout", type=int, default=40, help="QEMU time limit in seconds")
+    storage_rwfs_smoke = subparsers.add_parser(
+        "storage-rwfs-smoke", help="test RWFS replacement across two OVMF boots on one disposable disk"
+    )
+    storage_rwfs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
     process_smoke = subparsers.add_parser(
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
@@ -1221,6 +1292,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             storage_smoke_workflow(args.timeout, writable=True)
+        elif args.command == "storage-rwfs-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            rwfs_storage_smoke_workflow(args.timeout)
         elif args.command == "process-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

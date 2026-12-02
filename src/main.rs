@@ -96,6 +96,12 @@ compile_error!("opt-in QEMU diagnostic features are mutually exclusive");
 ))]
 compile_error!("the storage probe must run as an isolated no-default-features image");
 
+#[cfg(all(
+    feature = "probe-storage-rwfs-prepare",
+    feature = "probe-storage-rwfs-verify"
+))]
+compile_error!("RWFS prepare and verify probes must run as separate kernel images");
+
 mod arch;
 mod boot;
 mod kernel_threads;
@@ -4596,7 +4602,196 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     Ok(())
 }
 
-#[cfg(feature = "probe-storage")]
+#[cfg(any(
+    feature = "probe-storage-rwfs-prepare",
+    feature = "probe-storage-rwfs-verify"
+))]
+fn probe_storage_device(
+    pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
+    memory_map: &rustix_kernel::memory::MemoryMap,
+    hhdm_offset: u64,
+    physical_address_bits: Option<u8>,
+    virtual_address_bits: u8,
+    allocator: &mut rustix_kernel::frame::FrameAllocator,
+) {
+    use rustix_kernel::permissions::Credentials;
+    #[cfg(feature = "probe-storage-rwfs-prepare")]
+    use rustix_kernel::rwfs::format_rwfs;
+    #[cfg(feature = "probe-storage-rwfs-verify")]
+    use rustix_kernel::rwfs::mount_rwfs;
+
+    let device = pci_inventory.and_then(|inventory| {
+        inventory.devices().copied().find(|device| {
+            device.vendor_id == 0x1af4
+                && device.device_id == 0x1001
+                && device.class_code == 0x01
+                && device.subclass == 0x00
+        })
+    });
+    let Some(device) = device else {
+        kprintln!("RWFS storage probe failed: transitional virtio-blk PCI function not discovered");
+        halt_forever();
+    };
+    let Some(physical_address_bits) = physical_address_bits else {
+        kprintln!("RWFS storage probe failed: physical-address width unavailable");
+        halt_forever();
+    };
+
+    // SAFETY: The opt-in RWFS smoke uses q35, transitional virtio-blk with
+    // modern mode disabled, coherent identity DMA, and a disposable raw image.
+    let driver = match unsafe {
+        arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
+            device,
+            memory_map,
+            hhdm_offset,
+            physical_address_bits,
+            virtual_address_bits,
+            allocator,
+        )
+    } {
+        Ok(driver) => driver,
+        Err(error) => {
+            kprintln!(
+                "RWFS storage probe failed to initialize virtio-blk: {:?}",
+                error
+            );
+            halt_forever();
+        }
+    };
+    let root_credentials = Credentials {
+        uid: 0,
+        primary_gid: 0,
+    };
+
+    #[cfg(feature = "probe-storage-rwfs-prepare")]
+    {
+        let mut filesystem = match format_rwfs(driver) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                kprintln!("RWFS prepare probe failed to format volume: {:?}", error);
+                halt_forever();
+            }
+        };
+        let etc = match filesystem.create_directory(
+            filesystem.root_node(),
+            "etc",
+            root_credentials,
+            0o022,
+        ) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!("RWFS prepare probe failed to create /etc: {:?}", error);
+                halt_forever();
+            }
+        };
+        let shadow = match filesystem.create_file(
+            etc,
+            "shadow",
+            root_credentials,
+            0o077,
+            b"old credential data",
+        ) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!(
+                    "RWFS prepare probe failed to create /etc/shadow: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        if let Err(error) =
+            filesystem.replace_file(shadow, root_credentials, b"new credential data")
+        {
+            kprintln!(
+                "RWFS prepare probe failed to replace /etc/shadow: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        let driver = filesystem.into_device();
+        if let Err(error) = driver.shutdown(allocator) {
+            kprintln!(
+                "RWFS prepare probe could not stop/reclaim virtio-blk DMA: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        kprintln!("M5b RWFS prepare passed: committed /etc/shadow generation 4");
+    }
+
+    #[cfg(feature = "probe-storage-rwfs-verify")]
+    {
+        let mut filesystem = match mount_rwfs(driver) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                kprintln!("RWFS verify probe failed to remount volume: {:?}", error);
+                halt_forever();
+            }
+        };
+        let etc = match filesystem.lookup(filesystem.root_node(), "etc", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!("RWFS verify probe failed to look up /etc: {:?}", error);
+                halt_forever();
+            }
+        };
+        let shadow = match filesystem.lookup(etc, "shadow", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!(
+                    "RWFS verify probe failed to look up /etc/shadow: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        let metadata = match filesystem.metadata(shadow) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                kprintln!(
+                    "RWFS verify probe failed to read inode metadata: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        if metadata.identity.owner_uid != 0 || metadata.identity.mode.bits() != 0o600 {
+            kprintln!("RWFS verify probe found unexpected /etc/shadow ownership or mode");
+            halt_forever();
+        }
+        let expected = b"new credential data";
+        let mut actual = [0; 32];
+        let read = match filesystem.read_file(shadow, root_credentials, 0, &mut actual) {
+            Ok(read) => read,
+            Err(error) => {
+                kprintln!("RWFS verify probe failed to read /etc/shadow: {:?}", error);
+                halt_forever();
+            }
+        };
+        if &actual[..read] != expected || filesystem.generation() != 4 {
+            kprintln!("RWFS verify probe found incorrect persisted contents or generation");
+            halt_forever();
+        }
+        let driver = filesystem.into_device();
+        if let Err(error) = driver.shutdown(allocator) {
+            kprintln!(
+                "RWFS verify probe could not stop/reclaim virtio-blk DMA: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        kprintln!("M5b RWFS reboot/remount verified: /etc/shadow generation 4");
+    }
+}
+
+#[cfg(all(
+    feature = "probe-storage",
+    not(any(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-verify"
+    ))
+))]
 fn probe_storage_device(
     pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
     memory_map: &rustix_kernel::memory::MemoryMap,

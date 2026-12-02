@@ -56,6 +56,10 @@ storage-smoke:
 storage-write-smoke:
     python3 scripts/boot.py storage-write-smoke
 
+# Verify RWFS file replacement across two OVMF boots of the same disposable disk.
+storage-rwfs-smoke:
+    python3 scripts/boot.py storage-rwfs-smoke
+
 # Run bundled init in Ring 3 and verify syscalls, nested spawn, reuse, exec, and teardown in QEMU.
 process-smoke:
     python3 scripts/boot.py process-smoke
