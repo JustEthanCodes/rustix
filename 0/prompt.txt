@@ -1,0 +1,29 @@
+is Pulumi a good fit for this project (note: it has intergration with entire)
+
+---
+
+what about RWX
+
+---
+
+look it up rwx.com
+
+---
+
+how is the free tier
+
+---
+
+ok. i have enabled rwx on entire, now set it up in the repo
+
+---
+
+can you be quick please
+
+---
+
+finish up now and commit
+
+---
+
+and push

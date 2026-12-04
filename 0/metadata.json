@@ -1,0 +1,41 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M90SYXFB8T0BBM03C3Y37VV0",
+  "session_id": "frequent-ease",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-04T15:15:03.736951235Z",
+  "branch": "dev",
+  "checkpoints_count": 3,
+  "files_touched": [
+    ".rwx/ci.yml",
+    "docs/development/building.md"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "eb9d0caab776",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 717741,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1310592,
+    "output_tokens": 15976,
+    "api_call_count": 39
+  },
+  "redaction": {
+    "replacements": 20,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 20,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 3
+  }
+}
