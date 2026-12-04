@@ -662,7 +662,7 @@ impl RamFs {
         let motd = self.create_file_path(ROOT_NODE, "/etc/motd")?;
         self.write_file(
             motd,
-            b"Welcome to Rustix. Files in this early shell are volatile RAM files.\n",
+            b"Welcome to Rustix. Standard paths and commands use volatile RAM. Use `pfs` for persistent disk files (QEMU run only).\n",
         )?;
         Ok(user_home)
     }

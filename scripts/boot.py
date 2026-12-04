@@ -198,12 +198,22 @@ def build_rofs_image(path: Path) -> None:
 
 
 def build_rwfs_image(path: Path) -> None:
-    """Create a blank disposable volume for the two-boot RWFS persistence smoke."""
+    """Create a new blank volume; callers must never use this on an existing disk."""
     sector_size = 512
     sector_count = 2048
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(sector_size * sector_count))
-    print(f"Created blank {sector_count}-sector RWFS fixture: {path.relative_to(ROOT)}")
+    with path.open("xb") as image:
+        image.write(bytes(sector_size * sector_count))
+    print(f"Created new blank {sector_count}-sector RWFS image: {path.relative_to(ROOT)}")
+
+
+def rwfs_device_arguments(path: Path) -> tuple[str, ...]:
+    return (
+        "-drive",
+        f"file={path},format=raw,if=none,id=rustix-disk",
+        "-device",
+        "virtio-blk-pci,drive=rustix-disk,disable-modern=on,queue-size=8",
+    )
 
 
 def build_image() -> None:
@@ -352,7 +362,7 @@ def smoke_test(
         "kernel HHDM aliases validated: text/rodata R/NX, data RW/NX, PAT preserved",
         "page-table transition passed:",
         "kernel heap probe passed: bootstrap exhaustion, frame-backed growth, reuse",
-        "crabshell: ready (volatile RAM filesystem)",
+        "crabshell: ready (",
         "root@rustix:/home/rustix# ",
     ) + additional_expected
     missing = [marker for marker in expected if marker not in output]
@@ -425,6 +435,118 @@ def uefi_smoke_test(
             device_arguments=device_arguments,
             uefi=True,
         )
+
+
+def acpi_power_smoke_test(timeout: int, operation: str) -> None:
+    if operation not in ("shutdown", "reboot"):
+        raise BuildError(f"unsupported ACPI power operation: {operation}")
+    qemu = require_tool("qemu-system-x86_64")
+    if not ISO_PATH.is_file():
+        raise BuildError("boot image not found; run 'just image' first")
+
+    firmware, variables_template = find_ovmf_firmware()
+    serial_log = TARGET_DIR / f"rustix-acpi-{operation}-serial.log"
+    serial_log.parent.mkdir(parents=True, exist_ok=True)
+    serial_log.unlink(missing_ok=True)
+    serial_path = serial_log.as_posix()
+    if "," in serial_path:
+        raise BuildError("serial log path must not contain ',': " + serial_path)
+
+    command = [
+        qemu,
+        "-machine",
+        "q35",
+        "-m",
+        "256M",
+        "-cdrom",
+        str(ISO_PATH),
+        "-boot",
+        "d",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-serial",
+        "file:" + serial_path,
+        "-no-reboot",
+    ]
+
+    def run_qemu(firmware_arguments: tuple[str, ...]) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.run(
+            [*command, *firmware_arguments], cwd=ROOT, timeout=timeout, check=False
+        )
+
+    try:
+        if variables_template is None:
+            result = run_qemu(("-bios", str(firmware)))
+        else:
+            TARGET_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="ovmf-acpi-", dir=TARGET_DIR) as temporary_directory:
+                variables_copy = Path(temporary_directory) / "OVMF_VARS.fd"
+                shutil.copyfile(variables_template, variables_copy)
+                result = run_qemu(
+                    (
+                        "-drive",
+                        f"if=pflash,format=raw,readonly=on,file={firmware}",
+                        "-drive",
+                        f"if=pflash,format=raw,file={variables_copy}",
+                    )
+                )
+    except subprocess.TimeoutExpired as error:
+        output = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
+        raise BuildError(
+            f"QEMU did not exit after the ACPI {operation} request within {timeout}s.\n"
+            f"Serial output:\n{output or '<empty>'}"
+        ) from error
+
+    output = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
+    if result.returncode != 0:
+        raise BuildError(
+            f"QEMU exited with status {result.returncode} during the ACPI {operation} smoke.\n"
+            f"Serial output:\n{output or '<empty>'}"
+        )
+
+    expected = (
+        "Rustix kernel: x86_64 Rust bootstrap",
+        "ACPI power controls validated:",
+        f"ACPI {operation} probe: requesting",
+    )
+    missing = [marker for marker in expected if marker not in output]
+    if missing:
+        raise BuildError(
+            f"QEMU exited without completing the ACPI {operation} path; missing serial markers: "
+            + ", ".join(repr(marker) for marker in missing)
+            + f"\nSerial output:\n{output or '<empty>'}"
+        )
+    print(f"QEMU ACPI {operation} smoke passed; the guest transition exited QEMU.")
+    print(f"Captured serial log: {serial_log.relative_to(ROOT)}")
+
+
+def acpi_power_smoke_workflow(timeout: int, operation: str) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    try:
+        build_kernel((f"probe-acpi-{operation}",), no_default_features=True)
+        build_image()
+        acpi_power_smoke_test(timeout, operation)
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        build_kernel()
+        build_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"ACPI {operation} smoke failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"ACPI {operation} smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print(f"Restored the default release kernel and ISO after the ACPI {operation} smoke.")
 
 
 def input_smoke_test(timeout: int) -> None:
@@ -820,13 +942,9 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
     disk_image = TARGET_DIR / "rustix-rwfs-smoke.img"
     expected_contents = b"new credential data"
     try:
+        disk_image.unlink(missing_ok=True)
         build_rwfs_image(disk_image)
-        device_arguments = (
-            "-drive",
-            f"file={disk_image},format=raw,if=none,id=rustix-disk",
-            "-device",
-            "virtio-blk-pci,drive=rustix-disk,disable-modern=on,queue-size=8",
-        )
+        device_arguments = rwfs_device_arguments(disk_image)
         build_kernel(("probe-storage-rwfs-prepare",), no_default_features=True)
         build_image()
         uefi_smoke_test(
@@ -871,6 +989,223 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
             f"RWFS storage smoke failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after the RWFS smoke.")
+
+
+def run_qemu_persistent_shell(
+    disk_image: Path,
+    firmware: Path,
+    variables_template: Path | None,
+    commands: tuple[tuple[str, str], ...],
+    timeout: int,
+) -> str:
+    if not ISO_PATH.is_file():
+        raise BuildError("boot image not found for the persistent shell smoke")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+
+    command = [
+        require_tool("qemu-system-x86_64"),
+        "-machine",
+        "q35",
+        "-m",
+        "256M",
+        "-cdrom",
+        str(ISO_PATH),
+        "-boot",
+        "d",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-chardev",
+        f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
+        "-serial",
+        "chardev:serial0",
+        "-no-reboot",
+        "-no-shutdown",
+        *rwfs_device_arguments(disk_image),
+    ]
+
+    def run_with_firmware(arguments: tuple[str, ...]) -> str:
+        process = subprocess.Popen(
+            [*command, *arguments], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        connection: socket.socket | None = None
+        output = bytearray()
+        search_offset = 0
+        try:
+            connect_deadline = time.monotonic() + timeout
+            while time.monotonic() < connect_deadline:
+                if process.poll() is not None:
+                    raise BuildError(f"QEMU exited before opening its serial socket ({process.returncode})")
+                try:
+                    connection = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            if connection is None:
+                raise BuildError(f"QEMU serial socket was not available within {timeout}s")
+            connection.settimeout(0.1)
+
+            def wait_for(marker: str) -> None:
+                nonlocal search_offset
+                deadline = time.monotonic() + timeout
+                encoded = marker.encode("ascii")
+                match = output.find(encoded, search_offset)
+                while match < 0 and time.monotonic() < deadline:
+                    if process.poll() is not None:
+                        raise BuildError(
+                            f"QEMU exited while waiting for {marker!r} ({process.returncode})"
+                        )
+                    try:
+                        chunk = connection.recv(4096)
+                    except TimeoutError:
+                        continue
+                    if not chunk:
+                        time.sleep(0.05)
+                        continue
+                    output.extend(chunk)
+                    match = output.find(encoded, search_offset)
+                if match < 0:
+                    raise BuildError(
+                        f"QEMU serial output missed {marker!r}:\n{output.decode('latin-1')}"
+                    )
+                search_offset = match + len(encoded)
+
+            wait_for("root@rustix:/home/rustix# ")
+            decoded = output.decode("latin-1")
+            for marker in (
+                "persistent RWFS mounted: generation",
+                "crabshell: ready (standard paths are volatile RAM; pfs uses persistent RWFS)",
+            ):
+                if marker not in decoded:
+                    raise BuildError(f"normal boot missed {marker!r}:\n{decoded}")
+            for line, expected in commands:
+                connection.sendall(line.encode("ascii") + b"\r")
+                wait_for(expected)
+                wait_for("root@rustix:/home/rustix# ")
+            return output.decode("latin-1")
+        finally:
+            if connection is not None:
+                connection.close()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+
+    if variables_template is None:
+        return run_with_firmware(("-bios", str(firmware)))
+    TARGET_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ovmf-rwfs-shell-", dir=TARGET_DIR) as directory:
+        variables_copy = Path(directory) / "OVMF_VARS.fd"
+        shutil.copyfile(variables_template, variables_copy)
+        return run_with_firmware(
+            (
+                "-drive",
+                f"if=pflash,format=raw,readonly=on,file={firmware}",
+                "-drive",
+                f"if=pflash,format=raw,file={variables_copy}",
+            )
+        )
+
+
+def rwfs_boot_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-rwfs-boot-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+
+        build_kernel(("qemu-storage",))
+        build_image()
+        firmware, variables_template = find_ovmf_firmware()
+        first_boot = run_qemu_persistent_shell(
+            disk_image,
+            firmware,
+            variables_template,
+            (
+                ("pfs write reboot-note.txt persistent-through-cold-restart", "persistent file created: reboot-note.txt"),
+                ("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),
+                ("pfs status", "persistent RWFS: mounted, generation 2, writable"),
+            ),
+            timeout,
+        )
+        second_boot = run_qemu_persistent_shell(
+            disk_image,
+            firmware,
+            variables_template,
+            (("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),),
+            timeout,
+        )
+        if "persistent RWFS mounted: generation 1, writable" not in first_boot:
+            raise BuildError("the first normal boot did not mount the freshly provisioned generation")
+        if "persistent RWFS mounted: generation 2, writable" not in second_boot:
+            raise BuildError("normal boot did not remount the shell-written RWFS generation")
+        print("Normal Crabshell pfs write/read survived a cold QEMU process restart and RWFS remount.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        build_kernel()
+        build_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"normal-boot RWFS smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"normal-boot RWFS smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the normal-boot RWFS smoke.")
+
+
+def random_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    try:
+        build_kernel(("probe-csprng",), no_default_features=True)
+        build_image()
+        smoke_test(
+            timeout,
+            additional_expected=(
+                "CSPRNG initialized: ChaCha20 seeded from RDSEED",
+                "CSPRNG probe passed: generated 32 bytes",
+            ),
+            device_arguments=("-cpu", "max"),
+        )
+        print("QEMU RDSEED-backed CSPRNG smoke passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        build_kernel()
+        build_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"CSPRNG smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"CSPRNG smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the CSPRNG smoke.")
 
 
 def process_smoke_workflow(timeout: int) -> None:
@@ -1154,30 +1489,78 @@ def fault_smoke_workflow(timeout: int) -> None:
 
 def run_interactive() -> None:
     qemu = require_tool("qemu-system-x86_64")
-    if not ISO_PATH.is_file():
-        raise BuildError("boot image not found; run 'just image' first")
-    command = [
-        qemu,
-        "-machine",
-        "q35",
-        "-m",
-        "256M",
-        "-cdrom",
-        str(ISO_PATH),
-        "-boot",
-        "d",
-        "-display",
-        "none",
-        "-monitor",
-        "none",
-        "-serial",
-        "stdio",
-        "-no-reboot",
-        "-no-shutdown",
-    ]
-    result = subprocess.run(command, cwd=ROOT, check=False)
-    if result.returncode != 0:
-        raise BuildError(f"QEMU exited with status {result.returncode}")
+    disk_image = TARGET_DIR / "rustix-persistent.img"
+    if disk_image.is_symlink():
+        raise BuildError("refusing to attach a symlink as the persistent QEMU disk")
+    created_image = not disk_image.exists()
+    if not created_image and not disk_image.is_file():
+        raise BuildError("persistent QEMU disk path exists but is not a regular file")
+    if created_image:
+        build_rwfs_image(disk_image)
+    device_arguments = rwfs_device_arguments(disk_image)
+
+    try:
+        if created_image:
+            # Only this path provisions media: it just created the dedicated file
+            # with exclusive creation, and RWFS independently rejects nonzero roots.
+            build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+            build_image()
+            uefi_smoke_test(
+                30,
+                ("RWFS provision passed: newly created blank QEMU disk formatted",),
+                device_arguments,
+            )
+        build_kernel(("qemu-storage",))
+        build_image()
+        if not ISO_PATH.is_file():
+            raise BuildError("boot image could not be built for interactive QEMU run")
+        firmware, variables_template = find_ovmf_firmware()
+        command = [
+            qemu,
+            "-machine",
+            "q35",
+            "-m",
+            "256M",
+            "-cdrom",
+            str(ISO_PATH),
+            "-boot",
+            "d",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-serial",
+            "stdio",
+            "-no-reboot",
+            "-no-shutdown",
+            *device_arguments,
+        ]
+        if variables_template is None:
+            result = subprocess.run([*command, "-bios", str(firmware)], cwd=ROOT, check=False)
+        else:
+            TARGET_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="ovmf-run-", dir=TARGET_DIR) as temporary_directory:
+                variables_copy = Path(temporary_directory) / "OVMF_VARS.fd"
+                shutil.copyfile(variables_template, variables_copy)
+                result = subprocess.run(
+                    [
+                        *command,
+                        "-drive",
+                        f"if=pflash,format=raw,readonly=on,file={firmware}",
+                        "-drive",
+                        f"if=pflash,format=raw,file={variables_copy}",
+                    ],
+                    cwd=ROOT,
+                    check=False,
+                )
+        if result.returncode != 0:
+            raise BuildError(f"QEMU exited with status {result.returncode}")
+    except KeyboardInterrupt:
+        print("Stopping interactive QEMU session.")
+    finally:
+        build_kernel()
+        build_image()
+    print(f"Persistent QEMU disk retained at {disk_image.relative_to(ROOT)}")
 
 
 def run_debug() -> None:
@@ -1224,6 +1607,18 @@ def main() -> int:
         "uefi-smoke", help="boot the ISO with installed OVMF firmware and check ACPI"
     )
     uefi_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    wall_clock_smoke = subparsers.add_parser(
+        "wall-clock-smoke", help="verify CMOS RTC wall-clock reporting under OVMF"
+    )
+    wall_clock_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    acpi_shutdown_smoke = subparsers.add_parser(
+        "acpi-shutdown-smoke", help="verify ACPI S5 shutdown through OVMF and QEMU"
+    )
+    acpi_shutdown_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    acpi_reboot_smoke = subparsers.add_parser(
+        "acpi-reboot-smoke", help="verify the validated FADT reset path through OVMF and QEMU"
+    )
+    acpi_reboot_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
     frame_smoke = subparsers.add_parser(
         "frame-smoke", help="probe HHDM access and an inactive candidate root in QEMU"
     )
@@ -1240,6 +1635,14 @@ def main() -> int:
         "storage-rwfs-smoke", help="test RWFS replacement across two OVMF boots on one disposable disk"
     )
     storage_rwfs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    storage_boot_smoke = subparsers.add_parser(
+        "storage-boot-smoke", help="verify normal QEMU boots mount a persistent RWFS volume"
+    )
+    storage_boot_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    random_smoke = subparsers.add_parser(
+        "random-smoke", help="test the RDSEED-backed CSPRNG under QEMU's max CPU model"
+    )
+    random_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
     process_smoke = subparsers.add_parser(
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
@@ -1296,6 +1699,14 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             rwfs_storage_smoke_workflow(args.timeout)
+        elif args.command == "storage-boot-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            rwfs_boot_smoke_workflow(args.timeout)
+        elif args.command == "random-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            random_smoke_workflow(args.timeout)
         elif args.command == "process-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
@@ -1324,6 +1735,18 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             fault_smoke_workflow(args.timeout)
+        elif args.command == "wall-clock-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            uefi_smoke_test(args.timeout, ("wall clock available: CMOS RTC (UTC assumed)",))
+        elif args.command == "acpi-shutdown-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            acpi_power_smoke_workflow(args.timeout, "shutdown")
+        elif args.command == "acpi-reboot-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            acpi_power_smoke_workflow(args.timeout, "reboot")
         elif args.command == "uefi-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

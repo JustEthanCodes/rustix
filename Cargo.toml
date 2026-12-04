@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "rustix-kernel"
-version = "0.1.0-m5a"
+version = "0.1.0-m5b"
 edition = "2021"
 build = "build.rs"
 publish = false
@@ -19,10 +19,16 @@ inject-invalid-opcode = []
 inject-general-protection = []
 inject-divide-error = []
 probe-hhdm-frame = []
+probe-csprng = []
+probe-acpi-shutdown = []
+probe-acpi-reboot = []
 probe-storage = []
 probe-storage-write = ["probe-storage"]
 probe-storage-rwfs-prepare = ["probe-storage-write"]
 probe-storage-rwfs-verify = ["probe-storage-write"]
+probe-storage-rwfs-format = ["probe-storage-write"]
+# Explicitly enabled only by the QEMU interactive runner; this driver is not a generic PCI path.
+qemu-storage = []
 boot-userspace = []
 probe-user-process = ["boot-userspace"]
 probe-userspace-launch-failure = ["boot-userspace"]
@@ -39,6 +45,8 @@ fatal-register-dump = []
 
 [dependencies]
 crabshell = { path = "crates/crabshell" }
+rand_chacha = { version = "0.10", default-features = false }
+rand_core = { version = "0.10", default-features = false }
 
 [lib]
 path = "src/lib.rs"

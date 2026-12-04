@@ -12,11 +12,23 @@ pub const MAX_LINE_LENGTH: usize = 256;
 /// Parsed shell operations. The command borrows its path and text from the input
 /// line, so parsing needs no allocator and the caller controls all I/O.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersistentCommand<'a> {
+    Status,
+    Ls,
+    Cat(&'a str),
+    Write { name: &'a str, contents: &'a str },
+    Mkdir(&'a str),
+    Rm(&'a str),
+    Rmdir(&'a str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command<'a> {
     Help,
     Clear,
     Pwd,
     Meminfo,
+    Pfs(PersistentCommand<'a>),
     Ls(Option<&'a str>),
     Cd(&'a str),
     Mkdir(&'a str),
@@ -82,6 +94,7 @@ pub fn parse(line: &str) -> Result<Option<Command<'_>>, ParseError> {
             no_arguments(rest)?;
             Command::Meminfo
         }
+        "pfs" => Command::Pfs(parse_persistent_command(rest)?),
         "ls" => Command::Ls(optional_path(rest)?),
         "cd" => Command::Cd(one_path(rest)?),
         "mkdir" => Command::Mkdir(one_path(rest)?),
@@ -115,6 +128,29 @@ pub fn parse(line: &str) -> Result<Option<Command<'_>>, ParseError> {
     };
 
     Ok(Some(command))
+}
+
+fn parse_persistent_command(input: &str) -> Result<PersistentCommand<'_>, ParseError> {
+    let (operation, rest) = take_word(input).ok_or(ParseError::MissingArgument)?;
+    match operation {
+        "status" | "info" => {
+            no_arguments(rest)?;
+            Ok(PersistentCommand::Status)
+        }
+        "ls" => {
+            no_arguments(rest)?;
+            Ok(PersistentCommand::Ls)
+        }
+        "cat" => Ok(PersistentCommand::Cat(one_path(rest)?)),
+        "write" => {
+            let (name, contents) = path_and_text(rest)?;
+            Ok(PersistentCommand::Write { name, contents })
+        }
+        "mkdir" => Ok(PersistentCommand::Mkdir(one_path(rest)?)),
+        "rm" => Ok(PersistentCommand::Rm(one_path(rest)?)),
+        "rmdir" => Ok(PersistentCommand::Rmdir(one_path(rest)?)),
+        _ => Err(ParseError::UnknownCommand),
+    }
 }
 
 fn take_word(input: &str) -> Option<(&str, &str)> {
@@ -181,7 +217,7 @@ fn path_and_text(rest: &str) -> Result<(&str, &str), ParseError> {
 mod tests {
     use core::assert_eq;
 
-    use super::{parse, Command, ParseError};
+    use super::{parse, Command, ParseError, PersistentCommand};
 
     #[test]
     fn blank_lines_are_ignored() {
@@ -192,6 +228,25 @@ mod tests {
     fn parses_basic_navigation_and_file_commands() {
         assert_eq!(parse("pwd"), Ok(Some(Command::Pwd)));
         assert_eq!(parse("meminfo"), Ok(Some(Command::Meminfo)));
+        assert_eq!(
+            parse("pfs status"),
+            Ok(Some(Command::Pfs(PersistentCommand::Status)))
+        );
+        assert_eq!(
+            parse("pfs ls"),
+            Ok(Some(Command::Pfs(PersistentCommand::Ls)))
+        );
+        assert_eq!(
+            parse("pfs cat note.txt"),
+            Ok(Some(Command::Pfs(PersistentCommand::Cat("note.txt"))))
+        );
+        assert_eq!(
+            parse("pfs write note.txt persistent text"),
+            Ok(Some(Command::Pfs(PersistentCommand::Write {
+                name: "note.txt",
+                contents: "persistent text",
+            })))
+        );
         assert_eq!(parse("ls /home"), Ok(Some(Command::Ls(Some("/home")))));
         assert_eq!(parse("cd .."), Ok(Some(Command::Cd(".."))));
         assert_eq!(
@@ -247,6 +302,9 @@ mod tests {
     #[test]
     fn validates_command_arity_and_text() {
         assert_eq!(parse("cd"), Err(ParseError::MissingArgument));
+        assert_eq!(parse("pfs"), Err(ParseError::MissingArgument));
+        assert_eq!(parse("pfs cat"), Err(ParseError::MissingArgument));
+        assert_eq!(parse("pfs write file"), Err(ParseError::MissingText));
         assert_eq!(parse("pwd now"), Err(ParseError::TooManyArguments));
         assert_eq!(parse("cp only-one"), Err(ParseError::MissingArgument));
         assert_eq!(parse("mv a b c"), Err(ParseError::TooManyArguments));

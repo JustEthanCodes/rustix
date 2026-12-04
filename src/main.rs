@@ -74,6 +74,33 @@
 ))]
 compile_error!("opt-in QEMU diagnostic features are mutually exclusive");
 
+#[cfg(any(
+    all(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"),
+    all(
+        any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"),
+        any(
+            feature = "boot-userspace",
+            feature = "probe-hhdm-frame",
+            feature = "probe-csprng",
+            feature = "probe-storage",
+            feature = "probe-user-process",
+            feature = "probe-userspace-launch-failure",
+            feature = "probe-user-fault",
+            feature = "probe-user-page-fault",
+            feature = "probe-user-general-protection",
+            feature = "probe-user-divide-error",
+            feature = "probe-user-invalid-syscall-return",
+            feature = "probe-active-mapping",
+            feature = "probe-kernel-threads",
+            feature = "inject-page-fault",
+            feature = "inject-invalid-opcode",
+            feature = "inject-general-protection",
+            feature = "inject-divide-error"
+        )
+    )
+))]
+compile_error!("ACPI power probes must run as isolated no-default-features images");
+
 #[cfg(all(
     feature = "probe-storage",
     any(
@@ -96,11 +123,46 @@ compile_error!("opt-in QEMU diagnostic features are mutually exclusive");
 ))]
 compile_error!("the storage probe must run as an isolated no-default-features image");
 
-#[cfg(all(
-    feature = "probe-storage-rwfs-prepare",
-    feature = "probe-storage-rwfs-verify"
+#[cfg(any(
+    all(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-verify"
+    ),
+    all(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-format"
+    ),
+    all(
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-format"
+    )
 ))]
-compile_error!("RWFS prepare and verify probes must run as separate kernel images");
+compile_error!("RWFS prepare, format, and verify probes must run as separate kernel images");
+
+#[cfg(all(
+    feature = "qemu-storage",
+    any(
+        feature = "probe-storage",
+        feature = "probe-hhdm-frame",
+        feature = "probe-csprng",
+        feature = "probe-user-process",
+        feature = "probe-userspace-launch-failure",
+        feature = "probe-user-fault",
+        feature = "probe-user-page-fault",
+        feature = "probe-user-general-protection",
+        feature = "probe-user-divide-error",
+        feature = "probe-user-invalid-syscall-return",
+        feature = "probe-active-mapping",
+        feature = "probe-kernel-threads",
+        feature = "inject-page-fault",
+        feature = "inject-invalid-opcode",
+        feature = "inject-general-protection",
+        feature = "inject-divide-error",
+        feature = "probe-acpi-shutdown",
+        feature = "probe-acpi-reboot"
+    )
+))]
+compile_error!("qemu-storage boot cannot be combined with isolated diagnostic features");
 
 mod arch;
 mod boot;
@@ -754,10 +816,36 @@ pub extern "C" fn rustix_start(entry_rsp: u64) -> ! {
         halt_forever();
     }
     kernel_threads::initialize_fpu_context();
+    match arch::x86_64::random::initialize() {
+        Ok(()) => kprintln!("CSPRNG initialized: ChaCha20 seeded from RDSEED"),
+        Err(error) => kprintln!("CSPRNG unavailable: {:?}", error),
+    }
+    #[cfg(feature = "probe-csprng")]
+    {
+        let mut output = [0; 32];
+        if let Err(error) = arch::x86_64::random::fill_bytes(&mut output) {
+            kprintln!("CSPRNG probe failed: {:?}", error);
+            halt_forever();
+        }
+        if output.iter().all(|byte| *byte == 0) {
+            kprintln!("CSPRNG probe failed: all-zero output");
+            halt_forever();
+        }
+        kprintln!("CSPRNG probe passed: generated 32 bytes");
+    }
     kprintln!("Rustix kernel: x86_64 Rust bootstrap");
     kprintln!("x87/SSE context state enabled with FXSAVE/FXRSTOR; AVX disabled");
     arch::x86_64::interrupts::initialize();
     kprintln!("x86_64 exception diagnostics: enabled (IRQs remain disabled)");
+    // SAFETY: `rustix_start` keeps IF clear, this is the sole CMOS user, and
+    // the IDT is installed before the bounded RTC port-I/O transaction.
+    match unsafe { arch::x86_64::rtc::read_unix_seconds() } {
+        Ok(unix_seconds) => kprintln!(
+            "wall clock available: CMOS RTC (UTC assumed) unix_seconds={}",
+            unix_seconds
+        ),
+        Err(error) => kprintln!("wall clock unavailable: CMOS RTC {:?}", error),
+    }
     let mut boot_info = match boot::capture_boot_information(entry_rsp) {
         Ok(boot_info) => boot_info,
         Err(error) => {
@@ -804,6 +892,11 @@ pub extern "C" fn rustix_start(entry_rsp: u64) -> ! {
     activate_cloned_page_tables_and_run(&mut boot_info)
 }
 
+// Isolated power probes intentionally halt before the normal runtime setup.
+#[cfg_attr(
+    any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"),
+    allow(unreachable_code)
+)]
 fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
     use rustix_kernel::paging::{
         encode_cr3_value, CandidatePageTables, PageWalkConfig, PageWalkOutcome, PAGE_SIZE,
@@ -990,6 +1083,8 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         kprintln!("page-table transition aborted: active CR3 changed before switch");
         release_candidate_after_probe_failure(candidate, &mut boot_info.frame_allocator);
     }
+    #[cfg(any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"))]
+    let mut acpi_power_control = None;
     if let Some(rsdp_physical_address) = boot_info.rsdp_physical_address {
         match load_acpi_madt(
             &mut candidate,
@@ -1011,6 +1106,31 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
                 boot_info.acpi_madt = Some(madt);
             }
             Err(error) => kprintln!("ACPI MADT unavailable: {:?}", error),
+        }
+        match load_acpi_power_control(
+            &mut candidate,
+            &mut boot_info.frame_allocator,
+            &boot_info.memory_map,
+            &boot_info.cpu_info,
+            rsdp_physical_address,
+            new_cr3,
+            inherited_cr3,
+        ) {
+            Ok(control) => {
+                kprintln!(
+                    "ACPI power controls validated: PM1a={:#x}, PM1b={:?}, S5={}/{}, reset={:?}",
+                    control.pm1a_control_port(),
+                    control.pm1b_control_port(),
+                    control.sleep_type_a(),
+                    control.sleep_type_b(),
+                    control.reset_register()
+                );
+                #[cfg(any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"))]
+                {
+                    acpi_power_control = Some(control);
+                }
+            }
+            Err(error) => kprintln!("ACPI power controls unavailable: {:?}", error),
         }
         match load_acpi_mcfg(
             &mut candidate,
@@ -1035,7 +1155,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             Err(error) => kprintln!("ACPI MCFG unavailable: {:?}", error),
         }
     }
-    let apic_virtual_addresses = match boot_info.acpi_madt.as_ref() {
+    let _apic_virtual_addresses = match boot_info.acpi_madt.as_ref() {
         Some(madt) => match map_bootstrap_apic_pages(
             &mut candidate,
             &mut boot_info.frame_allocator,
@@ -1136,6 +1256,44 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         candidate.table_count()
     );
 
+    #[cfg(feature = "probe-acpi-shutdown")]
+    {
+        let Some(control) = acpi_power_control else {
+            kprintln!("ACPI shutdown probe failed: validated power controls unavailable");
+            halt_forever();
+        };
+        kprintln!("ACPI shutdown probe: requesting S5; no writable volumes are mounted");
+        let mut flush = rustix_kernel::power::NoWritableVolumes;
+        // SAFETY: This isolated boot probe runs at CPL 0 with maskable interrupts
+        // disabled, before any writable device or filesystem is mounted and before
+        // any concurrent writer can exist. A returned request is followed by halt.
+        match unsafe { arch::x86_64::power::request_shutdown(control, &mut flush) } {
+            Ok(()) => kprintln!("ACPI shutdown request returned; halting"),
+            Err(error) => kprintln!("ACPI shutdown probe failed: {:?}", error),
+        }
+        halt_forever();
+    }
+
+    #[cfg(feature = "probe-acpi-reboot")]
+    {
+        let Some(control) = acpi_power_control else {
+            kprintln!("ACPI reboot probe failed: validated power controls unavailable");
+            halt_forever();
+        };
+        kprintln!(
+            "ACPI reboot probe: requesting validated FADT reset; no writable volumes are mounted"
+        );
+        let mut flush = rustix_kernel::power::NoWritableVolumes;
+        // SAFETY: This isolated boot probe runs at CPL 0 with maskable interrupts
+        // disabled, before any writable device or filesystem is mounted and before
+        // any concurrent writer can exist. A returned request is followed by halt.
+        match unsafe { arch::x86_64::power::request_reboot(control, &mut flush) } {
+            Ok(()) => kprintln!("ACPI reboot request returned; halting"),
+            Err(error) => kprintln!("ACPI reboot probe failed: {:?}", error),
+        }
+        halt_forever();
+    }
+
     #[cfg(feature = "probe-active-mapping")]
     {
         if let Err(error) = probe_active_mapping(
@@ -1153,7 +1311,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
     let mut timer_vector = None;
     let mut timer_verified = false;
     if let (Some(madt), Some((local_apic_virtual, io_apic_virtual))) =
-        (boot_info.acpi_madt.as_ref(), apic_virtual_addresses)
+        (boot_info.acpi_madt.as_ref(), _apic_virtual_addresses)
     {
         if let Some(vector) = vector_allocator.allocate() {
             let vector_number = vector.number();
@@ -1422,12 +1580,26 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
     // Keep the candidate and its frame tokens alive for as long as this root is
     // active. The shell runs forever and does not return to this stack frame.
     // SAFETY: The bootstrap remains single-core. If enabled, the timer handler
-    // touches only its atomic counter and APIC EOI; the shell owns the filesystem.
+    // touches only its atomic counter and APIC EOI; the shell owns both filesystems.
+    #[cfg(feature = "qemu-storage")]
+    let mut persistent_filesystem = initialize_qemu_rwfs(
+        boot_info.pci_inventory.as_ref(),
+        &boot_info.memory_map,
+        boot_info.hhdm_offset,
+        boot_info.cpu_info.physical_address_bits,
+        boot_info.cpu_info.active_linear_address_bits,
+        &mut boot_info.frame_allocator,
+    );
+    #[cfg(not(feature = "qemu-storage"))]
+    let mut persistent_filesystem: Option<
+        rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    > = None;
     let filesystem = unsafe { &mut *core::ptr::addr_of_mut!(RAM_FILESYSTEM) };
     match filesystem.seed_defaults() {
         Ok(home) if input_setup.uart_ready && timer_verified => {
             let mut shell_context = ShellThreadContext {
                 filesystem: core::ptr::addr_of_mut!(*filesystem),
+                persistent_filesystem: core::ptr::addr_of_mut!(persistent_filesystem),
                 cwd: home,
                 memory_map: core::ptr::addr_of!(boot_info.memory_map),
                 frame_allocator: core::ptr::addr_of!(boot_info.frame_allocator),
@@ -1450,6 +1622,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             &boot_info.memory_map,
             core::ptr::addr_of!(boot_info.frame_allocator),
             core::ptr::null_mut(),
+            persistent_filesystem.as_mut(),
         ),
         Err(error) => {
             kprintln!("RAM filesystem initialization failed: {:?}", error);
@@ -1551,6 +1724,8 @@ fn configure_one_input_irq(
 
 struct ShellThreadContext {
     filesystem: *mut RamFs,
+    persistent_filesystem:
+        *mut Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
     cwd: usize,
     memory_map: *const rustix_kernel::memory::MemoryMap,
     frame_allocator: *const rustix_kernel::frame::FrameAllocator,
@@ -1560,8 +1735,9 @@ extern "C" fn shell_thread_entry(runtime: *mut (), context_address: usize) {
     // SAFETY: `activate_cloned_page_tables_and_run` keeps this local context,
     // the static filesystem, and boot metadata live for the non-returning runtime.
     let context = unsafe { &mut *(context_address as *mut ShellThreadContext) };
-    // SAFETY: This is the sole shell thread and owns the mutable filesystem.
+    // SAFETY: This is the sole shell thread and owns both mutable filesystems.
     let filesystem = unsafe { &mut *context.filesystem };
+    let persistent_filesystem = unsafe { &mut *context.persistent_filesystem };
     // SAFETY: The memory map is immutable and retained with BootInfo. The frame
     // allocator is passed as a raw pointer so no shared reference to BootInfo's
     // allocator field remains live while heap growth mutates it.
@@ -1572,6 +1748,7 @@ extern "C" fn shell_thread_entry(runtime: *mut (), context_address: usize) {
         memory_map,
         context.frame_allocator,
         runtime,
+        persistent_filesystem.as_mut(),
     )
 }
 
@@ -2245,6 +2422,31 @@ fn load_acpi_madt<'candidate, 'memory, 'map>(
     )?;
     let mut scratch = [0u8; rustix_kernel::acpi::MAX_ACPI_STRUCTURE_SIZE];
     rustix_kernel::acpi::read_madt(&mut reader, rsdp_physical_address, &mut scratch)
+        .map_err(AcpiBootReadError::Read)
+}
+
+fn load_acpi_power_control<'candidate, 'memory, 'map>(
+    candidate: &'candidate mut rustix_kernel::paging::CandidatePageTables<
+        'memory,
+        LimineHhdmCandidateMemory<'map>,
+    >,
+    allocator: &'candidate mut rustix_kernel::frame::FrameAllocator,
+    memory_map: &'map rustix_kernel::memory::MemoryMap,
+    cpu_info: &arch::x86_64::cpu::CpuInfo,
+    rsdp_physical_address: u64,
+    candidate_cr3: u64,
+    previous_cr3: u64,
+) -> Result<rustix_kernel::acpi::AcpiPowerControl, AcpiBootReadError> {
+    let mut reader = make_candidate_acpi_reader(
+        candidate,
+        allocator,
+        memory_map,
+        cpu_info,
+        candidate_cr3,
+        previous_cr3,
+    )?;
+    let mut scratch = [0u8; rustix_kernel::acpi::MAX_ACPI_STRUCTURE_SIZE];
+    rustix_kernel::acpi::read_power_control(&mut reader, rsdp_physical_address, &mut scratch)
         .map_err(AcpiBootReadError::Read)
 }
 
@@ -3232,6 +3434,10 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     ) {
         Ok(program) => program,
         Err(failure) => {
+            kprintln!(
+                "process spawn: user program preparation failed: {:?}",
+                failure.kind
+            );
             let error = match failure.kind {
                 UserProgramPrepareErrorKind::InvalidElf
                 | UserProgramPrepareErrorKind::RegionReservation
@@ -3255,6 +3461,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     {
         Some(index) => index,
         None => {
+            kprintln!("process spawn: no free task context slot");
             roots
                 .destroy(allocator, program.process)
                 .unwrap_or_else(|_| halt_forever());
@@ -3326,7 +3533,8 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     };
     let (_child_thread, entry_stack_top) = match spawned {
         Ok(spawned) => spawned,
-        Err(_) => {
+        Err(error) => {
+            kprintln!("process spawn: scheduler task setup failed: {}", error);
             roots
                 .destroy(allocator, program.process)
                 .unwrap_or_else(|_| halt_forever());
@@ -4602,9 +4810,93 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     Ok(())
 }
 
+#[cfg(feature = "qemu-storage")]
+fn initialize_qemu_rwfs(
+    pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
+    memory_map: &rustix_kernel::memory::MemoryMap,
+    hhdm_offset: u64,
+    physical_address_bits: Option<u8>,
+    virtual_address_bits: u8,
+    allocator: &mut rustix_kernel::frame::FrameAllocator,
+) -> Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>> {
+    use rustix_kernel::block::WritableBlockDevice;
+    use rustix_kernel::rwfs::mount_rwfs;
+
+    let device = pci_inventory.and_then(|inventory| {
+        inventory.devices().copied().find(|device| {
+            device.vendor_id == 0x1af4
+                && device.device_id == 0x1001
+                && device.class_code == 0x01
+                && device.subclass == 0x00
+        })
+    });
+    let Some(device) = device else {
+        kprintln!("persistent RWFS unavailable: QEMU transitional virtio-blk device was not found");
+        return None;
+    };
+    let Some(physical_address_bits) = physical_address_bits else {
+        kprintln!("persistent RWFS unavailable: physical-address width is unknown");
+        return None;
+    };
+
+    // SAFETY: `qemu-storage` is enabled only by the interactive q35/OVMF runner,
+    // which attaches this selected transitional device with coherent identity DMA.
+    let driver = match unsafe {
+        arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
+            device,
+            memory_map,
+            hhdm_offset,
+            physical_address_bits,
+            virtual_address_bits,
+            allocator,
+        )
+    } {
+        Ok(driver) => driver,
+        Err(error) => {
+            kprintln!(
+                "persistent RWFS unavailable: virtio-blk init failed: {:?}",
+                error
+            );
+            return None;
+        }
+    };
+    if driver.is_write_protected() || !driver.supports_flush() {
+        kprintln!("persistent RWFS unavailable: disk must be writable and support flush");
+        if let Err(error) = driver.shutdown(allocator) {
+            kprintln!(
+                "virtio-blk shutdown after rejected media failed: {:?}",
+                error
+            );
+        }
+        return None;
+    }
+    match mount_rwfs(driver) {
+        Ok(filesystem) => {
+            kprintln!(
+                "persistent RWFS mounted: generation {}, {}",
+                filesystem.generation(),
+                if filesystem.writable() {
+                    "writable"
+                } else {
+                    "read-only recovery"
+                }
+            );
+            Some(filesystem)
+        }
+        Err(error) => {
+            kprintln!(
+                "persistent RWFS unavailable: existing volume was not mounted: {:?}",
+                error
+            );
+            None
+        }
+    }
+}
+
 #[cfg(any(
     feature = "probe-storage-rwfs-prepare",
-    feature = "probe-storage-rwfs-verify"
+    feature = "probe-storage-rwfs-verify",
+    feature = "probe-storage-rwfs-format"
 ))]
 fn probe_storage_device(
     pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
@@ -4614,8 +4906,15 @@ fn probe_storage_device(
     virtual_address_bits: u8,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
 ) {
+    #[cfg(any(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-verify"
+    ))]
     use rustix_kernel::permissions::Credentials;
-    #[cfg(feature = "probe-storage-rwfs-prepare")]
+    #[cfg(any(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-format"
+    ))]
     use rustix_kernel::rwfs::format_rwfs;
     #[cfg(feature = "probe-storage-rwfs-verify")]
     use rustix_kernel::rwfs::mount_rwfs;
@@ -4658,10 +4957,37 @@ fn probe_storage_device(
             halt_forever();
         }
     };
+    #[cfg(any(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-verify"
+    ))]
     let root_credentials = Credentials {
         uid: 0,
         primary_gid: 0,
     };
+
+    #[cfg(feature = "probe-storage-rwfs-format")]
+    {
+        let filesystem = match format_rwfs(driver) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                kprintln!(
+                    "RWFS provision probe failed to format new volume: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        let driver = filesystem.into_device();
+        if let Err(error) = driver.shutdown(allocator) {
+            kprintln!(
+                "RWFS provision probe could not stop/reclaim virtio-blk DMA: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        kprintln!("RWFS provision passed: newly created blank QEMU disk formatted");
+    }
 
     #[cfg(feature = "probe-storage-rwfs-prepare")]
     {
@@ -4789,7 +5115,8 @@ fn probe_storage_device(
     feature = "probe-storage",
     not(any(
         feature = "probe-storage-rwfs-prepare",
-        feature = "probe-storage-rwfs-verify"
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-format"
     ))
 ))]
 fn probe_storage_device(

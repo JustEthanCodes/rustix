@@ -170,6 +170,144 @@ impl MonotonicClock {
     }
 }
 
+/// Raw date/time registers from a stable CMOS RTC snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CmosRtcRegisters {
+    pub second: u8,
+    pub minute: u8,
+    pub hour: u8,
+    pub day: u8,
+    pub month: u8,
+    pub year: u8,
+    pub status_b: u8,
+    pub status_d: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RtcTimeError {
+    UpdateDisabled,
+    ClockInvalid,
+    InvalidBcd,
+    InvalidSecond,
+    InvalidMinute,
+    InvalidHour,
+    InvalidYear,
+    InvalidDay,
+    InvalidMonth,
+    InvalidDate,
+}
+
+fn decode_rtc_value(value: u8, binary_mode: bool) -> Result<u8, RtcTimeError> {
+    if binary_mode {
+        return Ok(value);
+    }
+
+    let ones = value & 0x0f;
+    let tens = value >> 4;
+    if ones > 9 || tens > 9 {
+        return Err(RtcTimeError::InvalidBcd);
+    }
+    Ok(tens * 10 + ones)
+}
+
+fn is_leap_year(year: u16) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+/// Convert a stable CMOS register snapshot to seconds since the Unix epoch.
+///
+/// Status-B selects binary versus BCD values and 24-hour versus 12-hour time.
+/// The RTC's two-digit year uses a fixed pivot: 70–99 means 1970–1999 and
+/// 00–69 means 2000–2069. The returned value is UTC only if the platform RTC
+/// itself is configured to UTC. This conversion does not affect monotonic time.
+pub fn unix_seconds_from_cmos(registers: CmosRtcRegisters) -> Result<u64, RtcTimeError> {
+    const BINARY_MODE: u8 = 1 << 2;
+    const HOUR_24_MODE: u8 = 1 << 1;
+    const UPDATE_INHIBIT: u8 = 1 << 7;
+    const CLOCK_VALID: u8 = 1 << 7;
+
+    if registers.status_d & CLOCK_VALID == 0 {
+        return Err(RtcTimeError::ClockInvalid);
+    }
+    if registers.status_b & UPDATE_INHIBIT != 0 {
+        return Err(RtcTimeError::UpdateDisabled);
+    }
+    let binary_mode = registers.status_b & BINARY_MODE != 0;
+    let hour_24_mode = registers.status_b & HOUR_24_MODE != 0;
+    let second = decode_rtc_value(registers.second, binary_mode)?;
+    let minute = decode_rtc_value(registers.minute, binary_mode)?;
+    let is_pm = registers.hour & 0x80 != 0;
+    let raw_hour = if hour_24_mode {
+        registers.hour
+    } else {
+        registers.hour & 0x7f
+    };
+    let mut hour = decode_rtc_value(raw_hour, binary_mode)?;
+    let day = decode_rtc_value(registers.day, binary_mode)?;
+    let month = decode_rtc_value(registers.month, binary_mode)?;
+    let year = decode_rtc_value(registers.year, binary_mode)?;
+
+    if second > 59 {
+        return Err(RtcTimeError::InvalidSecond);
+    }
+    if minute > 59 {
+        return Err(RtcTimeError::InvalidMinute);
+    }
+    if hour_24_mode {
+        if is_pm || hour > 23 {
+            return Err(RtcTimeError::InvalidHour);
+        }
+    } else {
+        if !(1..=12).contains(&hour) {
+            return Err(RtcTimeError::InvalidHour);
+        }
+        hour = (hour % 12) + if is_pm { 12 } else { 0 };
+    }
+    if !(1..=12).contains(&month) {
+        return Err(RtcTimeError::InvalidMonth);
+    }
+
+    if year > 99 {
+        return Err(RtcTimeError::InvalidYear);
+    }
+    let year = if year >= 70 {
+        1_900 + u16::from(year)
+    } else {
+        2_000 + u16::from(year)
+    };
+    let days_in_month = match month {
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    if day == 0 {
+        return Err(RtcTimeError::InvalidDay);
+    }
+    if day > days_in_month {
+        return Err(RtcTimeError::InvalidDate);
+    }
+
+    let mut days_since_epoch = 0u64;
+    for prior_year in 1970..year {
+        days_since_epoch += if is_leap_year(prior_year) { 366 } else { 365 };
+    }
+    for prior_month in 1..month {
+        days_since_epoch += match prior_month {
+            2 if is_leap_year(year) => 29,
+            2 => 28,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+    }
+    days_since_epoch += u64::from(day - 1);
+
+    Ok(days_since_epoch * 86_400
+        + u64::from(hour) * 3_600
+        + u64::from(minute) * 60
+        + u64::from(second))
+}
+
 /// A monotonic deadline represented in nanoseconds since the clock origin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Deadline(u64);
@@ -198,8 +336,8 @@ impl Deadline {
 #[cfg(test)]
 mod tests {
     use super::{
-        elapsed_nanos_for_ticks, AtomicTickCounter, Deadline, MonotonicClock, PitRate, TimeError,
-        PIT_INPUT_HZ,
+        elapsed_nanos_for_ticks, unix_seconds_from_cmos, AtomicTickCounter, CmosRtcRegisters,
+        Deadline, MonotonicClock, PitRate, RtcTimeError, TimeError, PIT_INPUT_HZ,
     };
     use core::assert_eq;
 
@@ -292,5 +430,90 @@ mod tests {
             Err(TimeError::ElapsedTimeOverflow)
         );
         assert_eq!(time_overflow, before_time_overflow);
+    }
+
+    #[test]
+    fn cmos_bcd_twelve_hour_clock_converts_midnight_and_pm() {
+        let midnight = CmosRtcRegisters {
+            second: 0,
+            minute: 0,
+            hour: 0x12,
+            day: 0x01,
+            month: 0x01,
+            year: 0x00,
+            status_b: 0,
+            status_d: 1 << 7,
+        };
+        assert_eq!(unix_seconds_from_cmos(midnight), Ok(946_684_800));
+
+        let noon = CmosRtcRegisters {
+            hour: 0x92,
+            ..midnight
+        };
+        assert_eq!(unix_seconds_from_cmos(noon), Ok(946_728_000));
+    }
+
+    #[test]
+    fn cmos_binary_twenty_four_hour_clock_validates_leap_day() {
+        let leap_day = CmosRtcRegisters {
+            second: 59,
+            minute: 59,
+            hour: 23,
+            day: 29,
+            month: 2,
+            year: 24,
+            status_b: (1 << 2) | (1 << 1),
+            status_d: 1 << 7,
+        };
+        assert_eq!(unix_seconds_from_cmos(leap_day), Ok(1_709_251_199));
+        assert_eq!(
+            unix_seconds_from_cmos(CmosRtcRegisters {
+                day: 29,
+                year: 23,
+                ..leap_day
+            }),
+            Err(RtcTimeError::InvalidDate)
+        );
+    }
+
+    #[test]
+    fn cmos_rtc_rejects_bad_bcd_fields_and_disabled_updates() {
+        let valid = CmosRtcRegisters {
+            second: 0,
+            minute: 0,
+            hour: 0,
+            day: 1,
+            month: 1,
+            year: 70,
+            status_b: (1 << 2) | (1 << 1),
+            status_d: 1 << 7,
+        };
+        assert_eq!(unix_seconds_from_cmos(valid), Ok(0));
+        assert_eq!(
+            unix_seconds_from_cmos(CmosRtcRegisters {
+                status_d: 0,
+                ..valid
+            }),
+            Err(RtcTimeError::ClockInvalid)
+        );
+        assert_eq!(
+            unix_seconds_from_cmos(CmosRtcRegisters {
+                second: 0x6a,
+                status_b: 0,
+                ..valid
+            }),
+            Err(RtcTimeError::InvalidBcd)
+        );
+        assert_eq!(
+            unix_seconds_from_cmos(CmosRtcRegisters {
+                status_b: 1 << 7,
+                ..valid
+            }),
+            Err(RtcTimeError::UpdateDisabled)
+        );
+        assert_eq!(
+            unix_seconds_from_cmos(CmosRtcRegisters { year: 100, ..valid }),
+            Err(RtcTimeError::InvalidYear)
+        );
     }
 }

@@ -59,6 +59,14 @@ pub enum AcpiError {
     McfgAddressOverflow,
     InvalidPhysicalAddressWidth,
     McfgAddressOutOfRange,
+    NotFadt,
+    NotDsdt,
+    InvalidFadtLength,
+    MissingDsdt,
+    InvalidPowerRegister,
+    MissingSleepType,
+    InvalidSleepType,
+    InvalidSleepPackage,
 }
 
 /// Physical-memory access supplied by the platform-specific ACPI integration.
@@ -92,6 +100,7 @@ pub enum AcpiReadError<E> {
     ZeroRootPointer,
     MissingMadt,
     MissingMcfg,
+    MissingFadt,
 }
 
 /// Validated root-system-description pointer fields copied out of the ACPI bytes.
@@ -197,7 +206,299 @@ impl<'a> Sdt<'a> {
     }
 }
 
-/// Bounded, zero-allocation view of an ACPI RSDT or XSDT address array.
+/// Validated legacy System-I/O power controls copied from FADT and DSDT.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiPowerControl {
+    pm1a_control_port: u16,
+    pm1b_control_port: Option<u16>,
+    sleep_type_a: u8,
+    sleep_type_b: u8,
+    reset_register: Option<AcpiResetRegister>,
+}
+
+impl AcpiPowerControl {
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(
+        pm1a_control_port: u16,
+        pm1b_control_port: Option<u16>,
+        sleep_type_a: u8,
+        sleep_type_b: u8,
+        reset_register: Option<AcpiResetRegister>,
+    ) -> Self {
+        Self {
+            pm1a_control_port,
+            pm1b_control_port,
+            sleep_type_a,
+            sleep_type_b,
+            reset_register,
+        }
+    }
+
+    pub const fn pm1a_control_port(self) -> u16 {
+        self.pm1a_control_port
+    }
+
+    pub const fn pm1b_control_port(self) -> Option<u16> {
+        self.pm1b_control_port
+    }
+
+    pub const fn sleep_type_a(self) -> u8 {
+        self.sleep_type_a
+    }
+
+    pub const fn sleep_type_b(self) -> u8 {
+        self.sleep_type_b
+    }
+
+    pub const fn reset_register(self) -> Option<AcpiResetRegister> {
+        self.reset_register
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AcpiResetRegister {
+    port: u16,
+    value: u8,
+}
+
+impl AcpiResetRegister {
+    #[cfg(test)]
+    pub(crate) const fn new_for_test(port: u16, value: u8) -> Self {
+        Self { port, value }
+    }
+
+    pub const fn port(self) -> u16 {
+        self.port
+    }
+
+    pub const fn value(self) -> u8 {
+        self.value
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct FadtPowerFields {
+    dsdt_address: u64,
+    pm1a_control_port: u16,
+    pm1b_control_port: Option<u16>,
+    reset_register: Option<AcpiResetRegister>,
+}
+
+impl FadtPowerFields {
+    fn parse(table: Sdt<'_>) -> Result<Self, AcpiError> {
+        const FADT_MINIMUM_LENGTH: usize = 90;
+        const FADT_RESET_REGISTER_END: usize = 129;
+        const FADT_X_DSDT_END: usize = 148;
+        const FADT_X_PM1A_CONTROL_END: usize = 184;
+        const FADT_X_PM1B_CONTROL_END: usize = 196;
+
+        if table.signature != *b"FACP" {
+            return Err(AcpiError::NotFadt);
+        }
+        if table.length() < FADT_MINIMUM_LENGTH {
+            return Err(AcpiError::InvalidFadtLength);
+        }
+        let bytes = table.bytes;
+        let legacy_dsdt = u64::from(read_u32(bytes, 40));
+        let dsdt_address = if table.length() >= FADT_X_DSDT_END {
+            let extended = read_u64(bytes, 140);
+            if extended != 0 {
+                extended
+            } else {
+                legacy_dsdt
+            }
+        } else {
+            legacy_dsdt
+        };
+        if dsdt_address == 0 {
+            return Err(AcpiError::MissingDsdt);
+        }
+
+        let control_length = bytes[89];
+        if control_length < 2 {
+            return Err(AcpiError::InvalidPowerRegister);
+        }
+        let legacy_pm1a = legacy_io_port(read_u32(bytes, 64))?;
+        let legacy_pm1b = legacy_io_port(read_u32(bytes, 68))?;
+        let extended_pm1a = if table.length() >= FADT_X_PM1A_CONTROL_END {
+            gas_io_port(bytes, 172, 16)?
+        } else {
+            None
+        };
+        let extended_pm1b = if table.length() >= FADT_X_PM1B_CONTROL_END {
+            gas_io_port(bytes, 184, 16)?
+        } else {
+            None
+        };
+        let pm1a_control_port = reconcile_io_port(legacy_pm1a, extended_pm1a)?
+            .ok_or(AcpiError::InvalidPowerRegister)?;
+        let pm1b_control_port = reconcile_io_port(legacy_pm1b, extended_pm1b)?;
+
+        let reset_register = if table.length() >= FADT_RESET_REGISTER_END {
+            let port = gas_io_port(bytes, 116, 8)?;
+            port.map(|port| AcpiResetRegister {
+                port,
+                value: bytes[128],
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            dsdt_address,
+            pm1a_control_port,
+            pm1b_control_port,
+            reset_register,
+        })
+    }
+}
+
+fn legacy_io_port(address: u32) -> Result<Option<u16>, AcpiError> {
+    if address == 0 {
+        return Ok(None);
+    }
+    let port = u16::try_from(address).map_err(|_| AcpiError::InvalidPowerRegister)?;
+    port.checked_add(1).ok_or(AcpiError::InvalidPowerRegister)?;
+    Ok(Some(port))
+}
+
+fn gas_io_port(bytes: &[u8], offset: usize, width: u8) -> Result<Option<u16>, AcpiError> {
+    let end = offset
+        .checked_add(12)
+        .ok_or(AcpiError::InvalidPowerRegister)?;
+    let gas = bytes
+        .get(offset..end)
+        .ok_or(AcpiError::InvalidPowerRegister)?;
+    let address = read_u64(gas, 4);
+    if address == 0 {
+        if gas.iter().all(|byte| *byte == 0) {
+            return Ok(None);
+        }
+        return Err(AcpiError::InvalidPowerRegister);
+    }
+    let expected_access_size = if width == 8 { 1 } else { 2 };
+    if gas[0] != 1
+        || gas[1] != width
+        || gas[2] != 0
+        || (gas[3] != 0 && gas[3] != expected_access_size)
+    {
+        return Err(AcpiError::InvalidPowerRegister);
+    }
+    let port = u16::try_from(address).map_err(|_| AcpiError::InvalidPowerRegister)?;
+    if width == 16 {
+        port.checked_add(1).ok_or(AcpiError::InvalidPowerRegister)?;
+    }
+    Ok(Some(port))
+}
+
+fn reconcile_io_port(legacy: Option<u16>, extended: Option<u16>) -> Result<Option<u16>, AcpiError> {
+    match (legacy, extended) {
+        (Some(legacy), Some(extended)) if legacy != extended => {
+            Err(AcpiError::InvalidPowerRegister)
+        }
+        (Some(legacy), _) => Ok(Some(legacy)),
+        (_, Some(extended)) => Ok(Some(extended)),
+        (None, None) => Ok(None),
+    }
+}
+
+fn parse_aml_integer(bytes: &[u8], offset: usize, end: usize) -> Result<(u64, usize), AcpiError> {
+    let opcode = *bytes
+        .get(offset)
+        .filter(|_| offset < end)
+        .ok_or(AcpiError::InvalidSleepPackage)?;
+    let (value_offset, width) = match opcode {
+        0x00 => return Ok((0, offset + 1)),
+        0x01 => return Ok((1, offset + 1)),
+        0xff => return Ok((u64::MAX, offset + 1)),
+        0x0a => (offset + 1, 1),
+        0x0b => (offset + 1, 2),
+        0x0c => (offset + 1, 4),
+        0x0e => (offset + 1, 8),
+        _ => return Err(AcpiError::InvalidSleepPackage),
+    };
+    let value_end = value_offset
+        .checked_add(width)
+        .ok_or(AcpiError::InvalidSleepPackage)?;
+    if value_end > end {
+        return Err(AcpiError::InvalidSleepPackage);
+    }
+    let mut value = 0u64;
+    for (index, byte) in bytes[value_offset..value_end].iter().enumerate() {
+        value |= u64::from(*byte) << (index * 8);
+    }
+    Ok((value, value_end))
+}
+
+fn parse_aml_package_length(bytes: &[u8], offset: usize) -> Result<(usize, usize), AcpiError> {
+    let lead = *bytes.get(offset).ok_or(AcpiError::InvalidSleepPackage)?;
+    let following_bytes = usize::from(lead >> 6);
+    let encoded_length = following_bytes + 1;
+    let mut package_length = if following_bytes == 0 {
+        usize::from(lead & 0x3f)
+    } else {
+        usize::from(lead & 0x0f)
+    };
+    for index in 0..following_bytes {
+        let byte = *bytes
+            .get(offset + 1 + index)
+            .ok_or(AcpiError::InvalidSleepPackage)?;
+        package_length |= usize::from(byte) << (4 + index * 8);
+    }
+    if package_length < encoded_length {
+        return Err(AcpiError::InvalidSleepPackage);
+    }
+    let end = offset
+        .checked_add(package_length)
+        .filter(|end| *end <= bytes.len())
+        .ok_or(AcpiError::InvalidSleepPackage)?;
+    Ok((offset + encoded_length, end))
+}
+
+fn parse_aml_s5(aml: &[u8]) -> Result<(u8, u8), AcpiError> {
+    let mut sleep_types = None;
+    for name_opcode in 0..aml.len() {
+        if aml[name_opcode] != 0x08 {
+            continue;
+        }
+        let mut name_offset = name_opcode + 1;
+        if aml.get(name_offset) == Some(&0x5c) {
+            name_offset += 1;
+        }
+        let Some(name_end) = name_offset.checked_add(4) else {
+            continue;
+        };
+        if aml.get(name_offset..name_end) != Some(b"_S5_".as_slice()) {
+            continue;
+        }
+        if sleep_types.is_some() {
+            return Err(AcpiError::InvalidSleepPackage);
+        }
+        let package_opcode = name_end;
+        if aml.get(package_opcode) != Some(&0x12) {
+            return Err(AcpiError::InvalidSleepPackage);
+        }
+        let package_length_offset = package_opcode + 1;
+        let (mut cursor, package_end) = parse_aml_package_length(aml, package_length_offset)?;
+        let element_count = *aml
+            .get(cursor)
+            .filter(|_| cursor < package_end)
+            .ok_or(AcpiError::InvalidSleepPackage)?;
+        if element_count < 2 {
+            return Err(AcpiError::InvalidSleepPackage);
+        }
+        cursor += 1;
+        let (sleep_type_a, next) = parse_aml_integer(aml, cursor, package_end)?;
+        let (sleep_type_b, _) = parse_aml_integer(aml, next, package_end)?;
+        if sleep_type_a > 7 || sleep_type_b > 7 {
+            return Err(AcpiError::InvalidSleepType);
+        }
+        sleep_types = Some((sleep_type_a as u8, sleep_type_b as u8));
+    }
+    sleep_types.ok_or(AcpiError::MissingSleepType)
+}
+
+/// Bounded view of an ACPI RSDT or XSDT address array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RootPointerTable<'a> {
     bytes: &'a [u8],
@@ -477,6 +778,45 @@ pub fn read_mcfg<R: AcpiPhysicalReader>(
     let table = read_sdt_from_rsdp(reader, rsdp_physical, *b"MCFG", scratch)?
         .ok_or(AcpiReadError::MissingMcfg)?;
     Mcfg::parse(table).map_err(AcpiReadError::Parse)
+}
+
+/// Read validated FADT/DSDT power controls supported by the x86 QEMU path.
+///
+/// Only System-I/O PM1 control blocks, an optional System-I/O reset register,
+/// and a bounded root-level AML `_S5_` package are accepted. This is not an AML
+/// interpreter or a general ACPI power-resource implementation.
+pub fn read_power_control<R: AcpiPhysicalReader>(
+    reader: &mut R,
+    rsdp_physical: u64,
+    scratch: &mut [u8; MAX_ACPI_STRUCTURE_SIZE],
+) -> Result<AcpiPowerControl, AcpiReadError<R::Error>> {
+    let fadt = read_sdt_from_rsdp(reader, rsdp_physical, *b"FACP", scratch)?
+        .ok_or(AcpiReadError::MissingFadt)?;
+    let fields = FadtPowerFields::parse(fadt).map_err(AcpiReadError::Parse)?;
+    read_sdt_at(reader, fields.dsdt_address, scratch)?;
+    let dsdt = Sdt::parse(scratch).map_err(AcpiReadError::Parse)?;
+    if dsdt.signature != *b"DSDT" {
+        return Err(AcpiReadError::Parse(AcpiError::NotDsdt));
+    }
+    let (sleep_type_a, sleep_type_b) =
+        parse_aml_s5(&dsdt.bytes[SDT_HEADER_SIZE..]).map_err(AcpiReadError::Parse)?;
+    Ok(AcpiPowerControl {
+        pm1a_control_port: fields.pm1a_control_port,
+        pm1b_control_port: fields.pm1b_control_port,
+        sleep_type_a,
+        sleep_type_b,
+        reset_register: fields.reset_register,
+    })
+}
+
+fn read_sdt_at<R: AcpiPhysicalReader>(
+    reader: &mut R,
+    physical_start: u64,
+    scratch: &mut [u8; MAX_ACPI_STRUCTURE_SIZE],
+) -> Result<(), AcpiReadError<R::Error>> {
+    read_physical(reader, physical_start, &mut scratch[..SDT_HEADER_SIZE])?;
+    let length = checked_sdt_length(scratch)?;
+    read_physical(reader, physical_start, &mut scratch[..length])
 }
 
 fn read_sdt_from_rsdp<'a, R: AcpiPhysicalReader>(
@@ -865,9 +1205,10 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        read_madt, read_mcfg, AcpiError, AcpiPhysicalReader, AcpiReadError, Madt, Mcfg,
-        McfgAddressError, Rsdp, Sdt, MAX_ACPI_ROOT_ENTRIES, MAX_ACPI_STRUCTURE_SIZE,
-        MAX_MCFG_ALLOCATIONS, RSDP_V1_SIZE,
+        parse_aml_s5, read_madt, read_mcfg, read_power_control, AcpiError, AcpiPhysicalReader,
+        AcpiReadError, FadtPowerFields, Madt, Mcfg, McfgAddressError, Rsdp, Sdt,
+        MAX_ACPI_ROOT_ENTRIES, MAX_ACPI_STRUCTURE_SIZE, MAX_MCFG_ALLOCATIONS, RSDP_V1_SIZE,
+        SDT_HEADER_SIZE,
     };
     use core::assert_eq;
     extern crate std;
@@ -982,6 +1323,53 @@ mod tests {
         reader
     }
 
+    fn write_gas(body: &mut [u8], table_offset: usize, width: u8, access: u8, address: u64) {
+        let offset = table_offset - SDT_HEADER_SIZE;
+        body[offset] = 1;
+        body[offset + 1] = width;
+        body[offset + 2] = 0;
+        body[offset + 3] = access;
+        body[offset + 4..offset + 12].copy_from_slice(&address.to_le_bytes());
+    }
+
+    fn make_fadt() -> std::vec::Vec<u8> {
+        let mut body = std::vec![0; 160];
+        body[40 - SDT_HEADER_SIZE..44 - SDT_HEADER_SIZE].copy_from_slice(&0x4000u32.to_le_bytes());
+        body[64 - SDT_HEADER_SIZE..68 - SDT_HEADER_SIZE].copy_from_slice(&0x404u32.to_le_bytes());
+        body[68 - SDT_HEADER_SIZE..72 - SDT_HEADER_SIZE].copy_from_slice(&0x408u32.to_le_bytes());
+        body[89 - SDT_HEADER_SIZE] = 2;
+        write_gas(&mut body, 116, 8, 1, 0xcf9);
+        body[128 - SDT_HEADER_SIZE] = 0x06;
+        body[140 - SDT_HEADER_SIZE..148 - SDT_HEADER_SIZE]
+            .copy_from_slice(&0x4000u64.to_le_bytes());
+        write_gas(&mut body, 172, 16, 2, 0x404);
+        write_gas(&mut body, 184, 16, 2, 0x408);
+        make_sdt(*b"FACP", &body)
+    }
+
+    fn power_fixture(xsdt: bool) -> FakeReader {
+        let rsdp_address = 0x1000;
+        let root_address = if xsdt { 0x2_0000_0000 } else { 0x2000 };
+        let fadt_address = 0x3000;
+        let dsdt_address = 0x4000;
+        let aml = [
+            0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0a, 0x05, 0x0a, 0x05,
+        ];
+        let root_body = if xsdt {
+            root_address_entry_u64(fadt_address)
+        } else {
+            root_address_entry_u32(fadt_address)
+        };
+        let root = make_sdt(if xsdt { *b"XSDT" } else { *b"RSDT" }, &root_body);
+        let dsdt = make_sdt(*b"DSDT", &aml);
+        let mut reader = FakeReader::default();
+        reader.add_region(rsdp_address, make_rsdp(root_address, xsdt));
+        reader.add_region(root_address, root);
+        reader.add_region(fadt_address, make_fadt());
+        reader.add_region(dsdt_address, dsdt);
+        reader
+    }
+
     fn mcfg_allocation(base: u64, segment: u16, start_bus: u8, end_bus: u8) -> std::vec::Vec<u8> {
         let mut bytes = std::vec![0; 16];
         bytes[..8].copy_from_slice(&base.to_le_bytes());
@@ -1050,6 +1438,53 @@ mod tests {
         assert_eq!(
             read_madt(&mut reader, 0x1000, &mut scratch),
             Err(AcpiReadError::ZeroRootPointer)
+        );
+    }
+
+    #[test]
+    fn reads_validated_power_controls_from_rsdt_and_xsdt() {
+        for xsdt in [false, true] {
+            let mut reader = power_fixture(xsdt);
+            let mut scratch = [0; MAX_ACPI_STRUCTURE_SIZE];
+            let power = read_power_control(&mut reader, 0x1000, &mut scratch).unwrap();
+            assert_eq!(power.pm1a_control_port(), 0x404);
+            assert_eq!(power.pm1b_control_port(), Some(0x408));
+            assert_eq!(power.sleep_type_a(), 5);
+            assert_eq!(power.sleep_type_b(), 5);
+            let reset = power.reset_register().unwrap();
+            assert_eq!(reset.port(), 0xcf9);
+            assert_eq!(reset.value(), 0x06);
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_fadt_registers_and_aml_sleep_definitions() {
+        let mut invalid_space = make_fadt();
+        invalid_space[172] = 0;
+        let length = invalid_space.len();
+        set_checksum(&mut invalid_space, 9, length);
+        assert_eq!(
+            FadtPowerFields::parse(Sdt::parse(&invalid_space).unwrap()),
+            Err(AcpiError::InvalidPowerRegister)
+        );
+
+        let mut mismatch = make_fadt();
+        mismatch[64..68].copy_from_slice(&0x405u32.to_le_bytes());
+        let length = mismatch.len();
+        set_checksum(&mut mismatch, 9, length);
+        assert_eq!(
+            FadtPowerFields::parse(Sdt::parse(&mismatch).unwrap()),
+            Err(AcpiError::InvalidPowerRegister)
+        );
+
+        assert_eq!(parse_aml_s5(&[]), Err(AcpiError::MissingSleepType));
+        assert_eq!(
+            parse_aml_s5(&[0x08, b'_', b'S', b'5', b'_', 0x12, 0x06, 0x02, 0x0a, 0x08, 0x0a, 0x05]),
+            Err(AcpiError::InvalidSleepType)
+        );
+        assert_eq!(
+            parse_aml_s5(&[0x08, b'_', b'S', b'5', b'_', 0x12, 0x02, 0x00]),
+            Err(AcpiError::InvalidSleepPackage)
         );
     }
 

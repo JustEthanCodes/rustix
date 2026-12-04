@@ -56,9 +56,29 @@ storage-smoke:
 storage-write-smoke:
     python3 scripts/boot.py storage-write-smoke
 
+# Probe the RDSEED-backed CSPRNG under QEMU's max CPU model, then restore the default image.
+random-smoke:
+    python3 scripts/boot.py random-smoke
+
+# Verify CMOS RTC wall-clock conversion and reporting under OVMF.
+wall-clock-smoke: image
+    python3 scripts/boot.py wall-clock-smoke
+
+# Verify validated ACPI S5 shutdown in OVMF; restore the default image afterward.
+acpi-shutdown-smoke:
+    python3 scripts/boot.py acpi-shutdown-smoke
+
+# Verify the validated FADT reset path in OVMF; restore the default image afterward.
+acpi-reboot-smoke:
+    python3 scripts/boot.py acpi-reboot-smoke
+
 # Verify RWFS file replacement across two OVMF boots of the same disposable disk.
 storage-rwfs-smoke:
     python3 scripts/boot.py storage-rwfs-smoke
+
+# Verify normal QEMU boot mounts persistent RWFS before starting Crabshell.
+storage-boot-smoke:
+    python3 scripts/boot.py storage-boot-smoke
 
 # Run bundled init in Ring 3 and verify syscalls, nested spawn, reuse, exec, and teardown in QEMU.
 process-smoke:
@@ -92,5 +112,5 @@ run: image
 test:
     cargo test --workspace --lib
 
-# Run formatting, host tests, target checks, and the boot, scheduler, input, and process QEMU smokes.
-verify: fmt test check smoke uefi-smoke storage-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke
+# Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
+verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke

@@ -80,6 +80,14 @@ pub struct RwfsNodeMetadata {
     pub identity: FileIdentity,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RwfsDirectoryEntry {
+    pub node: RwfsNode,
+    pub name: [u8; 32],
+    pub name_len: usize,
+    pub metadata: RwfsNodeMetadata,
+}
+
 #[derive(Clone, Copy)]
 struct RwfsInode {
     kind: u8,
@@ -610,6 +618,44 @@ impl<D: WritableBlockDevice> Rwfs<D> {
             size: inode.size,
             identity: inode.identity()?,
         })
+    }
+
+    /// Return the `ordinal`th live child after checking directory read/search access.
+    pub fn directory_entry(
+        &self,
+        directory: RwfsNode,
+        ordinal: usize,
+        credentials: Credentials,
+    ) -> Result<Option<RwfsDirectoryEntry>, CheckpointError> {
+        self.ensure_fresh()?;
+        if self.inode(directory)?.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        self.require_access(directory.0, credentials, Access::Read)?;
+        self.require_access(directory.0, credentials, Access::Execute)?;
+        let mut current = 0;
+        for (index, inode) in self.metadata.inodes[..self.metadata.inode_count]
+            .iter()
+            .enumerate()
+            .skip(1)
+        {
+            if inode.kind != 0 && usize::from(inode.parent) == directory.0 {
+                if current == ordinal {
+                    return Ok(Some(RwfsDirectoryEntry {
+                        node: RwfsNode(index),
+                        name: inode.name,
+                        name_len: usize::from(inode.name_len),
+                        metadata: RwfsNodeMetadata {
+                            kind: inode.kind()?,
+                            size: inode.size,
+                            identity: inode.identity()?,
+                        },
+                    }));
+                }
+                current += 1;
+            }
+        }
+        Ok(None)
     }
 
     pub fn check_access(
@@ -1651,6 +1697,48 @@ mod tests {
         let disk = filesystem.into_device();
         assert_eq!(disk.operations, 0);
         assert_eq!(disk.sectors, before);
+    }
+
+    #[test]
+    fn enumerates_directory_entries_with_access_checks() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let user = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        filesystem
+            .create_file(filesystem.root_node(), "note", root, 0o022, b"data")
+            .unwrap();
+        filesystem
+            .create_directory(filesystem.root_node(), "docs", root, 0o022)
+            .unwrap();
+        filesystem
+            .set_mode(filesystem.root_node(), root, FileMode::new(0o700).unwrap())
+            .unwrap();
+        let first = filesystem
+            .directory_entry(filesystem.root_node(), 0, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&first.name[..first.name_len], b"note");
+        assert_eq!(first.metadata.kind, RwfsNodeKind::File);
+        let second = filesystem
+            .directory_entry(filesystem.root_node(), 1, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(&second.name[..second.name_len], b"docs");
+        assert_eq!(second.metadata.kind, RwfsNodeKind::Directory);
+        assert_eq!(
+            filesystem.directory_entry(filesystem.root_node(), 2, root),
+            Ok(None)
+        );
+        assert_eq!(
+            filesystem.directory_entry(filesystem.root_node(), 0, user),
+            Err(CheckpointError::PermissionDenied)
+        );
     }
 
     #[test]

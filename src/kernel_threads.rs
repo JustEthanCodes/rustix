@@ -22,8 +22,15 @@ use rustix_kernel::scheduler::{
 use rustix_kernel::time::AtomicTickCounter;
 
 const MAX_THREADS: usize = rustix_kernel::process::MAX_PROCESSES;
-const THREAD_STACK_PAGES: usize = 4;
-const THREAD_STACK_STRIDE: u64 = (THREAD_STACK_PAGES as u64 + 1) * PAGE_SIZE;
+// Process scheduler and syscall-entry stacks stay at four pages each, while
+// RWFS mutations get a dedicated, larger kernel-shell scheduler stack.
+#[cfg(any(
+    all(target_os = "none", feature = "boot-userspace"),
+    feature = "probe-kernel-threads"
+))]
+const PROCESS_STACK_PAGES: usize = 4;
+const SHELL_STACK_PAGES: usize = 32;
+const THREAD_STACK_STRIDE: u64 = (SHELL_STACK_PAGES as u64 + 1) * PAGE_SIZE;
 const THREAD_STACK_VIRTUAL_BASE: u64 = 0xffff_c400_0000_0000;
 /// Per-task TSS.RSP0 syscall entry stacks, parallel to the scheduler stacks.
 /// Each slot owns one guarded stack in each window for its whole lifetime.
@@ -97,6 +104,7 @@ struct KernelThreadRuntime {
     fx_state: [FxSaveArea; CONTEXT_COUNT],
     thread_ids: [Option<ThreadId>; MAX_THREADS],
     stack_virtual_starts: [Option<u64>; MAX_THREADS],
+    stack_pages: [usize; MAX_THREADS],
     #[cfg(all(target_os = "none", feature = "boot-userspace"))]
     entry_stack_tops: [Option<u64>; MAX_THREADS],
     entries: [Option<ThreadEntry>; MAX_THREADS],
@@ -128,6 +136,7 @@ impl KernelThreadRuntime {
             fx_state: [FxSaveArea::INITIAL; CONTEXT_COUNT],
             thread_ids: [None; MAX_THREADS],
             stack_virtual_starts: [None; MAX_THREADS],
+            stack_pages: [0; MAX_THREADS],
             #[cfg(all(target_os = "none", feature = "boot-userspace"))]
             entry_stack_tops: [None; MAX_THREADS],
             entries: [None; MAX_THREADS],
@@ -302,6 +311,7 @@ pub fn run_shell<M: CandidatePageTableMemory>(
             runtime_pointer,
             entry,
             argument,
+            SHELL_STACK_PAGES,
         )
     };
     if spawned.is_err() {
@@ -372,15 +382,21 @@ pub(crate) fn prepare_process_stack_tables<M: CandidatePageTableMemory>(
     let flags = disable_interrupts();
     for slot in 0..MAX_THREADS {
         for base in [THREAD_STACK_VIRTUAL_BASE, ENTRY_STACK_VIRTUAL_BASE] {
-            let stack_start = match prepare_stack_region(candidate, allocator, cpu_info, slot, base)
-            {
+            let stack_start = match prepare_stack_region(
+                candidate,
+                allocator,
+                cpu_info,
+                slot,
+                PROCESS_STACK_PAGES,
+                base,
+            ) {
                 Ok(stack_start) => stack_start,
                 Err(error) => {
                     restore_interrupts(flags);
                     return Err(error);
                 }
             };
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
         }
     }
     restore_interrupts(flags);
@@ -418,6 +434,7 @@ pub(crate) unsafe fn spawn_process_task<M: CandidatePageTableMemory>(
         allocator,
         cpu_info,
         slot,
+        PROCESS_STACK_PAGES,
         THREAD_STACK_VIRTUAL_BASE,
     )?;
     let entry_stack_start = match prepare_stack_region(
@@ -425,44 +442,47 @@ pub(crate) unsafe fn spawn_process_task<M: CandidatePageTableMemory>(
         allocator,
         cpu_info,
         slot,
+        PROCESS_STACK_PAGES,
         ENTRY_STACK_VIRTUAL_BASE,
     ) {
         Ok(stack_start) => stack_start,
         Err(error) => {
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
             return Err(error);
         }
     };
-    let entry_stack_top = entry_stack_start + THREAD_STACK_PAGES as u64 * PAGE_SIZE;
+    let entry_stack_top = entry_stack_start + PROCESS_STACK_PAGES as u64 * PAGE_SIZE;
     let saved_rsp = match initialize_thread_stack(
         candidate,
         allocator,
         stack_start,
         slot,
+        PROCESS_STACK_PAGES,
         runtime_pointer.cast::<KernelThreadRuntime>(),
     ) {
         Ok(saved_rsp) => saved_rsp,
         Err(error) => {
-            rollback_stack(candidate, allocator, entry_stack_start, THREAD_STACK_PAGES);
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
             return Err(error);
         }
     };
     let thread = match runtime.policy.create_thread() {
         Ok(thread) if thread.slot_index() == slot => thread,
         Ok(_) => {
-            rollback_stack(candidate, allocator, entry_stack_start, THREAD_STACK_PAGES);
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
             return Err("scheduler slot and stack slot diverged");
         }
         Err(_) => {
-            rollback_stack(candidate, allocator, entry_stack_start, THREAD_STACK_PAGES);
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
             return Err("scheduler thread capacity exhausted");
         }
     };
     runtime.thread_ids[slot] = Some(thread);
     runtime.stack_virtual_starts[slot] = Some(stack_start);
+    runtime.stack_pages[slot] = PROCESS_STACK_PAGES;
     runtime.entry_stack_tops[slot] = Some(entry_stack_top);
     runtime.entries[slot] = Some(entry);
     runtime.arguments[slot] = argument;
@@ -496,12 +516,13 @@ pub(crate) unsafe fn reap_exited_process_task<M: CandidatePageTableMemory>(
     }
     let slot = thread.slot_index();
     if let Some(entry_top) = runtime.entry_stack_tops[slot].take() {
-        let entry_start = entry_top - THREAD_STACK_PAGES as u64 * PAGE_SIZE;
-        rollback_stack(candidate, allocator, entry_start, THREAD_STACK_PAGES);
+        let entry_start = entry_top - PROCESS_STACK_PAGES as u64 * PAGE_SIZE;
+        rollback_stack(candidate, allocator, entry_start, PROCESS_STACK_PAGES);
     }
     let stack_start =
         runtime.stack_virtual_starts[slot].unwrap_or_else(|| halt_on_stack_cleanup_failure());
-    rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+    rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
+    runtime.stack_pages[slot] = 0;
     runtime
         .policy
         .reap(thread)
@@ -654,10 +675,10 @@ pub(crate) fn reclaim_process_task_stacks<M: CandidatePageTableMemory>(
     let mut expected_frames = 0u64;
     for slot in 0..MAX_THREADS {
         if prepared.runtime.thread_ids[slot].is_some() {
-            expected_frames += THREAD_STACK_PAGES as u64;
+            expected_frames += prepared.runtime.stack_pages[slot] as u64;
         }
         if prepared.runtime.entry_stack_tops[slot].is_some() {
-            expected_frames += THREAD_STACK_PAGES as u64;
+            expected_frames += PROCESS_STACK_PAGES as u64;
         }
     }
     let flags = disable_interrupts();
@@ -746,6 +767,7 @@ pub fn smoke<M: CandidatePageTableMemory>(
         runtime_pointer,
         waiter_thread,
         0,
+        PROCESS_STACK_PAGES,
     );
     let second = if first.is_ok() {
         spawn_thread(
@@ -756,6 +778,7 @@ pub fn smoke<M: CandidatePageTableMemory>(
             runtime_pointer,
             signaler_thread,
             0,
+            PROCESS_STACK_PAGES,
         )
     } else {
         Err("waiter thread stack setup failed")
@@ -854,6 +877,7 @@ fn timer_preemption_smoke<M: CandidatePageTableMemory>(
         runtime_pointer,
         non_yielding_preemption_worker_a,
         ticks_pointer,
+        PROCESS_STACK_PAGES,
     );
     let second = if first.is_ok() {
         spawn_thread(
@@ -864,6 +888,7 @@ fn timer_preemption_smoke<M: CandidatePageTableMemory>(
             runtime_pointer,
             non_yielding_preemption_worker_b,
             ticks_pointer,
+            PROCESS_STACK_PAGES,
         )
     } else {
         Err("first preemption worker stack setup failed")
@@ -965,8 +990,12 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
     allocator: &mut FrameAllocator,
     cpu_info: &crate::arch::x86_64::cpu::CpuInfo,
     slot: usize,
+    stack_pages: usize,
     window_base: u64,
 ) -> Result<u64, &'static str> {
+    if stack_pages == 0 || stack_pages > SHELL_STACK_PAGES {
+        return Err("thread stack size is outside the supported range");
+    }
     let region_start = window_base
         .checked_add(
             (slot as u64)
@@ -978,7 +1007,7 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
         .checked_add(PAGE_SIZE)
         .ok_or("stack VA overflow")?;
 
-    for page in 0..=THREAD_STACK_PAGES {
+    for page in 0..=stack_pages {
         let address = region_start + page as u64 * PAGE_SIZE;
         if !matches!(
             candidate.walk(address),
@@ -1004,7 +1033,7 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
         executable: false,
         user_accessible: false,
     };
-    for (mapped_pages, page) in (0..THREAD_STACK_PAGES).enumerate() {
+    for (mapped_pages, page) in (0..stack_pages).enumerate() {
         let virtual_address = stack_start + page as u64 * PAGE_SIZE;
         let frame = allocator.allocate().ok_or_else(|| {
             rollback_stack(candidate, allocator, stack_start, mapped_pages);
@@ -1068,9 +1097,10 @@ fn initialize_thread_stack<M: CandidatePageTableMemory>(
     allocator: &mut FrameAllocator,
     stack_start: u64,
     slot: usize,
+    stack_pages: usize,
     runtime_pointer: *mut KernelThreadRuntime,
 ) -> Result<usize, &'static str> {
-    let stack_top = stack_start + THREAD_STACK_PAGES as u64 * PAGE_SIZE;
+    let stack_top = stack_start + stack_pages as u64 * PAGE_SIZE;
     let frame_word_count = 16;
     // SAFETY: The stack pages were just mapped supervisor RW/NX in the active
     // root and are exclusively owned by this runtime slot; IF is clear.
@@ -1087,7 +1117,7 @@ fn initialize_thread_stack<M: CandidatePageTableMemory>(
         kernel_thread_trampoline as *const () as usize,
     );
     let Some(saved_rsp) = saved_rsp else {
-        rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+        rollback_stack(candidate, allocator, stack_start, stack_pages);
         return Err("thread initial context frame did not fit");
     };
     Ok(saved_rsp)
@@ -1101,6 +1131,7 @@ fn spawn_thread<M: CandidatePageTableMemory>(
     runtime_pointer: *mut KernelThreadRuntime,
     entry: ThreadEntry,
     argument: usize,
+    stack_pages: usize,
 ) -> Result<ThreadId, &'static str> {
     let slot = free_thread_slot(runtime)?;
     let stack_start = prepare_stack_region(
@@ -1108,23 +1139,31 @@ fn spawn_thread<M: CandidatePageTableMemory>(
         allocator,
         cpu_info,
         slot,
+        stack_pages,
         THREAD_STACK_VIRTUAL_BASE,
     )?;
-    let saved_rsp =
-        initialize_thread_stack(candidate, allocator, stack_start, slot, runtime_pointer)?;
+    let saved_rsp = initialize_thread_stack(
+        candidate,
+        allocator,
+        stack_start,
+        slot,
+        stack_pages,
+        runtime_pointer,
+    )?;
     let thread = match runtime.policy.create_thread() {
         Ok(thread) if thread.slot_index() == slot => thread,
         Ok(_) => {
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, stack_pages);
             return Err("scheduler slot and stack slot diverged");
         }
         Err(_) => {
-            rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+            rollback_stack(candidate, allocator, stack_start, stack_pages);
             return Err("scheduler thread capacity exhausted");
         }
     };
     runtime.thread_ids[slot] = Some(thread);
     runtime.stack_virtual_starts[slot] = Some(stack_start);
+    runtime.stack_pages[slot] = stack_pages;
     runtime.entries[slot] = Some(entry);
     runtime.arguments[slot] = argument;
     runtime.saved_rsp[slot + 1] = saved_rsp;
@@ -1161,18 +1200,20 @@ fn reap_exited_stacks<M: CandidatePageTableMemory>(
         }
         #[cfg(all(target_os = "none", feature = "boot-userspace"))]
         if let Some(entry_top) = runtime.entry_stack_tops[slot].take() {
-            let entry_start = entry_top - THREAD_STACK_PAGES as u64 * PAGE_SIZE;
-            rollback_stack(candidate, allocator, entry_start, THREAD_STACK_PAGES);
+            let entry_start = entry_top - PROCESS_STACK_PAGES as u64 * PAGE_SIZE;
+            rollback_stack(candidate, allocator, entry_start, PROCESS_STACK_PAGES);
         }
         let stack_start =
             runtime.stack_virtual_starts[slot].unwrap_or_else(|| halt_on_stack_cleanup_failure());
-        rollback_stack(candidate, allocator, stack_start, THREAD_STACK_PAGES);
+        let stack_pages = runtime.stack_pages[slot];
+        rollback_stack(candidate, allocator, stack_start, stack_pages);
         runtime
             .policy
             .reap(thread)
             .unwrap_or_else(|_| halt_on_stack_cleanup_failure());
         runtime.thread_ids[slot] = None;
         runtime.stack_virtual_starts[slot] = None;
+        runtime.stack_pages[slot] = 0;
         runtime.entries[slot] = None;
         runtime.arguments[slot] = 0;
         runtime.deadlines[slot] = None;
