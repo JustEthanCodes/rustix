@@ -1,0 +1,106 @@
+# RWX CI for Rustix, mirroring .github/workflows/ci.yml as parallel tasks.
+#
+# Triggers:
+#   - Entire push/trail events (requires the RWX Entire integration and plugin).
+#   - `rwx run .rwx/ci.yml` from a local checkout (applies local edits as a patch).
+#
+# Each smoke task rebuilds the kernel/ISO with its probe features and restores
+# the default image, matching the GitHub Actions job split. `deps` installs
+# system packages, the pinned Rust toolchain, and warms the cargo registry
+# once; downstream tasks inherit its filesystem snapshot.
+
+on:
+  entire:
+    push:
+      init:
+        commit-sha: ${{ event.git.sha }}
+    trail:
+      init:
+        commit-sha: ${{ event.git.sha }}
+  cli:
+    init:
+      commit-sha: ${{ event.git.sha }}
+
+base:
+  image: ubuntu:26.04
+  config: rwx/base 1.2.2
+
+tasks:
+  # The repo is a public GitHub mirror on Entire (/gh/JustEthanCodes/rustix),
+  # so no clone token is needed; Entire push/trail events still trigger runs.
+  - key: code
+    call: git/clone 2.4.1
+    with:
+      repository: https://github.com/JustEthanCodes/rustix.git
+      ref: ${{ init.commit-sha }}
+
+  - key: system-packages
+    run: |
+      sudo apt-get update
+      sudo apt-get install --no-install-recommends -y \
+        build-essential \
+        ca-certificates \
+        just \
+        ovmf \
+        python-is-python3 \
+        qemu-system-x86 \
+        xorriso
+      sudo apt-get clean
+
+  # rust-toolchain.toml pins channel 1.99.1 plus the x86_64-unknown-none
+  # target and rustfmt; rustup provisions them on first cargo invocation.
+  - key: rust
+    use: code
+    call: rust-lang/install 1.1.2
+    with:
+      rust-version: 1.99.1
+    filter:
+      - rust-toolchain.toml
+
+  - key: deps
+    use: [system-packages, rust]
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      cargo fetch
+
+  - key: host-checks
+    timeout: 20m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just fmt test check build
+
+  - key: boot-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just smoke uefi-smoke input-smoke
+
+  - key: memory-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just active-map-smoke frame-smoke
+
+  - key: storage-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just storage-smoke
+
+  - key: scheduler-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just thread-smoke
+
+  - key: process-and-fault-smoke
+    timeout: 60m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just process-smoke userspace-failure-smoke user-fault-smoke fault-smoke
