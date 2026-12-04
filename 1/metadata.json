@@ -1,0 +1,68 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M90K2RX4KJZ29KSV8A5P914V",
+  "session_id": "single-cantaloupe",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-04T13:15:06.144970291Z",
+  "branch": "dev",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [
+    "Cargo.lock",
+    "Cargo.toml",
+    "Containerfile",
+    "crates/crabshell/src/lib.rs",
+    "docs/architecture/acpi.md",
+    "docs/architecture/crabshell.md",
+    "docs/architecture/storage.md",
+    "docs/architecture/time.md",
+    "docs/development/testing.md",
+    "docs/index.md",
+    "docs/roadmap/README.md",
+    "docs/security.md",
+    "justfile",
+    "scripts/boot.py",
+    "src/acpi.rs",
+    "src/arch/x86_64/mod.rs",
+    "src/arch/x86_64/power.rs",
+    "src/arch/x86_64/random.rs",
+    "src/arch/x86_64/rtc.rs",
+    "src/kernel_threads.rs",
+    "src/lib.rs",
+    "src/main.rs",
+    "src/power.rs",
+    "src/random.rs",
+    "src/rwfs.rs",
+    "src/shell.rs",
+    "src/time.rs",
+    "src/vfs.rs"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "82de0b064263",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 95149,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 189568,
+    "output_tokens": 2212,
+    "api_call_count": 12
+  },
+  "redaction": {
+    "replacements": 19,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 19,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 1
+  }
+}

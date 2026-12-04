@@ -3,7 +3,7 @@
   "checkpoint_id": "01M90K2RX4KJZ29KSV8A5P914V",
   "strategy": "manual-commit",
   "branch": "dev",
-  "checkpoints_count": 2,
+  "checkpoints_count": 3,
   "files_touched": [
     "Cargo.lock",
     "Cargo.toml",
@@ -21,10 +21,13 @@
     "scripts/boot.py",
     "src/acpi.rs",
     "src/arch/x86_64/mod.rs",
+    "src/arch/x86_64/power.rs",
     "src/arch/x86_64/random.rs",
     "src/arch/x86_64/rtc.rs",
+    "src/kernel_threads.rs",
     "src/lib.rs",
     "src/main.rs",
+    "src/power.rs",
     "src/random.rs",
     "src/rwfs.rs",
     "src/shell.rs",
@@ -38,17 +41,24 @@
       "compact_transcript": "/0/transcript.jsonl",
       "content_hash": "/0/content_hash.txt",
       "prompt": "/0/prompt.txt"
+    },
+    {
+      "metadata": "/1/metadata.json",
+      "transcript": "/1/full.jsonl",
+      "compact_transcript": "/1/transcript.jsonl",
+      "content_hash": "/1/content_hash.txt",
+      "prompt": "/1/prompt.txt"
     }
   ],
   "token_usage": {
-    "input_tokens": 129541,
+    "input_tokens": 224690,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 8832,
-    "output_tokens": 1897,
-    "api_call_count": 7
+    "cache_read_tokens": 198400,
+    "output_tokens": 4109,
+    "api_call_count": 19
   },
   "redaction": {
-    "replacements": 19,
+    "replacements": 38,
     "layers": {
       "betterleaks": 0,
       "connection_string": 0,
@@ -56,7 +66,7 @@
       "credential_value": 0,
       "credentialed_uri": 0,
       "entropy": 0,
-      "key_context": 19,
+      "key_context": 38,
       "provider_token": 0,
       "shell_stdin": 0
     }
