@@ -6,7 +6,7 @@
 - The `x86_64-unknown-none` target. The toolchain file requests it automatically; if needed, install it with `rustup target add x86_64-unknown-none`.
 - [`just`](https://just.systems/) to run the repository's named tasks.
 - Python 3.8 or newer (standard library only), with `python` on `PATH`; `xorriso`; and QEMU with `qemu-system-x86_64` for image creation and boot smoke tests.
-- OVMF firmware (the `ovmf` package on Ubuntu/WSL) for `just uefi-smoke` and `just verify`.
+- OVMF/edk2 firmware for `just uefi-smoke` and `just verify`: the `ovmf` package on Ubuntu/WSL, or a QEMU package that bundles edk2 firmware on macOS (MacPorts/Homebrew install it under `/opt/{local,homebrew}/share/qemu`).
 - A C compiler providing `cc` on Linux/WSL to build Limine's host utility from the pinned archive; Windows uses the bundled `limine.exe`.
 
 An ELF inspection tool such as `llvm-readelf` or `readelf` is useful when diagnosing linker output. The first image build downloads the pinned Limine v12.9.3 binary archive into `target/tools/` and verifies its published SHA-256 before extraction.

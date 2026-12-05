@@ -67,7 +67,7 @@ const _: [(); 16] = [(); core::mem::align_of::<FxSaveArea>()];
 static THREAD_TEST_TRACE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_RUNTIME: AtomicPtr<KernelThreadRuntime> = AtomicPtr::new(core::ptr::null_mut());
 static mut BOOTSTRAP_FX_STATE: FxSaveArea = FxSaveArea::INITIAL;
-#[export_name = "rustix_active_fpu_state_pointer"]
+#[unsafe(export_name = "rustix_active_fpu_state_pointer")]
 static ACTIVE_FX_STATE_POINTER: AtomicPtr<FxSaveArea> = AtomicPtr::new(core::ptr::null_mut());
 
 /// Initialize the IRQ assembly's FXSAVE destination before any IRQ route is armed.
@@ -1071,9 +1071,9 @@ fn prepare_stack_region<M: CandidatePageTableMemory>(
         };
         // SAFETY: The active root is current on this single CPU; IF is clear
         // throughout stack setup, and each mapping uses an allocator-owned frame.
-        if let Err(failure) =
-            unsafe { candidate.map_owned_page_active(allocator, frame, mapping, attributes) }
-        {
+        let mapping_result =
+            unsafe { candidate.map_owned_page_active(allocator, frame, mapping, attributes) };
+        if let Err(failure) = mapping_result {
             deallocate_or_halt(allocator, failure.frame);
             rollback_stack(candidate, allocator, stack_start, mapped_pages);
             return Err("thread stack mapping failed");

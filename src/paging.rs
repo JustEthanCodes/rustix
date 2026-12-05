@@ -2161,7 +2161,7 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
         cache_attributes: SelectedCacheAttributes,
     ) -> Result<(), ProcessPageMapFailure<M::Error>> {
         macro_rules! fail {
-            ($cause:expr, $retained:expr) => {
+            ($cause:expr_2021, $retained:expr_2021) => {
                 return Err(ProcessPageMapFailure {
                     cause: $cause,
                     frame,
@@ -3686,7 +3686,7 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
         active_operation: bool,
     ) -> Result<(), CandidateMapInternalFailure<M::Error>> {
         macro_rules! fail {
-            ($cause:expr, $retained:expr) => {
+            ($cause:expr_2021, $retained:expr_2021) => {
                 return Err(CandidateMapInternalFailure {
                     cause: $cause,
                     backing,

@@ -806,7 +806,7 @@ core::arch::global_asm!(
     ".size _start, . - _start",
 );
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rustix_start(entry_rsp: u64) -> ! {
     // Keep interrupts masked until FPU state and the IRQ save destination are ready.
     unsafe { core::arch::asm!("cli", options(nomem, nostack)) };
@@ -4058,14 +4058,15 @@ where
     for offset in (0..length).step_by(PAGE_SIZE as usize) {
         // SAFETY: The local byte is kernel stack storage; the helper accesses
         // user frames only through allocator-issued frame tokens.
-        if let Err(failure) = unsafe {
+        let copy_result = unsafe {
             roots.copy_from_user(
                 state.process,
                 virtual_address + offset,
                 &mut probe,
                 user_memory,
             )
-        } {
+        };
+        if let Err(failure) = copy_result {
             return Err(match failure.cause {
                 rustix_kernel::paging::ProcessUserCopyError::Memory(_) => SyscallError::Io,
                 _ => SyscallError::Fault,

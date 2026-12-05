@@ -1,11 +1,11 @@
 [workspace]
 members = ["crates/crabshell", "crates/rustix-user"]
-resolver = "2"
+resolver = "3"
 
 [package]
 name = "rustix-kernel"
 version = "0.1.0-m5b"
-edition = "2021"
+edition = "2024"
 build = "build.rs"
 publish = false
 license = "Apache-2.0"

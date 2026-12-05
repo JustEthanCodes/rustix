@@ -185,7 +185,7 @@ const _: [(); 16] = [(); core::mem::offset_of!(UserEntryState, previous)];
 const _: [(); 24] = [(); core::mem::offset_of!(UserEntryState, syscall_context)];
 const _: [(); 32] = [(); core::mem::offset_of!(UserEntryState, kernel_fx_state)];
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 static mut RUSTIX_ACTIVE_USER_ENTRY: *mut UserEntryState = core::ptr::null_mut();
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -252,7 +252,7 @@ const _: [(); 152] = [(); core::mem::offset_of!(ExceptionContext, rflags)];
 const _: [(); 160] = [(); core::mem::offset_of!(ExceptionContext, rsp)];
 const _: [(); 168] = [(); core::mem::offset_of!(ExceptionContext, ss)];
 
-extern "C" {
+unsafe extern "C" {
     static exception_stub_table: [usize; EXCEPTION_COUNT];
     static irq_stub_table: [usize; IRQ_STUB_COUNT];
     fn rustix_load_gdt(descriptor_table_pointer: *const DescriptorTablePointer);
@@ -328,7 +328,8 @@ unsafe fn initialize_gdt() {
 }
 
 unsafe fn initialize_idt() {
-    let idt_entries = core::ptr::addr_of_mut!(IDT.0).cast::<IdtEntry>();
+    // SAFETY: This runs once during bootstrap before the IDT is loaded or IRQs are enabled.
+    let idt_entries = unsafe { core::ptr::addr_of_mut!(IDT.0).cast::<IdtEntry>() };
     let stubs = core::ptr::addr_of!(exception_stub_table).cast::<usize>();
 
     for vector in 0..EXCEPTION_COUNT {
@@ -379,9 +380,11 @@ unsafe fn initialize_idt() {
     // non-present gates that would cascade into #GP with no diagnostics.
     for vector in IRQ_UNWIRED_FIRST_VECTOR..=IRQ_UNWIRED_LAST_VECTOR {
         // SAFETY: The assembly table provides one stub for each vector.
-        let handler =
-            unsafe { irq_stubs.add(IRQ_VECTOR_COUNT + (vector - IRQ_UNWIRED_FIRST_VECTOR)) }.read()
-                as u64;
+        let handler = unsafe {
+            irq_stubs
+                .add(IRQ_VECTOR_COUNT + (vector - IRQ_UNWIRED_FIRST_VECTOR))
+                .read()
+        } as u64;
         // SAFETY: `vector` is bounded by the statically allocated 256-entry IDT.
         unsafe {
             idt_entries
@@ -632,7 +635,7 @@ pub unsafe fn register_irq_handler(
 }
 
 /// Device IRQ target called by the normalized assembly stubs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rustix_irq_dispatch(vector: u64) {
     // SAFETY: guard records this entry frame for the heap's debug checks; it
     // decrements automatically on every return path.
@@ -659,7 +662,7 @@ pub extern "C" fn rustix_irq_dispatch(vector: u64) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rustix_syscall_dispatch(context: *mut rustix_kernel::syscall::SyscallContext) {
     use rustix_kernel::syscall::{
         sanitize_user_syscall_return_frame, SyscallArguments, UserIretFrame,
@@ -778,7 +781,7 @@ fn fatal_irq_halt() -> ! {
 }
 
 /// Fatal exception target called by the assembly stubs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn rustix_exception_dispatch(context: *const ExceptionContext) -> ! {
     // SAFETY: The common assembly stub passes a pointer to its normalized stack
     // frame, which remains live for the duration of this non-returning handler.

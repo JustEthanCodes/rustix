@@ -47,20 +47,23 @@ tasks:
         xorriso
       sudo apt-get clean
 
-  # rust-toolchain.toml pins channel 1.99.1 plus the x86_64-unknown-none
-  # target and rustfmt; rustup provisions them on first cargo invocation.
+  # rust-toolchain.toml pins channel 1.99.1 plus the rustfmt component and
+  # the x86_64-unknown-none target. rust-lang/install cannot be used here:
+  # it installs the combined rust tarball without rustup, so the toml's
+  # targets/components are never applied. Install rustup instead and let it
+  # provision the pinned toolchain with both extras.
   - key: rust
-    use: code
-    call: rust-lang/install 1.1.2
-    with:
-      rust-version: 1.99.1
-    filter:
-      - rust-toolchain.toml
+    run: |
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+      export PATH="$HOME/.cargo/bin:$PATH"
+      rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-none --component rustfmt
 
   - key: deps
-    use: [system-packages, rust]
+    use: [code, system-packages, rust]
     run: |
       export PATH="$HOME/.cargo/bin:$PATH"
+      rustup target add x86_64-unknown-none
+      rustup component add rustfmt
       cargo fetch
 
   - key: host-checks

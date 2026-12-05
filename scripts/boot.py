@@ -271,12 +271,15 @@ def build_image() -> None:
 
 
 def find_ovmf_firmware() -> tuple[Path, Path | None]:
-    """Find a known installed OVMF image or CODE/VARS pair."""
+    """Find a known installed OVMF/edk2 image or CODE/VARS pair."""
     directories = (
         Path("/usr/share/ovmf"),
         Path("/usr/share/OVMF"),
         Path("/usr/share/qemu"),
         Path("/usr/share/edk2/ovmf"),
+        # macOS QEMU packages (MacPorts/Homebrew) ship edk2 firmware here.
+        Path("/opt/local/share/qemu"),
+        Path("/opt/homebrew/share/qemu"),
     )
     combined_names = ("OVMF.fd", "ovmf.fd")
     for directory in directories:
@@ -292,9 +295,22 @@ def find_ovmf_firmware() -> tuple[Path, Path | None]:
             if code.is_file() and variables.is_file():
                 return code.resolve(), variables.resolve()
 
+    # QEMU's bundled edk2 firmware uses edk2-<arch>-{code,vars}.fd names and
+    # only ships an i386 VARS template even for the x86_64 image.
+    for directory in directories:
+        for code_name in ("edk2-x86_64-code.fd", "edk2-i386-code.fd"):
+            code = directory / code_name
+            if not code.is_file():
+                continue
+            for vars_name in ("edk2-x86_64-vars.fd", "edk2-i386-vars.fd"):
+                variables = directory / vars_name
+                if variables.is_file():
+                    return code.resolve(), variables.resolve()
+
     raise BuildError(
         "OVMF firmware was not found in standard system locations; "
-        "install the 'ovmf' package (for example, 'sudo apt install ovmf')"
+        "install the 'ovmf' package (for example, 'sudo apt install ovmf') "
+        "or a QEMU package that bundles edk2 firmware"
     )
 
 

@@ -50,7 +50,7 @@ core::arch::global_asm!(
     "    ret",
 );
 
-extern "C" {
+unsafe extern "C" {
     /// Saves the current cooperative context and resumes another one.
     ///
     /// This is a normal SysV ABI function. `old_rsp` must point to a writable,

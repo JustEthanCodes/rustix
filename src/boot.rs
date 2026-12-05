@@ -25,11 +25,11 @@ const BASE_REVISION_REQUEST_ID: [u64; 2] = [0xf956_2b2d_5c95_a6c8, 0x6a7b_3849_4
 const REQUESTED_BOOT_STACK_SIZE: u64 = 256 * 1024;
 
 #[used]
-#[link_section = ".limine_requests_start"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests_start"))]
 static REQUESTS_START_MARKER: [u64; 4] = REQUESTS_START;
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut BASE_REVISION_REQUEST: [u64; 3] = [
     BASE_REVISION_REQUEST_ID[0],
     BASE_REVISION_REQUEST_ID[1],
@@ -37,7 +37,7 @@ static mut BASE_REVISION_REQUEST: [u64; 3] = [
 ];
 
 #[used]
-#[link_section = ".limine_requests_end"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests_end"))]
 static REQUESTS_END_MARKER: [u64; 2] = REQUESTS_END;
 
 #[repr(C)]
@@ -101,7 +101,7 @@ struct RsdpResponse {
 }
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest {
     id: [
         0xc7b1_dd30_df4c_8b88,
@@ -115,7 +115,7 @@ static mut STACK_SIZE_REQUEST: StackSizeRequest = StackSizeRequest {
 };
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut HHDM_REQUEST: Request<HhdmResponse> = Request {
     id: [
         0xc7b1_dd30_df4c_8b88,
@@ -128,7 +128,7 @@ static mut HHDM_REQUEST: Request<HhdmResponse> = Request {
 };
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut EXECUTABLE_ADDRESS_REQUEST: Request<ExecutableAddressResponse> = Request {
     id: [
         0xc7b1_dd30_df4c_8b88,
@@ -141,7 +141,7 @@ static mut EXECUTABLE_ADDRESS_REQUEST: Request<ExecutableAddressResponse> = Requ
 };
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut MEMORY_MAP_REQUEST: Request<MemoryMapResponse> = Request {
     id: [
         0xc7b1_dd30_df4c_8b88,
@@ -154,7 +154,7 @@ static mut MEMORY_MAP_REQUEST: Request<MemoryMapResponse> = Request {
 };
 
 #[used]
-#[link_section = ".limine_requests"]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".limine_requests"))]
 static mut RSDP_REQUEST: Request<RsdpResponse> = Request {
     id: [
         0xc7b1_dd30_df4c_8b88,

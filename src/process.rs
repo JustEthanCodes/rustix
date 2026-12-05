@@ -523,7 +523,8 @@ where
                 ));
             }
         };
-        if crate::paging::zero_user_frame(&frame, user_memory).is_err() {
+        let zero_result = crate::paging::zero_user_frame(&frame, user_memory);
+        if zero_result.is_err() {
             return Err(cleanup_failed_user_program(
                 roots,
                 allocator,
@@ -576,9 +577,9 @@ where
                 ));
             }
         };
-        if let Err(failure) =
-            roots.map_user_page(allocator, process, frame, mapping, cache_attributes)
-        {
+        let mapping_result =
+            roots.map_user_page(allocator, process, frame, mapping, cache_attributes);
+        if let Err(failure) = mapping_result {
             return Err(cleanup_failed_user_program(
                 roots,
                 allocator,

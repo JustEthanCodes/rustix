@@ -52,7 +52,7 @@ const EXEC_TARGET_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustix-exec-target.elf"));
 
 #[cfg(rustix_child_probe)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     let stack_pointer: u64;
     // SAFETY: Reading the current stack register does not access memory.
@@ -92,7 +92,7 @@ pub extern "C" fn _start() -> ! {
     not(rustix_exec_probe),
     not(rustix_exec_target_probe)
 ))]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     #[cfg(all(rustix_fault_probe, not(rustix_invalid_syscall_return_probe)))]
     trigger_user_fault();
@@ -105,19 +105,19 @@ pub extern "C" fn _start() -> ! {
 }
 
 #[cfg(rustix_spawner_probe)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     rustix_user::run_main(spawner_main)
 }
 
 #[cfg(rustix_exec_probe)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     rustix_user::run_main(exec_main)
 }
 
 #[cfg(rustix_exec_target_probe)]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     rustix_user::run_main(exec_target_main)
 }
