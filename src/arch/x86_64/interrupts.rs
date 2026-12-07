@@ -1207,6 +1207,10 @@ rustix_enter_user:
     jz rustix_syscall_fatal_entry
     mov qword ptr [r12], rsp
     fxsave64 [r12 + 32]
+    # Enter Ring 3 with a clean x87/SSE image: user code must never observe
+    # kernel scratch registers or a previous process's saved FPU state.
+    lea rax, [rip + rustix_initial_fpu_state]
+    fxrstor64 [rax]
     mov rax, qword ptr [rip + RUSTIX_ACTIVE_USER_ENTRY]
     mov qword ptr [r12 + 16], rax
     mov qword ptr [rip + RUSTIX_ACTIVE_USER_ENTRY], r12

@@ -1248,6 +1248,11 @@ fn validate_fs_metadata(
             if ancestor == 0 {
                 break;
             }
+            // Ancestors with a higher index than `inode` have not been
+            // validated yet, so their parent field is still untrusted.
+            if ancestor >= metadata.inode_count {
+                return Err(CheckpointError::InvalidMetadata);
+            }
             ancestor = metadata.inodes[ancestor].parent as usize;
         }
         if ancestor != 0 {
@@ -1610,6 +1615,35 @@ mod tests {
             decode_fs_metadata(&encoded[..length], TEST_DISK_SECTORS as u64),
             Err(CheckpointError::InvalidMetadata)
         ));
+    }
+
+    #[test]
+    fn rejects_out_of_range_ancestor_chain_without_panicking() {
+        let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
+        // Inode 1's parent is the higher-index inode 2, whose own parent is out
+        // of range. Inode 2 has not been validated yet when inode 1's ancestor
+        // chain is walked, so the walk must bounds-check every hop.
+        metadata.inodes[1] = RwfsInode {
+            kind: 1,
+            name_len: 1,
+            parent: 2,
+            mode: 0o755,
+            ..RwfsInode::EMPTY
+        };
+        metadata.inodes[1].name[0] = b'a';
+        metadata.inodes[2] = RwfsInode {
+            kind: 1,
+            name_len: 1,
+            parent: u16::MAX,
+            mode: 0o755,
+            ..RwfsInode::EMPTY
+        };
+        metadata.inodes[2].name[0] = b'b';
+        metadata.inode_count = 3;
+        assert_eq!(
+            validate_fs_metadata(&metadata, true),
+            Err(CheckpointError::InvalidMetadata)
+        );
     }
 
     #[test]

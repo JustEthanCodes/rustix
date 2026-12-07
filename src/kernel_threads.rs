@@ -51,10 +51,14 @@ const _: [(); QUEUE_COUNT] = [(); MAX_THREADS + 2];
 struct FxSaveArea([u8; 512]);
 
 impl FxSaveArea {
+    /// Clean x87/SSE image equivalent to FNINIT plus the default MXCSR:
+    /// control word 0x037f, empty abridged tag word, zero data registers, and
+    /// MXCSR 0x1f80.
     const INITIAL: Self = {
         let mut bytes = [0; 512];
         bytes[0] = 0x7f;
         bytes[1] = 0x03;
+        bytes[4] = 0xff;
         bytes[24] = 0x80;
         bytes[25] = 0x1f;
         Self(bytes)
@@ -67,6 +71,10 @@ const _: [(); 16] = [(); core::mem::align_of::<FxSaveArea>()];
 static THREAD_TEST_TRACE: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_RUNTIME: AtomicPtr<KernelThreadRuntime> = AtomicPtr::new(core::ptr::null_mut());
 static mut BOOTSTRAP_FX_STATE: FxSaveArea = FxSaveArea::INITIAL;
+/// Clean x87/SSE image loaded before Ring 3 entry so a new user process never
+/// inherits kernel scratch registers or a previous process's saved state.
+#[unsafe(export_name = "rustix_initial_fpu_state")]
+static INITIAL_FX_STATE: FxSaveArea = FxSaveArea::INITIAL;
 #[unsafe(export_name = "rustix_active_fpu_state_pointer")]
 static ACTIVE_FX_STATE_POINTER: AtomicPtr<FxSaveArea> = AtomicPtr::new(core::ptr::null_mut());
 
@@ -487,6 +495,9 @@ pub(crate) unsafe fn spawn_process_task<M: CandidatePageTableMemory>(
     runtime.entries[slot] = Some(entry);
     runtime.arguments[slot] = argument;
     runtime.saved_rsp[slot + 1] = saved_rsp;
+    // A reused slot must not restore the previous occupant's x87/SSE image on
+    // first switch-in.
+    runtime.fx_state[slot + 1] = FxSaveArea::INITIAL;
     Ok((thread, entry_stack_top))
 }
 
@@ -532,6 +543,7 @@ pub(crate) unsafe fn reap_exited_process_task<M: CandidatePageTableMemory>(
     runtime.entries[slot] = None;
     runtime.arguments[slot] = 0;
     runtime.deadlines[slot] = None;
+    runtime.fx_state[slot + 1] = FxSaveArea::INITIAL;
     Ok(())
 }
 
@@ -1167,6 +1179,9 @@ fn spawn_thread<M: CandidatePageTableMemory>(
     runtime.entries[slot] = Some(entry);
     runtime.arguments[slot] = argument;
     runtime.saved_rsp[slot + 1] = saved_rsp;
+    // A reused slot must not restore the previous occupant's x87/SSE image on
+    // first switch-in.
+    runtime.fx_state[slot + 1] = FxSaveArea::INITIAL;
     Ok(thread)
 }
 
@@ -1217,6 +1232,7 @@ fn reap_exited_stacks<M: CandidatePageTableMemory>(
         runtime.entries[slot] = None;
         runtime.arguments[slot] = 0;
         runtime.deadlines[slot] = None;
+        runtime.fx_state[slot + 1] = FxSaveArea::INITIAL;
     }
 }
 
