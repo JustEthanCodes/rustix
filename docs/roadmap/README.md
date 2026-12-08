@@ -8,15 +8,16 @@ This roadmap describes an incremental path from the current bare-metal kernel to
 - [Milestone 1 — validated boot state and machine diagnostics](#milestone-1--validated-boot-state-and-machine-diagnostics-done)
 - [Milestone 2 — memory ownership, paging, heap, and exceptions](#milestone-2--memory-ownership-paging-heap-and-exceptions-done)
 - [Milestone 3 — IRQs, time, and kernel scheduling](#milestone-3--irqs-time-and-kernel-scheduling-done-locally-single-vcpu-smp-deferred)
-- [Milestone 4 — isolated processes and syscall ABI](#milestone-4--isolated-processes-and-syscall-abi)
-- [Milestone 5 — VFS, storage, and device ownership](#milestone-5--vfs-storage-and-device-ownership)
+- [Milestone 4 — isolated processes and syscall ABI](#milestone-4--isolated-processes-and-syscall-abi-done-locally-bounded-single-vcpu-scope)
+- [Milestone 5 — VFS, storage, and device ownership](#milestone-5--vfs-storage-and-device-ownership-done-locally-for-bounded-q35ovmf-scope)
 - [Milestone 6 — initial userspace and command-line utilities](#milestone-6--initial-userspace-and-command-line-utilities)
-- [Milestone 7 — ARM64 platform support](#milestone-7--arm64-aarch64-platform-support-long-term)
+- [Milestone 7 — deferred work and validation debt](#milestone-7--deferred-work-and-validation-debt)
 - [Milestone 8 — graphical console and GUI](#milestone-8--graphical-console-and-gui-long-term)
-- [Milestone 9 — Rust SDK expansion](#milestone-9--rust-sdk-expansion-long-term)
-- [Milestone 10 — networking](#milestone-10--networking-long-term-after-drivers-and-process-isolation)
-- [Milestone 11 — installation, updates, and physical security](#milestone-11--installation-updates-and-physical-security-long-term)
-- [Milestone 12 — Linux guest environments](#milestone-12--linux-guest-environments-wsl-2inspired-exploratory-after-milestone-11)
+- [Milestone 9 — ARM64 platform support](#milestone-9--arm64-aarch64-platform-support-long-term)
+- [Milestone 10 — Rust SDK expansion](#milestone-10--rust-sdk-expansion-long-term)
+- [Milestone 11 — networking](#milestone-11--networking-long-term-after-drivers-and-process-isolation)
+- [Milestone 12 — installation, updates, and physical security](#milestone-12--installation-updates-and-physical-security-long-term)
+- [Milestone 13 — Linux guest environments](#milestone-13--linux-guest-environments-wsl-2inspired-exploratory-after-milestone-12)
 
 ## How to read status
 
@@ -31,23 +32,25 @@ This roadmap describes an incremental path from the current bare-metal kernel to
 - **Milestone 1: validation criteria met for the current Limine path.** The bounded boot snapshot, memory-range classification, and CPUID reporting were covered by host tests and QEMU reporting; the Limine pointer-readability trust boundary remains explicit.
 - **Milestone 2: local exit criteria met on 2026-10-24; hosted CI observed, physical-hardware validation pending.** The boot path owns and activates a clone of Limine's reachable page-table hierarchy, preserves inherited mappings, hardens kernel HHDM aliases to R/NX or RW/NX while retaining PAT attributes, invalidates stale translations on CR3 transitions, and retains table-frame tokens. `just verify`, `just frame-smoke`, and `just fault-smoke` passed after final review; QEMU exercised the active-PCID/CR3 invalidation path with CR4.PGE clear. The PGE-toggle path is statically reviewed but was not exercised by this QEMU configuration. The successful 2026-11-06 hosted `just verify` run covers the published Milestone 2 state, but not today's uncommitted changes. Broad mapping policy, reclamation, IRQ-safe allocation, and physical-hardware validation remain outside this milestone's completed scope.
 - **Milestone 4: bounded single-vCPU scope complete and locally verified.** `just verify` passed on 2026-11-24 with 195 kernel host tests, target check/build, BIOS/OVMF boot, scheduler/input, process, and fault smokes. The default boot launches bundled init; the bounded runtime supports generation-safe process slots, reusable TSS entry stacks, nested child-originated spawn, and append-only `exec` (syscall 11). QEMU coverage includes nested spawn, slot reuse, orphan cleanup, exec replacement and old-image reclamation, shell fallback on failed launch, and malformed syscall-return termination. The runtime remains cooperative, IF-disabled, and limited to four concurrent processes. General scheduling, curated kernel mappings, SMP, and physical-hardware validation remain future work.
-- **Milestone 5a: bounded read-only storage slice locally validated on 2026-12-01; physical-hardware validation remains pending.** `ReadOnlyFilesystem`, volatile `RamFs`, the eight-mount path router, and 16-slot read-only descriptor contract are host-tested; descriptor operations are not integrated with process/syscall filesystem I/O. Boot validates copied MCFG windows, temporarily maps ECAM read-only/UC, and performs bounded PCI discovery. The opt-in OVMF `just storage-smoke` path selected the transitional `1af4:1001` device, issued read-only DMA through a bounded legacy split queue, mounted the deterministic ROFS v1 image, looked up `/docs/note`, and verified bytes across a sector boundary. It also exercised an unsupported-request device error and a suppressed-notify timeout; reset and bus-master-clear readback were required before DMA frame reclamation. `src/dma.rs` ownership transitions and `src/block.rs` bounds/errors have host coverage; ROFS host tests cover valid mount/lookup/read, malformed metadata, and I/O failure propagation. The default `just fmt`, `just test` (224 kernel tests plus workspace tests), `just check`, and `just build` passed on 2026-12-01. A full `just verify` attempt also reached the fault-smoke sequence but hit the local 180-second command limit before completion. The storage-smoke workflow restored the default release image after completion. This evidence is limited to the configured QEMU q35/OVMF path: no IOMMU isolation, non-coherent DMA support, physical-hardware validation, writable storage, partition discovery, or process/syscall filesystem interface is claimed. Milestone 5b and later work remain planned.
+- **Milestone 5a: bounded read-only storage slice locally validated on 2026-12-01; physical-hardware validation remains pending.** `ReadOnlyFilesystem`, volatile `RamFs`, the eight-mount path router, and 16-slot read-only descriptor contract are host-tested; descriptor operations are not integrated with process/syscall filesystem I/O. Boot validates copied MCFG windows, temporarily maps ECAM read-only/UC, and performs bounded PCI discovery. The opt-in OVMF `just storage-smoke` path selected the transitional `1af4:1001` device, issued read-only DMA through a bounded legacy split queue, mounted the deterministic ROFS v1 image, looked up `/docs/note`, and verified bytes across a sector boundary. It also exercised an unsupported-request device error and a suppressed-notify timeout; reset and bus-master-clear readback were required before DMA frame reclamation. `src/dma.rs` ownership transitions and `src/block.rs` bounds/errors have host coverage; ROFS host tests cover valid mount/lookup/read, malformed metadata, and I/O failure propagation. The default `just fmt`, `just test` (224 kernel tests plus workspace tests), `just check`, and `just build` passed on 2026-12-01. A full `just verify` attempt also reached the fault-smoke sequence but hit the local 180-second command limit before completion. The storage-smoke workflow restored the default release image after completion. This evidence is limited to the configured QEMU q35/OVMF path: no IOMMU isolation, non-coherent DMA support, physical-hardware validation, writable storage, partition discovery, or process/syscall filesystem interface is claimed.
+- **Milestone 5b: writable filesystem, permissions, and platform services met locally on 2026-12-04 for the bounded q35/OVMF QEMU scope.** `just verify` and `just storage-boot-smoke` passed: normal `just run` provisioning mounts persistent RWFS when available and exposes the distinct `pfs` namespace while ordinary paths remain volatile RAM. `src/rwfs.rs` implements a persistent 64-inode schema with owner/group/mode enforcement, atomic whole-file replacement, and checkpoint recovery; `just storage-rwfs-smoke` verified a `pfs`-written file across a cold QEMU restart and remount. `just random-smoke` and `just wall-clock-smoke` covered the bounded ChaCha20/RDSEED-gated CSPRNG and CMOS RTC, and the ACPI shutdown/reboot smokes covered no-volume power transitions. Physical media, in-guest RWFS power-transition recovery, power-loss validation, generic VFS/process-syscall integration, and user-space filesystem utilities remain pending or deferred to later milestones.
 
 ## Dependency path
 
 ```text
-Reliable boot
-    -> validated boot state
-    -> owned mappings + frame allocation + heap + fault diagnostics
-    -> timer/IRQ model + scheduler + IRQ-safe locking + timer preemption
-    -> isolated processes + syscall ABI
-    -> M5a PCI/DMA + block I/O + read-only/basic VFS
-    -> M5b writable filesystem + permissions + platform services
+Reliable boot (done locally)
+    -> validated boot state (done locally)
+    -> owned mappings + frame allocation + heap + fault diagnostics (done locally)
+    -> timer/IRQ model + scheduler + IRQ-safe locking + timer preemption (done locally, single-vCPU)
+    -> isolated processes + syscall ABI (done locally, bounded single-vCPU scope)
+    -> M5a PCI/DMA + block I/O + read-only/basic VFS (done locally, q35/OVMF)
+    -> M5b writable filesystem + permissions + platform services (done locally, q35/OVMF)
     -> M6 initial userland + separate Rust SDK crate
-    -> M7 ARM64 platform + M8 GUI and application interfaces
-    -> M9 expanded Rust SDK for established Rustix services
-    -> M10 networking + M11 installation/updates
-    -> M12 optional Linux guest VM environment
+    -> M7 deferred-work consolidation (M0–M6 deferrals not needed by M6)
+    -> M8 GUI and application interfaces + M9 ARM64 platform
+    -> M10 expanded Rust SDK for established Rustix services
+    -> M11 networking + M12 installation/updates
+    -> M13 optional Linux guest VM environment
 ```
 
 Some device-driver work can proceed in parallel after the core ownership, locking, and testing rules exist. It must not bypass them with direct, unreviewed hardware access.
@@ -189,7 +192,7 @@ The current source includes host-tested bounded ACPI parsing and span authorizat
 
 ---
 
-## Milestone 4 — isolated processes and syscall ABI
+## Milestone 4 — isolated processes and syscall ABI (DONE locally; bounded single-vCPU scope)
 
 Userspace begins only after page tables, exception handling, scheduling, and controlled memory allocation are trustworthy. The syscall ABI is a product interface and must not emerge accidentally from internal functions. Milestone 3's single-vCPU IRQ-safe locking and timer-preemption gate is locally validated; this enables scheduler progress but does not by itself make user code isolated or safe. SMP remains outside this milestone.
 
@@ -216,7 +219,7 @@ A small controlled `init` process should start from a reproducible image, write 
 
 ---
 
-## Milestone 5 — VFS, storage, and device ownership
+## Milestone 5 — VFS, storage, and device ownership (DONE locally for bounded q35/OVMF scope)
 
 Keep the current RAM filesystem as a bootstrap/test implementation. Persistence and device drivers require explicit block ownership, error handling, and recovery behavior. Split this milestone into M5a (PCI/DMA, block I/O, and a read-only/basic VFS slice) and M5b (writable storage, permissions, and platform services) so each checkpoint has a bounded validation target.
 
@@ -242,7 +245,7 @@ M5b's bounded q35/OVMF QEMU scope was locally validated on 2026-12-04. Ordinary 
 - [x] Add persistent write/read/remount and failure-injection integration tests; never claim persistence from an in-memory cache alone. Host tests cut each replacement write/flush boundary and verify old-or-new recovery; `just storage-rwfs-smoke` prepares a file on a disposable disk and verifies it after remount in a second OVMF boot using a fresh QEMU process. This is a cold restart, not an in-guest ACPI reboot.
 - [x] Define the planned top-level filesystem layout: `/home`, `/root`, `/etc`, `/usr`, `/dev`, `/proc`, `/sys`, `/tmp`, `/var`, `/run`, `/mnt`, `/media`, and `/boot`, plus `/usr/sbin`. Document that `/proc` and `/sys` are future virtual interfaces, `/dev` exposes device interfaces, `/tmp` and `/run` are volatile, and mount-point and boot-file usage depends on later storage/boot design.
 - [x] Specify filesystem ownership and permission metadata. RWFS persists owner/group/mode, applies default creation modes and umask, and checks owner/group/other read, write, and execute access. `set_mode` is limited to the inode owner or UID 0. Remove and non-replacing rename enforce parent write+execute permissions and sticky-directory ownership (UID 0, directory owner, or entry owner); tests exercise a `01777` directory and confirm unrelated users cannot remove or rename another user's entries. The same policy supports `/tmp` and later `/home/Public/`; generic VFS/syscall integration remains future work.
-- [x] Specify that `/etc` and `/usr` are root-owned and writable only by root, while normal users may read configuration and execute permitted programs. Keep readable account metadata separate from a root-only credential file containing password hashes. Reserve `/usr/Apps` for globally installed `.app` GUI applications and `/usr/bin` for globally installed `.bin` command-line tools; `/usr/sbin` is reserved for system-administration tools if needed.
+- [x] Specify that `/etc` and `/usr` are root-owned and writable only by root, while normal users may read configuration and execute permitted programs. Keep readable account metadata separate from a root-only credential file containing password hashes. Reserve `/usr/Apps` for globally installed `.app` GUI applications and `/usr/bin` for globally installed extensionless command-line tools; `/usr/sbin` is reserved for system-administration tools if needed.
 - [x] Provide a software CSPRNG before password hashing or security-sensitive random values. `src/random.rs` wraps ChaCha20, bounds output requests and reseeds, and returns explicit errors without predictable fallback; the RDSEED backend is CPUID-gated, bounded-retry, and performs basic repeated-word/all-zero checks. Host tests cover deterministic stream behavior, initialization failure, unavailable entropy, oversized requests, and fail-closed reseed behavior. `just random-smoke` validates RDSEED initialization and output under QEMU `-cpu max`; normal QEMU boot without RDSEED reports the service unavailable. This uses one current hardware seed source, is not independently entropy-diverse or physically validated, and is not a production-security claim.
 - [x] Provide wall-clock time before persistent audit logs require calendar timestamps. The early-boot CMOS RTC reader takes bounded stable snapshots and converts BCD/binary, 12/24-hour values to Unix seconds under the documented assumption that the RTC is configured to UTC; its two-digit year uses a 1970–2069 pivot. Invalid or unavailable RTC data is reported without halting or inventing a fallback. PIT monotonic time remains the source for elapsed-time and timeout calculations. Host conversion tests and `just wall-clock-smoke` validate the pure policy and QEMU/OVMF success path; physical RTC accuracy, timezone configuration, and unavailable-hardware behavior remain unvalidated.
 - [x] Validate bounded shutdown/reboot operations and flush-before-transition failure behavior. FADT/DSDT parsing, host flush-order tests, and isolated no-volume OVMF/QEMU probes passed locally as part of `just verify` on 2026-12-04. This does not yet flush the RWFS mount during a normal transition; physical hardware and persistence across in-guest RWFS reboot remain unvalidated.
@@ -298,6 +301,7 @@ The planned filesystem layout is illustrated below. This is a directory-layout p
 
 - [ ] Build on the minimal `init` process and syscall/runtime foundations from Milestone 4. Establish executable search, environment, current directory, descriptor inheritance, and process startup rules using the VFS.
 - [ ] Create an initial Rust-only Rustix SDK as a separate workspace crate, independent of kernel internals and the bundled `rustix-init` payload. The SDK may build on the lower-level `rustix-user` syscall-wrapper crate, but must expose its own documented application-facing surface. Package the supported target/build configuration, linker/startup requirements, and a reproducible way to build a standalone Rust application outside the kernel build and run it through the normal application-launch path. Validate with a sample app and an end-to-end build/load/run test. Go, Java, C/C++, and other toolchains require separate compiler/runtime/ABI work and are deferred.
+- [ ] Specify and implement filesystem-backed process launch before user tools run from the system image. ABI v1 has no `open`/`read`, descriptors 1–2 are console streams only, and `spawn`/`exec` accept ELF images from user memory; the M6 exit criteria require tools to run from a reproducible filesystem image. Add append-only ABI calls for file open/read and file-backed exec or spawn-by-path, VFS-backed file descriptors for RWFS, and per-process working-directory/path resolution. Update `docs/architecture/syscall-abi.md` before implementing; do not repurpose existing syscall numbers.
 
 **M6a exit criteria:** the separate SDK crate builds a standalone Rust application reproducibly outside the kernel build, and that application loads and runs through the documented application-launch path with an end-to-end test. Only interfaces backed by implemented Rustix services are exposed.
 
@@ -307,38 +311,42 @@ The planned filesystem layout is illustrated below. This is a directory-layout p
 - [ ] Create the first regular account through installation or first-boot setup and grant it administrator privileges. Later accounts are standard users by default; root can explicitly grant or revoke administrator status. Run a text login prompt on the serial/terminal console and start the shell under the authenticated user's identity. Do not permit direct root login during normal operation; GUI login is deferred to the GUI milestone.
 - [ ] Create `/home/{username}/` for each regular user and `/root/` for the root account. Give regular-user homes `Apps/`, `Desktop/`, `Documents/`, `Downloads/`, `Pictures/`, `Videos/`, `.local/`, `.config/`, and `.bin/` directories. Homes and newly created files are private by default. Use owner/group/other read, write, and execute permissions initially; defer ACLs.
 - [ ] Create `/home/Public/` when a second account is added. All users may read it and add files; only a file's owner or root may change or remove that file. Implement and test this with sticky-directory semantics rather than ordinary `rwx` bits alone.
-- [ ] Keep `/etc` and `/usr` root-owned and writable only by root. Normal users may read configuration and execute permitted programs. Store readable account metadata separately from password hashes, which must be in a root-only credential file. Global `.app` files go in `/usr/Apps/`; global `.bin` tools go in `/usr/bin/`.
+- [ ] Keep `/etc` and `/usr` root-owned and writable only by root. Normal users may read configuration and execute permitted programs. Store readable account metadata separately from password hashes, which must be in a root-only credential file. Global `.app` files go in `/usr/Apps/`; global extensionless command-line tools go in `/usr/bin/`.
 - [ ] Provide a root-only `userctl` command-line tool for creating, disabling, removing, and administering accounts, changing passwords, and granting or revoking administrator privileges. Account removal disables login but preserves the home directory unless file deletion is explicitly requested.
 - [ ] Provide designated, administrator-controlled recovery media that can reset any local account, including an administrator account, without a separate recovery secret in the initial design. Document that this alone does not protect against physical attackers; secure boot and disk encryption are separate future security work.
+- [ ] Specify a kernel-mediated privilege mechanism for `sudo`, `userctl`, `shutdown`, and `reboot` before implementing them. RWFS does not support setuid/setgid bits, so file permissions alone cannot grant root execution; define how the kernel authorizes a privileged operation on behalf of an authenticated administrator and how the invoking identity is verified.
 - [ ] Restrict `sudo` to administrators; require the invoking administrator's password for every invocation, with no credential caching. Run the requested command as root using a restricted trusted command path, not the caller's environment. Add increasing delays after repeated failed password attempts rather than permanent account lockout. Record successful and failed privileged actions in `/var/log/` without logging passwords.
-- [ ] Establish normal command lookup order as `~/.bin/` before `/usr/bin/`; `sudo` must use its restricted trusted system path instead of inheriting the user's search path.
-- [ ] Port or adapt Crabshell into a userspace terminal application that uses only the documented syscall/VFS interfaces. Introduce TTY and PTY abstractions for serial and later graphical terminals so the shell does not depend on a specific device.
-- [ ] Move `cp`, `mv`, `mkdir`, and future command-line utilities into separate application crates using the shared userspace runtime and `.bin` suffix. Preinstall the initial tools in the reproducible system image. Later per-user installation copies files into `~/.bin/`; global installation into `/usr/bin/` requires root. Never silently overwrite a same-named tool; defer package management, dependency tracking, and automatic updates.
+- [ ] Establish normal command lookup order as `~/.bin/` before `/usr/bin/`; `sudo` must use its restricted trusted system path instead of inheriting the user's search path. Define the full search semantics: whether `PATH` is configurable or fixed, whether the current directory is ever searched (default: no), where shell builtins fit, and whether the per-user tool directory stays `~/.bin/` or is renamed now that tools are extensionless. Specify the login environment (`HOME`, `USER`, `PATH`) set by the serial login prompt.
+- [ ] Port or adapt Crabshell into a userspace terminal application that uses only the documented syscall/VFS interfaces. Introduce TTY and PTY abstractions for serial and later graphical terminals so the shell does not depend on a specific device. Specify line-editing behavior (echo, backspace/delete, escape sequences) alongside the planned quoting, escaping, and history, and test it through the TTY/PTY interface.
+- [ ] Move `cp`, `mv`, `mkdir`, and future command-line utilities into separate application crates using the shared userspace runtime, with no file extension (macOS-style). Preinstall the initial tools in the reproducible system image. Later per-user installation copies files into `~/.bin/`; global installation into `/usr/bin/` requires root. Never silently overwrite a same-named tool; defer package management, dependency tracking, and automatic updates.
 - [ ] Track the installed image size and per-binary contributions as the static utility set grows. Keep `librustix` lean and `no_std`-friendly, avoid duplicating embedded resources across tools, and set explicit image/storage budgets before adding many separately linked utilities.
 - [ ] Add bounded pipe buffers and a minimal process-control model: foreground process groups, `SIGINT` for `Ctrl+C`, `SIGCHLD`/wait status for child exit, and a basic `kill` mechanism. Implement these before enabling pipelines, redirection, or interrupting a foreground command. Keep semantics explicit and tested rather than claiming full POSIX job control.
 - [ ] Add command-line quoting, escaping, and history only with parser tests; enable redirection and pipelines only after the corresponding descriptor, pipe, TTY/PTY, and signal semantics are implemented.
 - [ ] Defer installation of single-file GUI `.app` files into `~/Apps/` or `/usr/Apps/` to the GUI milestone. Initial installation there is copying a file and removal is deleting it; global installation requires root, and name conflicts must never silently overwrite an existing app.
-- [ ] Add administrator-only `shutdown` and `reboot` user commands as separate `.bin` command crates, using the Milestone 5 kernel/platform operations.
+- [ ] Add administrator-only `shutdown` and `reboot` user commands as separate extensionless command crates, using the Milestone 5 kernel/platform operations.
 - [ ] Add integration tests for login identity, account-ID allocation, password verification and failure delays, private homes, `/home/Public/` sticky-directory behavior, `/etc` and `/usr` write restrictions, `sudo` authorization and trusted command lookup, `userctl` authorization, account recovery, process signals/wait status, pipes, foreground `Ctrl+C`, and launching tools as user processes. Verify password hashes are not exposed and credentials never appear in logs.
 
-**M6 exit criteria:** the M6a standalone Rust SDK/application path passes its end-to-end test. For M6b, the userspace shell and basic `.bin` tools run as separate processes from a reproducible filesystem image; process isolation claims are limited to explicitly documented and tested guarantees, including user/kernel mapping permissions, syscall pointer validation, process teardown, and the shared-kernel-mapping limitations. Local login and account administration enforce the documented identity and permission model; account, `sudo`, recovery, TTY, process-control, and command-launch tests pass; no shell command directly calls kernel-private VFS internals. The SDK remains Rust-only; additional programming languages are deferred.
+**M6 exit criteria:** the M6a standalone Rust SDK/application path passes its end-to-end test. For M6b, the userspace shell and basic extensionless command-line tools run as separate processes from a reproducible filesystem image; process isolation claims are limited to explicitly documented and tested guarantees, including user/kernel mapping permissions, syscall pointer validation, process teardown, and the shared-kernel-mapping limitations. Local login and account administration enforce the documented identity and permission model; account, `sudo`, recovery, TTY, process-control, and command-launch tests pass; no shell command directly calls kernel-private VFS internals. The SDK remains Rust-only; additional programming languages are deferred.
 
 ---
 
-## Milestone 7 — ARM64 (AArch64) platform support (long-term)
+## Milestone 7 — deferred work and validation debt
 
-The current implementation targets x86_64. Add ARM64 as a separate platform backend without weakening the existing x86_64 path or implying feature parity. Start with one documented emulator configuration and expand only when its boot, memory, interrupt, and device contracts are validated.
+Milestones 0–6 were deliberately bounded slices; each recorded deferrals in its status notes, exit criteria, and architecture documents. This milestone revisits that debt before the GUI/ARM64/SDK tracks expand the surface area again. Anything Milestone 6 depends on (for example, filesystem-backed process launch and the process/syscall VFS integration) is implemented there, not deferred here. Everything else deferred from earlier milestones is either implemented and validated now, explicitly re-deferred to a named later milestone with rationale, or documented as unsupported — no silent drops.
 
 ### Planned work
 
-- [ ] Select and document the initial AArch64 execution environment, firmware/boot protocol, Rust target, linker layout, entry state, and supported CPU/platform assumptions. Use QEMU `virt` as the first repeatable emulator target.
-- [ ] Add an isolated AArch64 architecture backend and target-specific build/boot configuration; preserve the working x86_64 target and share code only where the architecture-independent contract is clear.
-- [ ] Establish a minimal boot path with bounded serial diagnostics and validated boot metadata, kernel-image bounds, stack state, and usable-memory ownership. Reject unsupported or malformed handoff state visibly.
-- [ ] Implement the architecture-specific exception/vector setup, translation-table and cache-maintenance operations, timer, and interrupt-controller path required by the kernel's supported runtime. Keep privileged instructions and raw MMIO access narrow and documented.
-- [ ] Adapt the existing kernel services incrementally to explicit architecture interfaces. Keep features unavailable on AArch64 disabled rather than silently approximating their behavior.
-- [ ] Add host tests for architecture-independent policy and repeatable AArch64 QEMU tests for boot, diagnostics, memory setup, and configured interrupt/timer behavior. Track physical-hardware validation separately.
+- [ ] Audit every deferral recorded in Milestones 0–6 and classify each item: required by M6 (already handled there), implementable now, or genuinely long-term. Record the disposition for each deferred item.
+- [ ] RWFS reclamation: extents and tombstoned inode slots are append-only and never reclaimed today. Implement bounded reclamation with failure-injection coverage, or document a deliberate retention policy if unbounded growth is accepted within the fixed disk budget.
+- [ ] Streaming writes and appends: RWFS currently supports whole-file create/replace only. Implement the streaming/append contract specified in `docs/architecture/storage.md`, including the positive-short-count and no-space behavior, or narrow the documented contract explicitly.
+- [ ] Partition-table discovery: add validated partition parsing before physical-media support, or document that raw-sector images remain the only supported layout.
+- [ ] Writable-volume power transitions: connect RWFS flush to normal ACPI shutdown/reboot (today only no-volume transitions flush) and validate persistence across an in-guest RWFS reboot and simulated power loss.
+- [ ] DMA hardening for physical targets: evaluate non-coherent DMA cache maintenance and IOMMU isolation requirements; implement what the selected physical hardware demands or document the QEMU-only limitation explicitly.
+- [ ] Memory/process debt: evaluate reclamation of the retained old page-table root and inherited leaf frames, a curated kernel mapping policy beyond the shared Limine-derived upper half, and general process scheduling beyond the bounded cooperative four-process runtime (unless M6 forces it earlier).
+- [ ] SMP: decide explicitly whether it remains long-term. If attempted here or later, it requires its own ownership, locking, and TLB-shootdown design; it is not implied by this milestone.
+- [ ] Physical-hardware validation: exercise boot, storage, and power transitions on real hardware where available; keep QEMU-only evidence labeled as such.
 
-**Exit criteria:** the documented AArch64 QEMU target boots the Rustix kernel through a validated platform initialization path, runs the explicitly supported kernel services with integration evidence, and leaves the existing x86_64 validation path passing. This milestone does not claim userspace or full feature parity across architectures.
+**Exit criteria:** every deferral recorded in Milestones 0–6 has a documented disposition — implemented and validated, re-deferred to a named later milestone with rationale, or explicitly unsupported. Affected `just` smokes and `just verify` pass, and `docs/architecture/*` and this roadmap agree on what remains deferred.
 
 ---
 
@@ -361,7 +369,24 @@ A GUI is intentionally downstream of stable memory management, interrupts/input,
 
 ---
 
-## Milestone 9 — Rust SDK expansion (long-term)
+## Milestone 9 — ARM64 (AArch64) platform support (long-term)
+
+The current implementation targets x86_64. Add ARM64 as a separate platform backend without weakening the existing x86_64 path or implying feature parity. Start with one documented emulator configuration and expand only when its boot, memory, interrupt, and device contracts are validated.
+
+### Planned work
+
+- [ ] Select and document the initial AArch64 execution environment, firmware/boot protocol, Rust target, linker layout, entry state, and supported CPU/platform assumptions. Use QEMU `virt` as the first repeatable emulator target.
+- [ ] Add an isolated AArch64 architecture backend and target-specific build/boot configuration; preserve the working x86_64 target and share code only where the architecture-independent contract is clear.
+- [ ] Establish a minimal boot path with bounded serial diagnostics and validated boot metadata, kernel-image bounds, stack state, and usable-memory ownership. Reject unsupported or malformed handoff state visibly.
+- [ ] Implement the architecture-specific exception/vector setup, translation-table and cache-maintenance operations, timer, and interrupt-controller path required by the kernel's supported runtime. Keep privileged instructions and raw MMIO access narrow and documented.
+- [ ] Adapt the existing kernel services incrementally to explicit architecture interfaces. Keep features unavailable on AArch64 disabled rather than silently approximating their behavior.
+- [ ] Add host tests for architecture-independent policy and repeatable AArch64 QEMU tests for boot, diagnostics, memory setup, and configured interrupt/timer behavior. Track physical-hardware validation separately.
+
+**Exit criteria:** the documented AArch64 QEMU target boots the Rustix kernel through a validated platform initialization path, runs the explicitly supported kernel services with integration evidence, and leaves the existing x86_64 validation path passing. This milestone does not claim userspace or full feature parity across architectures.
+
+---
+
+## Milestone 10 — Rust SDK expansion (long-term)
 
 Milestone 6 establishes a separate Rust SDK crate and a small standalone-app workflow. This milestone turns that starting point into the comprehensive, well-documented Rust application platform for the Rustix services that earlier milestones actually provide. It is Rust-only: other language toolchains and runtimes are separate future projects, not source-to-Rust translation features.
 
@@ -373,7 +398,7 @@ Milestone 6 establishes a separate Rust SDK crate and a small standalone-app wor
 - [ ] Provide reusable application startup, panic/error reporting, allocation support, and common Rust utility abstractions without exposing kernel internals or requiring applications to link the kernel.
 - [ ] Provide project templates, build/link configuration, local run/debug workflows, and reproducible packaging for standalone Rust applications. Keep the normal kernel build and SDK application builds independently invocable.
 - [ ] After the GUI milestone's application interfaces exist, add Rust SDK bindings and examples for the documented window, event, and rendering APIs. Do not expose a GUI API before a supported windowing contract exists.
-- [ ] Keep Milestone 9 APIs limited to services implemented by this point. Networking bindings are added with Milestone 10 after its network interfaces exist; they are not a prerequisite for completing this SDK milestone. Do not promise general sockets or protocol support ahead of implementation.
+- [ ] Keep Milestone 10 APIs limited to services implemented by this point. Networking bindings are added with Milestone 11 after its network interfaces exist; they are not a prerequisite for completing this SDK milestone. Do not promise general sockets or protocol support ahead of implementation.
 - [ ] Add runnable sample applications and compatibility tests that exercise SDK releases against supported Rustix images, including ABI mismatch and unsupported-call behavior.
 - [ ] Document SDK security boundaries: safe wrappers cannot compensate for kernel bugs, and all user pointers, handles, and external data remain subject to kernel validation.
 
@@ -381,7 +406,7 @@ Milestone 6 establishes a separate Rust SDK crate and a small standalone-app wor
 
 ---
 
-## Milestone 10 — networking (long-term, after drivers and process isolation)
+## Milestone 11 — networking (long-term, after drivers and process isolation)
 
 Networking is not implied by the current device drivers. The initial target should be a tightly scoped virtual-device path with clear ownership and bounded buffers.
 
@@ -398,7 +423,7 @@ Networking is not implied by the current device drivers. The initial target shou
 
 ---
 
-## Milestone 11 — installation, updates, and physical security (long-term)
+## Milestone 12 — installation, updates, and physical security (long-term)
 
 This milestone depends on persistent storage. Local installation and update workflows can precede networking; remote update-server integration additionally depends on the networking and GUI milestones. Recovery media by itself is not protection against physical attackers.
 
@@ -406,7 +431,7 @@ This milestone depends on persistent storage. Local installation and update work
 
 - [ ] Define a reproducible installer for placing Rustix on a target disk, including partition/boot setup, first-boot account creation, failure handling, and recovery. Preserve a supported local/offline install path.
 - [ ] Define system upgrade transactions with integrity checks, safe interruption behavior, and rollback or recovery after a failed upgrade. Do not report success until changes are durable.
-- [ ] Add a package manager for both `.app` GUI applications and `.bin` command-line tools. Support per-user and system-wide installation/removal; system-wide changes require root. Keep package/dependency metadata and file ownership consistent with the filesystem policy.
+- [ ] Add a package manager for both `.app` GUI applications and extensionless command-line tools. Support per-user and system-wide installation/removal; system-wide changes require root. Keep package/dependency metadata and file ownership consistent with the filesystem policy.
 - [ ] Require signed update metadata and packages, verified before installation. Trust Rustix's official signing keys for system updates; require explicit user trust for third-party user-app publishers or repositories. In-app updaters must use the same verification policy.
 - [ ] Route system-application updates through Rustix system updates and the package manager. Allow user-installed applications to update through either a verified in-app updater or the package manager.
 - [ ] Once networking and the GUI are available, let the GUI check an update server and fetch eligible system and application updates. Keep the local/offline update path available.
@@ -416,7 +441,7 @@ This milestone depends on persistent storage. Local installation and update work
 
 ---
 
-## Milestone 12 — Linux guest environments (WSL 2–inspired; exploratory, after Milestone 11)
+## Milestone 13 — Linux guest environments (WSL 2–inspired; exploratory, after Milestone 12)
 
 The long-term goal is to run Linux applications by hosting a real Linux kernel in a virtual machine, rather than translating Linux system calls into Rustix services. This is inspired by WSL 2's virtualized-kernel approach, not a promise to reproduce WSL's Windows integration or compatibility. Rustix would act as the host OS and hypervisor environment; the guest kernel would provide Linux's application ABI. This milestone depends on a mature Rustix host, persistent storage, device ownership, and a reviewed virtualization and isolation design. It is a separate direction from Rustix's native Rust SDK and does not make Linux applications native Rustix processes.
 

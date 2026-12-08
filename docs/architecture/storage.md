@@ -71,7 +71,7 @@ This is a target layout, not a claim that these directories or services exist in
 | `/etc` | Root-owned configuration; normal users may read permitted files but cannot modify them. |
 | `/usr` | Root-owned system software and shared data; normal users may read and execute permitted files. |
 | `/usr/Apps` | Globally installed `.app` GUI applications. |
-| `/usr/bin` | Globally installed `.bin` command-line tools. |
+| `/usr/bin` | Globally installed extensionless command-line tools. |
 | `/usr/sbin` | Reserved for system-administration tools if needed. |
 | `/dev` | Device interfaces; it is not ordinary persistent file storage. |
 | `/proc`, `/sys` | Future virtual interfaces, not ordinary on-disk directories. |
@@ -89,7 +89,7 @@ Persistent inode records store a `u32` owner UID, a `u32` primary GID, and mode 
 
 ### Planned account and system-file policy
 
-`/etc` and `/usr` are root-owned and writable only by root; ordinary users may read permitted configuration and execute permitted programs. Readable account identifiers, home paths, and shell names are separate from a root-only credential file containing password hashes (planned paths: `/etc/passwd` and `/etc/shadow`). `/usr/Apps` reserves globally installed `.app` GUI applications, `/usr/bin` reserves `.bin` command-line tools, and `/usr/sbin` remains reserved for administration tools if needed. This is a policy specification, not an implemented account database or authorization boundary.
+`/etc` and `/usr` are root-owned and writable only by root; ordinary users may read permitted configuration and execute permitted programs. Readable account identifiers, home paths, and shell names are separate from a root-only credential file containing password hashes (planned paths: `/etc/passwd` and `/etc/shadow`). `/usr/Apps` reserves globally installed `.app` GUI applications, `/usr/bin` reserves extensionless command-line tools, and `/usr/sbin` remains reserved for administration tools if needed. This is a policy specification, not an implemented account database or authorization boundary.
 
 ### No-space and partial-write contract
 
