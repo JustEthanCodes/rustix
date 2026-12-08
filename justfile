@@ -114,3 +114,7 @@ test:
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
 verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
+
+# Run fmt/tests/checks, then every QEMU smoke concurrently; each smoke builds in an isolated target dir.
+verify-parallel: fmt test check
+    python3 scripts/boot.py verify-parallel

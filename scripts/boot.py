@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import select
 import shutil
 import socket
@@ -24,7 +25,16 @@ import zlib
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_DIR = ROOT / "target"
+# RUSTIX_TARGET_DIR isolates boot artifacts (ISO, serial logs, disk images,
+# OVMF temp dirs) so `verify-parallel` workers can run concurrently; it defaults
+# to the shared target/ directory used by every serial workflow.
+TARGET_DIR = Path(os.environ.get("RUSTIX_TARGET_DIR", ROOT / "target"))
+# CARGO_TARGET_DIR is honored by cargo itself; mirroring it here keeps the
+# expected kernel ELF path consistent with wherever the build actually landed.
+CARGO_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", TARGET_DIR))
+# The pinned Limine tool cache stays shared across workdirs: it is read-only
+# after the first verified extraction and must not be duplicated per worker.
+TOOLS_DIR = ROOT / "target" / "tools"
 LIMINE_VERSION = "12.9.3"
 LIMINE_ARCHIVE_NAME = "limine-binary.zip"
 # Provenance: SHA-256 of limine-binary.zip v12.9.3 as published for the
@@ -38,7 +48,7 @@ LIMINE_ARCHIVE_URL = (
     "https://github.com/Limine-Bootloader/Limine/releases/download/"
     f"v{LIMINE_VERSION}/{LIMINE_ARCHIVE_NAME}"
 )
-KERNEL = TARGET_DIR / "x86_64-unknown-none" / "release" / "rustix"
+KERNEL = CARGO_TARGET_DIR / "x86_64-unknown-none" / "release" / "rustix"
 ISO_ROOT = TARGET_DIR / "rustix-iso-root"
 ISO_PATH = TARGET_DIR / "rustix.iso"
 
@@ -85,11 +95,27 @@ def safe_extract(archive: zipfile.ZipFile, destination: Path) -> None:
 
 
 def ensure_limine() -> tuple[Path, Path]:
-    cache = TARGET_DIR / "tools" / f"limine-{LIMINE_VERSION}"
-    archive_path = TARGET_DIR / "tools" / LIMINE_ARCHIVE_NAME
+    cache = TOOLS_DIR / f"limine-{LIMINE_VERSION}"
+    archive_path = TOOLS_DIR / LIMINE_ARCHIVE_NAME
     extracted = cache / "archive"
+    complete_marker = cache / ".complete"
     cache.mkdir(parents=True, exist_ok=True)
     extracted.mkdir(parents=True, exist_ok=True)
+
+    if complete_marker.is_file():
+        try:
+            if sys.platform == "win32":
+                cached_tool = next(iter(sorted(extracted.rglob("limine.exe"))), None)
+            else:
+                cached_source = next(iter(sorted(extracted.rglob("limine.c"))), None)
+                cached_tool = (
+                    None if cached_source is None else cached_source.with_name("limine")
+                )
+        except OSError:
+            cached_tool = None
+        if cached_tool is not None and cached_tool.is_file():
+            return cached_tool, extracted
+        complete_marker.unlink(missing_ok=True)
 
     if not archive_path.exists():
         print(f"Downloading Limine {LIMINE_VERSION} binary release...")
@@ -152,6 +178,7 @@ def ensure_limine() -> tuple[Path, Path]:
         limine_tool.chmod(
             limine_tool.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         )
+    complete_marker.touch()
     return limine_tool, extracted
 
 
@@ -575,8 +602,7 @@ def acpi_power_smoke_workflow(timeout: int, operation: str) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -900,6 +926,19 @@ def build_kernel(features: tuple[str, ...] = (), no_default_features: bool = Fal
     subprocess.run(command, cwd=ROOT, check=True)
 
 
+def restore_default_image() -> None:
+    """Rebuild the default kernel and ISO when a smoke workflow finishes.
+
+    Isolated ``verify-parallel`` workers set ``RUSTIX_SKIP_RESTORE`` because the
+    parent already produced the default image and per-worker restores would be
+    redundant duplicate builds.
+    """
+    if os.environ.get("RUSTIX_SKIP_RESTORE") == "1":
+        return
+    build_kernel()
+    build_image()
+
+
 def frame_smoke_workflow(timeout: int) -> None:
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     try:
@@ -926,8 +965,7 @@ def frame_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -978,8 +1016,7 @@ def storage_smoke_workflow(timeout: int, *, writable: bool = False) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1032,8 +1069,7 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1215,8 +1251,7 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1249,8 +1284,7 @@ def random_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1322,8 +1356,7 @@ def process_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1366,8 +1399,7 @@ def userspace_failure_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1423,8 +1455,7 @@ def user_fault_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1459,8 +1490,7 @@ def active_map_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1493,8 +1523,7 @@ def thread_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1527,8 +1556,7 @@ def fault_smoke_workflow(timeout: int) -> None:
         failure = error
 
     try:
-        build_kernel()
-        build_image()
+        restore_default_image()
     except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
         if failure is not None:
             raise BuildError(
@@ -1542,6 +1570,110 @@ def fault_smoke_workflow(timeout: int) -> None:
             f"fault-injection workflow failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after fault-injection tests.")
+
+
+# Smoke subcommands run by `verify-parallel`. This mirrors the QEMU portion of
+# `just verify`; fmt/test/check stay in the just recipe.
+VERIFY_PARALLEL_JOBS = (
+    "smoke",
+    "uefi-smoke",
+    "storage-smoke",
+    "storage-boot-smoke",
+    "active-map-smoke",
+    "thread-smoke",
+    "input-smoke",
+    "fault-smoke",
+    "process-smoke",
+    "userspace-failure-smoke",
+    "user-fault-smoke",
+    "acpi-shutdown-smoke",
+    "acpi-reboot-smoke",
+)
+
+# These jobs only boot the already-built default ISO; the parent copies it into
+# their isolated workdir instead of letting each one rebuild the kernel.
+VERIFY_PARALLEL_DEFAULT_IMAGE_JOBS = frozenset({"smoke", "uefi-smoke", "input-smoke"})
+
+
+def verify_parallel(max_jobs: int) -> int:
+    """Run every QEMU smoke concurrently, each in an isolated workdir.
+
+    Each worker gets its own RUSTIX_TARGET_DIR (ISO, serial logs, disk images)
+    and CARGO_TARGET_DIR so concurrent cargo builds and QEMU instances cannot
+    clobber each other. Workers set RUSTIX_SKIP_RESTORE because the parent
+    builds the default image once up front.
+    """
+    script = Path(__file__).resolve()
+    work_root = ROOT / "target" / "verify"
+
+    # Build the default image once: the default-image jobs reuse it, and it
+    # leaves a usable ISO behind exactly like the serial restore path does.
+    build_kernel()
+    build_image()
+    ensure_limine()
+
+    pending = list(VERIFY_PARALLEL_JOBS)
+    running: dict[str, tuple[subprocess.Popen[bytes], Path, object]] = {}
+    failures: list[str] = []
+
+    def launch(name: str) -> None:
+        workdir = work_root / name
+        workdir.mkdir(parents=True, exist_ok=True)
+        if name in VERIFY_PARALLEL_DEFAULT_IMAGE_JOBS:
+            shutil.copy2(ISO_PATH, workdir / "rustix.iso")
+        env = dict(os.environ)
+        env["RUSTIX_TARGET_DIR"] = str(workdir)
+        env["CARGO_TARGET_DIR"] = str(workdir / "cargo-target")
+        env["RUSTIX_SKIP_RESTORE"] = "1"
+        log_path = workdir / "verify.log"
+        log_file = log_path.open("wb")
+        process = subprocess.Popen(
+            [sys.executable, str(script), name],
+            cwd=ROOT,
+            env=env,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+        running[name] = (process, log_path, log_file)
+        print(f"[verify-parallel] started {name} (pid {process.pid})", flush=True)
+
+    try:
+        while pending or running:
+            while pending and len(running) < max(1, max_jobs):
+                launch(pending.pop(0))
+            time.sleep(0.5)
+            finished = [name for name, (proc, _, _) in running.items() if proc.poll() is not None]
+            for name in finished:
+                process, log_path, log_file = running.pop(name)
+                log_file.close()
+                if process.returncode == 0:
+                    print(f"[verify-parallel] {name}: PASS", flush=True)
+                else:
+                    failures.append(name)
+                    print(
+                        f"[verify-parallel] {name}: FAIL (exit {process.returncode}); "
+                        f"log: {log_path}",
+                        flush=True,
+                    )
+    except KeyboardInterrupt:
+        for process, _, log_file in running.values():
+            process.terminate()
+        for process, _, log_file in running.values():
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            log_file.close()
+        raise
+
+    if failures:
+        print(
+            "verify-parallel failed: " + ", ".join(failures),
+            file=sys.stderr,
+        )
+        return 1
+    print("verify-parallel passed: all QEMU smokes succeeded.")
+    return 0
 
 
 def run_interactive() -> None:
@@ -1615,8 +1747,7 @@ def run_interactive() -> None:
     except KeyboardInterrupt:
         print("Stopping interactive QEMU session.")
     finally:
-        build_kernel()
-        build_image()
+        restore_default_image()
     print(f"Persistent QEMU disk retained at {disk_image.relative_to(ROOT)}")
 
 
@@ -1729,6 +1860,18 @@ def main() -> int:
         "fault-smoke", help="test fatal exceptions in QEMU, then restore the default image"
     )
     fault_smoke.add_argument("--timeout", type=int, default=10, help="per-test QEMU time limit")
+    verify_parallel_parser = subparsers.add_parser(
+        "verify-parallel",
+        help="run every QEMU smoke concurrently, each in an isolated workdir",
+    )
+    verify_parallel_parser.add_argument(
+        "--jobs",
+        type=int,
+        # Each worker runs cargo plus QEMU (~256 MiB guest RAM); keep the
+        # default conservative for memory-constrained machines.
+        default=min(os.cpu_count() or 4, 4),
+        help="maximum concurrent smoke workers (default: 4)",
+    )
     subparsers.add_parser("run", help="run the ISO with an interactive serial terminal")
     subparsers.add_parser("debug", help="run the ISO paused with a loopback GDB stub")
     args = parser.parse_args()
@@ -1804,6 +1947,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             acpi_power_smoke_workflow(args.timeout, "reboot")
+        elif args.command == "verify-parallel":
+            if args.jobs <= 0:
+                raise BuildError("--jobs must be a positive number of workers")
+            return verify_parallel(args.jobs)
         elif args.command == "uefi-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
