@@ -1,0 +1,1 @@
+is there a way to speed up `just verify`? it takes more than 10 minutes now. can we use caching, becuase currently it rebuilds the project every time and its slow
