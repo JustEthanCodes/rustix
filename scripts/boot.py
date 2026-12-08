@@ -357,21 +357,6 @@ def smoke_test(
     command.extend(device_arguments)
     command.extend(firmware_arguments)
 
-    timed_out = False
-    try:
-        result = subprocess.run(command, cwd=ROOT, timeout=timeout, check=False)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        result = None
-
-    if not timed_out and result is not None and result.returncode != 0:
-        details = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
-        raise BuildError(
-            f"QEMU exited with status {result.returncode} before the smoke-test timeout.\n"
-            f"Serial output:\n{details}"
-        )
-
-    output = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
     expected = (
         "Rustix kernel: x86_64 Rust bootstrap",
         "bundled init ELF validated: entry=",
@@ -381,11 +366,53 @@ def smoke_test(
         "crabshell: ready (",
         "root@rustix:/home/rustix# ",
     ) + additional_expected
-    missing = [marker for marker in expected if marker not in output]
     tlb_flush_markers = (
         "page-table transition: global TLB flushed via CR4.PGE toggle",
         "page-table transition: CR4.PGE clear; CR3 reload flushed active translations",
     )
+
+    # The kernel idles at the shell prompt after printing its markers, so QEMU
+    # would otherwise run until the timeout on every smoke. Poll the serial log
+    # and terminate as soon as the expected state is reached; the timeout still
+    # bounds a hung or failed boot.
+    process = subprocess.Popen(command, cwd=ROOT)
+    deadline = time.monotonic() + timeout
+    markers_found = False
+    self_exited = False
+    while time.monotonic() < deadline:
+        if process.poll() is not None:
+            self_exited = True
+            break
+        if serial_log.exists():
+            output = serial_log.read_text(encoding="latin-1")
+            if all(marker in output for marker in expected) and any(
+                marker in output for marker in tlb_flush_markers
+            ):
+                markers_found = True
+                break
+        time.sleep(0.2)
+
+    if markers_found:
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+    elif self_exited:
+        pass
+    else:
+        process.kill()
+        process.wait()
+
+    if self_exited and process.returncode != 0:
+        details = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
+        raise BuildError(
+            f"QEMU exited with status {process.returncode} before the smoke-test timeout.\n"
+            f"Serial output:\n{details}"
+        )
+    output = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
+    missing = [marker for marker in expected if marker not in output]
     if not any(marker in output for marker in tlb_flush_markers):
         missing.append("a page-table transition TLB invalidation marker")
     if missing:
@@ -851,7 +878,21 @@ def fault_smoke_test(kind: str, timeout: int) -> None:
 
 
 def build_kernel(features: tuple[str, ...] = (), no_default_features: bool = False) -> None:
-    command = ["cargo", "build", "--release", "--target", "x86_64-unknown-none"]
+    command = [
+        "cargo",
+        "build",
+        "--release",
+        "--target",
+        "x86_64-unknown-none",
+        # Smoke/probe kernels don't need fat LTO or single-CGU codegen; relaxing
+        # both cuts each variant build several-fold. Every boot.py build uses
+        # these flags, so smoke artifacts stay self-consistent, while `just
+        # build`/`just image` still produce the fully optimized ELF.
+        "--config",
+        'profile.release.lto="thin"',
+        "--config",
+        "profile.release.codegen-units=16",
+    ]
     if no_default_features:
         command.append("--no-default-features")
     if features:
