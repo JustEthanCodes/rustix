@@ -470,8 +470,9 @@ pub(crate) unsafe fn spawn_process_task<M: CandidatePageTableMemory>(
     ) {
         Ok(saved_rsp) => saved_rsp,
         Err(error) => {
+            // `initialize_thread_stack` rolls back the scheduler stack itself
+            // when synthetic frame construction fails.
             rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
-            rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
             return Err(error);
         }
     };
@@ -678,7 +679,7 @@ pub(crate) fn reclaim_process_task_stacks<M: CandidatePageTableMemory>(
     // gone and their stack mappings have been reclaimed.
     let prepared = unsafe { prepared.get_unchecked_mut() };
     if !prepared.runtime.all_threads_exited() {
-        cancel_unstarted_threads(&mut prepared.runtime);
+        cancel_unstarted_threads(&mut prepared.runtime)?;
     }
     if !prepared.runtime.all_threads_exited() {
         halt_on_stack_cleanup_failure();
@@ -798,7 +799,9 @@ pub fn smoke<M: CandidatePageTableMemory>(
     restore_interrupts(flags);
 
     if first.is_err() || second.is_err() {
-        cancel_unstarted_threads(&mut runtime);
+        if let Err(error) = cancel_unstarted_threads(&mut runtime) {
+            return Err(error);
+        }
         let flags = disable_interrupts();
         reap_exited_stacks(&mut runtime, candidate, allocator);
         restore_interrupts(flags);
@@ -908,7 +911,9 @@ fn timer_preemption_smoke<M: CandidatePageTableMemory>(
     restore_interrupts(flags);
 
     if first.is_err() || second.is_err() {
-        cancel_unstarted_threads(&mut runtime);
+        if let Err(error) = cancel_unstarted_threads(&mut runtime) {
+            return Err(error);
+        }
         let flags = disable_interrupts();
         reap_exited_stacks(&mut runtime, candidate, allocator);
         restore_interrupts(flags);
@@ -1240,16 +1245,27 @@ fn reap_exited_stacks<M: CandidatePageTableMemory>(
     all(target_os = "none", feature = "boot-userspace"),
     feature = "probe-kernel-threads"
 ))]
-fn cancel_unstarted_threads(runtime: &mut KernelThreadRuntime) {
+fn cancel_unstarted_threads(runtime: &mut KernelThreadRuntime) -> Result<(), &'static str> {
     loop {
-        match runtime.policy.dispatch() {
-            Ok(Some(_)) => {
-                if runtime.policy.exit_current().is_err() {
-                    halt_on_stack_cleanup_failure();
+        if runtime.policy.current().is_none() {
+            match runtime.policy.dispatch() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if runtime
+                        .thread_ids
+                        .iter()
+                        .flatten()
+                        .any(|thread| runtime.policy.state(*thread) != Ok(ThreadState::Exited))
+                    {
+                        return Err("blocked threads cannot be cancelled safely");
+                    }
+                    return Ok(());
                 }
+                Err(_) => return Err("scheduler could not dispatch an unstarted thread"),
             }
-            Ok(None) => return,
-            Err(_) => halt_on_stack_cleanup_failure(),
+        }
+        if runtime.policy.exit_current().is_err() {
+            return Err("scheduler could not cancel an unstarted thread");
         }
     }
 }
@@ -1637,6 +1653,9 @@ pub(crate) fn timer_interrupt() {
         }
     };
     if let Some((old_rsp, new_rsp, new_fx_state)) = switch {
+        // The IRQ handler's Rust frame is suspended on the old thread's stack;
+        // do not count it as active while the selected thread runs.
+        rustix_kernel::sync::suspend_interrupt_context_for_switch();
         // SAFETY: The interrupted context's FXSAVE image was written by the IRQ
         // stub before Rust ran. This suspends the handler stack and restores the
         // selected context; the interrupted thread later resumes through IRETQ.

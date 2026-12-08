@@ -35,7 +35,7 @@ const APIC_SPURIOUS_VECTOR: u8 = 0xff;
 const IO_APIC_ID: u8 = 0x00;
 const IO_APIC_VERSION: u8 = 0x01;
 const IO_APIC_REDIR_BASE: u8 = 0x10;
-const IO_APIC_REDIR_MAX: u8 = 0xfe;
+const IO_APIC_REDIR_MAX: u16 = 0xff;
 const IO_APIC_REDIR_MASKED: u32 = 1 << 16;
 const IO_APIC_MAX_REDIRECTIONS: u8 = 120;
 
@@ -536,7 +536,7 @@ unsafe fn mask_all_io_apic_entries(base: u64) -> Result<(), ApicError> {
         let low = IO_APIC_REDIR_BASE
             .checked_add(pin.checked_mul(2).ok_or(ApicError::InvalidIoApicVersion)?)
             .ok_or(ApicError::InvalidIoApicVersion)?;
-        if low > IO_APIC_REDIR_MAX {
+        if u16::from(low) > IO_APIC_REDIR_MAX {
             return Err(ApicError::InvalidIoApicVersion);
         }
         let current = unsafe { io_apic_read(base, low) };
@@ -566,7 +566,7 @@ fn redirection_registers(pin: u8, max_redirection_index: u8) -> Option<(u8, u8)>
     }
     let low = IO_APIC_REDIR_BASE.checked_add(pin.checked_mul(2)?)?;
     let high = low.checked_add(1)?;
-    if high > IO_APIC_REDIR_MAX {
+    if u16::from(high) > IO_APIC_REDIR_MAX {
         None
     } else {
         Some((low, high))
@@ -603,6 +603,7 @@ mod tests {
         assert_eq!(redirection_registers(0, 23), Some((0x10, 0x11)));
         assert_eq!(redirection_registers(23, 23), Some((0x3e, 0x3f)));
         assert_eq!(redirection_registers(24, 23), None);
+        assert_eq!(redirection_registers(119, 119), Some((0xfe, 0xff)));
         assert_eq!(redirection_registers(120, 120), None);
     }
 

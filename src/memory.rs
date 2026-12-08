@@ -560,6 +560,33 @@ impl MemoryMap {
                 .any(|region| region.start <= start && end <= region.end && region.kind == kind)
     }
 
+    /// Return whether adjacent or overlapping entries of `kind` cover the full
+    /// half-open range. This is useful for protocol ranges that may cross
+    /// boundaries between entries of the same memory type.
+    pub fn range_is_covered_by_region_kind(&self, start: u64, end: u64, kind: RegionKind) -> bool {
+        if start >= end {
+            return false;
+        }
+        let mut covered_until = start;
+        while covered_until < end {
+            let next_end = self
+                .regions()
+                .iter()
+                .filter(|region| {
+                    region.kind == kind
+                        && region.start <= covered_until
+                        && region.end > covered_until
+                })
+                .map(|region| region.end)
+                .max();
+            let Some(next_end) = next_end else {
+                return false;
+            };
+            covered_until = next_end.min(end);
+        }
+        true
+    }
+
     /// Validate one aligned 4 KiB physical page as MMIO.
     pub fn validate_mmio_page(
         &self,
@@ -889,7 +916,13 @@ impl MemoryMapBuilder {
         let kind = RegionKind::from_limine(raw_kind);
 
         for (other_index, other) in self.map.regions().iter().enumerate() {
-            if base < other.end && other.start < end {
+            let either_allocator_range =
+                matches!(kind, RegionKind::Usable | RegionKind::BootloaderReclaimable)
+                    || matches!(
+                        other.kind,
+                        RegionKind::Usable | RegionKind::BootloaderReclaimable
+                    );
+            if either_allocator_range && base < other.end && other.start < end {
                 return Err(MemoryMapError::OverlappingRegions {
                     first: other_index,
                     second: index,
@@ -1395,6 +1428,52 @@ mod tests {
                 second: 1
             })
         );
+    }
+
+    #[test]
+    fn allows_overlapping_non_allocator_memory_map_entries() {
+        let raw = [
+            RawMemoryRegion {
+                base: 0x1000,
+                length: 0x3000,
+                kind: 2,
+            },
+            RawMemoryRegion {
+                base: 0x2000,
+                length: 0x1000,
+                kind: 3,
+            },
+        ];
+        let map = MemoryMap::from_raw(&raw).unwrap();
+        assert_eq!(map.regions().len(), 2);
+        assert_eq!(map.usable_bytes(), 0);
+    }
+
+    #[test]
+    fn range_coverage_spans_adjacent_same_kind_regions() {
+        let map = MemoryMap::from_raw(&[
+            RawMemoryRegion {
+                base: 0x1000,
+                length: 0x2000,
+                kind: 5,
+            },
+            RawMemoryRegion {
+                base: 0x3000,
+                length: 0x2000,
+                kind: 5,
+            },
+        ])
+        .unwrap();
+        assert!(map.range_is_covered_by_region_kind(
+            0x1800,
+            0x4800,
+            RegionKind::BootloaderReclaimable,
+        ));
+        assert!(!map.range_is_covered_by_region_kind(
+            0x1800,
+            0x5800,
+            RegionKind::BootloaderReclaimable,
+        ));
     }
 
     #[test]

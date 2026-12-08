@@ -740,7 +740,7 @@ fn trigger_invalid_syscall_return() -> ! {
             "xor rsp, rsp",
             "xor eax, eax",
             "int 0x80",
-            options(noreturn)
+            options(noreturn, nostack)
         );
     }
 }

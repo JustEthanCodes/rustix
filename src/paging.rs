@@ -1105,6 +1105,9 @@ impl VariableMtrr {
         mask: u64,
         physical_address_bits: u8,
     ) -> Result<Option<Self>, MtrrError> {
+        if mask & MTRR_VALID == 0 {
+            return Ok(None);
+        }
         if !(12..=MAX_MTRR_PHYSICAL_ADDRESS_BITS).contains(&physical_address_bits) {
             return Err(MtrrError::InvalidPhysicalAddressWidth);
         }
@@ -1116,9 +1119,6 @@ impl VariableMtrr {
             return Err(MtrrError::ReservedMaskBits);
         }
         let memory_type = MtrrMemoryType::from_raw((base & 0xff) as u8)?;
-        if mask & MTRR_VALID == 0 {
-            return Ok(None);
-        }
 
         let address_mask = mask & physical_mask;
         let ignored_page_bits = (physical_mask ^ address_mask) >> 12;
@@ -3048,6 +3048,7 @@ pub struct CandidatePageTables<'memory, M: CandidatePageTableMemory> {
     releasing: bool,
     active: bool,
     clone_started: bool,
+    clone_complete: bool,
 }
 
 impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
@@ -3099,6 +3100,7 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
             releasing: false,
             active: false,
             clone_started: false,
+            clone_complete: false,
         };
         candidate.tables[0] = Some(CandidateTable {
             frame,
@@ -3167,7 +3169,7 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
         SharedKernelHalf<'_>,
         KernelHalfValidationError<CandidatePageTableReadError<M::Error>>,
     > {
-        if !self.clone_started {
+        if !self.clone_complete {
             return Err(KernelHalfValidationError::InvalidRoot);
         }
         self.validate_supervisor_kernel_half()?;
@@ -3232,7 +3234,7 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
         if self.releasing {
             return Err(CandidatePermissionError::Releasing);
         }
-        if !self.clone_started {
+        if !self.clone_complete {
             return Err(CandidatePermissionError::NotCloned);
         }
         let expected_end = expected_physical_address.checked_add(PAGE_SIZE);
@@ -3493,6 +3495,8 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
             // SAFETY: `root_prepared` is the retained handle for the candidate's
             // owned root frame. Clear it so no partial subtree remains reachable.
             unsafe { self.memory.clear_table(root_prepared) };
+        } else {
+            self.clone_complete = true;
         }
         result
     }
@@ -3879,20 +3883,14 @@ impl<'memory, M: CandidatePageTableMemory> CandidatePageTables<'memory, M> {
             }
         }
 
-        if mapping.permissions.user_accessible {
-            for (table_slot, index, entry) in
-                existing_parents.iter().take(existing_parent_count).copied()
-            {
-                if entry & PTE_USER == 0 {
-                    let table = self.tables[table_slot]
-                        .as_ref()
-                        .expect("validated candidate table slot");
-                    let prepared = table.prepared.expect("prepared candidate table");
-                    // SAFETY: This handle belongs to a table retained by the
-                    // candidate; `index` came from its validated walk path.
-                    unsafe { self.memory.write_entry(prepared, index, entry | PTE_USER) };
-                }
-            }
+        if mapping.permissions.user_accessible
+            && existing_parents
+                .iter()
+                .take(existing_parent_count)
+                .any(|(_, _, entry)| entry & PTE_USER == 0)
+        {
+            let retained = self.rollback_new_tables(allocator, &new_slots, new_table_count);
+            fail!(CandidateMapErrorKind::InvalidMapping, retained);
         }
 
         let leaf_table_slot = if let Some(depth) = missing_depth {
@@ -6435,15 +6433,17 @@ mod tests {
             MtrrLayout::new(36, true, true, MtrrMemoryType::WriteBack, None, &[]),
             Err(MtrrError::FixedRangesUnavailable)
         );
+        // Disabled variable registers are ignored even if their stale base,
+        // mask, type, or physical-width fields are not meaningful.
         assert_eq!(
             VariableMtrr::from_msr_values(0x1000 | 0x200, 0, 36),
-            Err(MtrrError::ReservedBaseBits)
+            Ok(None)
         );
         assert_eq!(
             VariableMtrr::from_msr_values(0x1000 | 6, 1 << 10, 36),
-            Err(MtrrError::ReservedMaskBits)
+            Ok(None)
         );
-        assert_eq!(VariableMtrr::from_msr_values(0x1000 | 6, 0, 36), Ok(None));
+        assert_eq!(VariableMtrr::from_msr_values(u64::MAX, 0, 0), Ok(None));
         let width_mismatch = [variable_mtrr(
             0x20_0000,
             0x20_0000,
@@ -7631,6 +7631,7 @@ mod tests {
             })
         );
         assert_eq!(candidate.table_count(), 1);
+        assert!(candidate.share_supervisor_kernel_half().is_err());
         assert_eq!(
             candidate.walk(virtual_address).unwrap(),
             PageWalkOutcome::NotPresent {

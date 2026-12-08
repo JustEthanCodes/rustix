@@ -386,14 +386,20 @@ const HEAP_MAX_BLOCK: usize = 2048;
 const HEAP_CLASS_COUNT: usize = 8;
 
 /// Source of page-sized, page-aligned, zeroed read/write memory for the heap.
-pub trait PageSource {
+///
+/// # Safety
+/// `allocate_page` must return an exclusively owned, writable region of at least
+/// `HEAP_PAGE_SIZE` bytes aligned to `HEAP_PAGE_SIZE`, or return `None`.
+pub unsafe trait PageSource {
     fn allocate_page(&mut self) -> Option<NonNull<u8>>;
 }
 
 /// Page source backed by one `mmap` syscall per page. Pages are never returned.
 pub struct MmapPages;
 
-impl PageSource for MmapPages {
+// SAFETY: `mmap(1)` returns a page-sized mapping and this implementation
+// validates the required page alignment before handing it to the heap.
+unsafe impl PageSource for MmapPages {
     fn allocate_page(&mut self) -> Option<NonNull<u8>> {
         let region = mmap(1).ok()?;
         if region.address() % HEAP_PAGE_SIZE as u64 != 0 {
@@ -446,10 +452,10 @@ impl<P: PageSource> SizeClassHeap<P> {
     }
 
     /// Return a block to its size class.
-    ///
-    /// `pointer` must come from [`SizeClassHeap::allocate`] on this heap with the
-    /// same `layout`, and must not be used afterward.
-    pub fn deallocate(&mut self, pointer: NonNull<u8>, layout: Layout) {
+    /// # Safety
+    /// `pointer` must be a live block returned by this heap with the same
+    /// `layout`, and it must not be used after this call.
+    pub unsafe fn deallocate(&mut self, pointer: NonNull<u8>, layout: Layout) {
         let Some(class) = size_class(layout) else {
             return;
         };
@@ -555,7 +561,9 @@ unsafe impl GlobalAlloc for UserAllocator {
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         if let Some(pointer) = NonNull::new(pointer) {
-            self.with_heap(|heap| heap.deallocate(pointer, layout));
+            // SAFETY: `GlobalAlloc::dealloc` requires the caller to pass the
+            // pointer and layout returned by this allocator.
+            self.with_heap(|heap| unsafe { heap.deallocate(pointer, layout) });
         }
     }
 }
@@ -595,7 +603,9 @@ mod heap_tests {
         next: usize,
     }
 
-    impl PageSource for Arena<'_> {
+    // SAFETY: Every returned arena page is uniquely borrowed, page-aligned,
+    // page-sized, and writable for the lifetime of the test heap.
+    unsafe impl PageSource for Arena<'_> {
         fn allocate_page(&mut self) -> Option<NonNull<u8>> {
             let page = self.pages.get_mut(self.next)?;
             self.next += 1;
@@ -615,7 +625,7 @@ mod heap_tests {
         let first = heap.allocate(layout);
         assert!(!first.is_null());
         assert_eq!(first as usize % 64, 0);
-        heap.deallocate(NonNull::new(first).unwrap(), layout);
+        unsafe { heap.deallocate(NonNull::new(first).unwrap(), layout) };
         assert_eq!(heap.allocate(layout), first);
     }
 
@@ -653,7 +663,7 @@ mod heap_tests {
         let small = Layout::from_size_align(16, 16).unwrap();
         let large = Layout::from_size_align(512, 16).unwrap();
         let small_block = heap.allocate(small);
-        heap.deallocate(NonNull::new(small_block).unwrap(), small);
+        unsafe { heap.deallocate(NonNull::new(small_block).unwrap(), small) };
         let large_block = heap.allocate(large);
         assert_ne!(large_block, small_block);
         assert!(!large_block.is_null());

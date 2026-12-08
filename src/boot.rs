@@ -21,6 +21,7 @@ const REQUESTS_START: [u64; 4] = [
 ];
 const REQUESTS_END: [u64; 2] = [0xadc0_e053_1bb1_0d03, 0x9572_709f_3176_4c62];
 const REQUIRED_BASE_REVISION: u64 = 3;
+const LOADED_BASE_REVISION_UNAVAILABLE: u64 = 0x6a7b_3849_4453_6bdc;
 const BASE_REVISION_REQUEST_ID: [u64; 2] = [0xf956_2b2d_5c95_a6c8, 0x6a7b_3849_4453_6bdc];
 const REQUESTED_BOOT_STACK_SIZE: u64 = 256 * 1024;
 
@@ -233,7 +234,6 @@ pub enum BootInfoError {
     InvalidEntriesPointer,
     InvalidRsdpResponsePointer,
     InvalidRsdpAddress,
-    InvalidRsdpMappingSpan,
     EntriesAddressOverflow,
     InvalidEntryPointer { index: usize },
     InvalidPhysicalRange { index: usize },
@@ -256,6 +256,18 @@ pub fn capture_boot_information(entry_rsp: u64) -> Result<BootInfo, BootInfoErro
     if reported_base_revision != 0 {
         return Err(BootInfoError::UnsupportedBaseRevision {
             reported: reported_base_revision,
+            required: REQUIRED_BASE_REVISION,
+        });
+    }
+    // Newer Limine loaders replace the second request word with the base
+    // revision actually used. Older loaders leave the request ID there.
+    let loaded_revision_pointer = base_revision_request.cast::<u64>().wrapping_add(1);
+    let loaded_base_revision = unsafe { core::ptr::read_volatile(loaded_revision_pointer) };
+    if loaded_base_revision != LOADED_BASE_REVISION_UNAVAILABLE
+        && loaded_base_revision != REQUIRED_BASE_REVISION
+    {
+        return Err(BootInfoError::UnsupportedBaseRevision {
+            reported: loaded_base_revision,
             required: REQUIRED_BASE_REVISION,
         });
     }
@@ -469,7 +481,7 @@ pub fn capture_boot_information(entry_rsp: u64) -> Result<BootInfo, BootInfoErro
     ) {
         return Err(BootInfoError::InvalidInitialStackHhdmRange);
     }
-    if !memory_map.range_is_within_region_kind(
+    if !memory_map.range_is_covered_by_region_kind(
         boot_stack_physical_start,
         boot_stack_physical_end,
         RegionKind::BootloaderReclaimable,
@@ -493,27 +505,15 @@ pub fn capture_boot_information(entry_rsp: u64) -> Result<BootInfo, BootInfoErro
             return Err(BootInfoError::InvalidRsdpAddress);
         }
         let address = response.address as u64;
-        if let Err(error) =
-            memory_map.validate_rsdp_span(address, 20, cpu_info.physical_address_bits)
-        {
-            crate::kprintln!("RSDP physical span {:#x} rejected: {:?}", address, error);
-            let page_start = address & !0xfff;
-            let page_end = page_start.checked_add(4096);
-            if let Some(page_end) = page_end {
-                for region in memory_map.regions() {
-                    if region.start() < page_end && page_start < region.end() {
-                        crate::kprintln!(
-                            "RSDP page intersects {:#x}..{:#x} ({:?})",
-                            region.start(),
-                            region.end(),
-                            region.kind()
-                        );
-                    }
-                }
+        match memory_map.validate_rsdp_span(address, 20, cpu_info.physical_address_bits) {
+            Ok(_) => Some(address),
+            Err(error) => {
+                // ACPI is optional. Limine base revision 3 does not guarantee
+                // that the RSDP's physical span is classified as ACPI memory.
+                crate::kprintln!("RSDP physical span {:#x} unavailable: {:?}", address, error);
+                None
             }
-            return Err(BootInfoError::InvalidRsdpMappingSpan);
         }
-        Some(address)
     };
 
     // Exclude the kernel image and boot stack physical spans even if a loader
@@ -754,11 +754,29 @@ pub fn report_boot_information(boot_info: &BootInfo) {
 
 fn is_valid_pointer<T>(pointer: *const T, virtual_address_bits: u8) -> bool {
     let start = pointer as usize;
-    let Some(end) = start.checked_add(size_of::<T>()) else {
+    if pointer.is_null()
+        || start & (align_of::<T>() - 1) != 0
+        || !is_canonical_virtual_address(start as u64, virtual_address_bits)
+    {
+        return false;
+    }
+    let size = size_of::<T>();
+    if size == 0 {
+        return true;
+    }
+    let Some(end) = start.checked_add(size) else {
         return false;
     };
-    !pointer.is_null()
-        && start & (align_of::<T>() - 1) == 0
-        && is_canonical_virtual_address(start as u64, virtual_address_bits)
-        && is_canonical_virtual_address((end - 1) as u64, virtual_address_bits)
+    is_canonical_virtual_address((end - 1) as u64, virtual_address_bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_pointer;
+
+    #[test]
+    fn zero_sized_pointee_checks_only_non_null_alignment_and_canonicality() {
+        assert!(is_valid_pointer(core::ptr::dangling::<()>(), 48));
+        assert!(!is_valid_pointer(core::ptr::null::<()>(), 48));
+    }
 }

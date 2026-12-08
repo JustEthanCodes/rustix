@@ -63,14 +63,16 @@ impl<const HEAP_SIZE: usize, const MAX_ALLOCATIONS: usize> FixedHeap<HEAP_SIZE, 
             .position(Option::is_none)
             .ok_or(HeapError::AllocationTableFull)?;
         let start = self.find_gap(layout)?;
+        let address = (self.arena.as_mut_ptr() as usize)
+            .checked_add(start)
+            .ok_or(HeapError::AddressOverflow)?;
+        let pointer = NonNull::new(address as *mut u8).ok_or(HeapError::AddressOverflow)?;
         self.allocations[slot] = Some(Allocation {
             start,
             size: layout.size(),
             alignment: layout.align(),
         });
-
-        let pointer = self.arena.as_mut_ptr().wrapping_add(start);
-        NonNull::new(pointer).ok_or(HeapError::AddressOverflow)
+        Ok(pointer)
     }
 
     fn deallocate(&mut self, pointer: NonNull<u8>, layout: Layout) -> Result<(), HeapError> {
@@ -152,6 +154,7 @@ struct FrameBackedHeap<const MAX_ALLOCATIONS: usize> {
     allocations: [Option<Allocation>; MAX_ALLOCATIONS],
     context: *mut (),
     map_pages: Option<HeapPageMapper>,
+    configured: bool,
 }
 
 impl<const MAX_ALLOCATIONS: usize> FrameBackedHeap<MAX_ALLOCATIONS> {
@@ -163,6 +166,7 @@ impl<const MAX_ALLOCATIONS: usize> FrameBackedHeap<MAX_ALLOCATIONS> {
             allocations: [None; MAX_ALLOCATIONS],
             context: core::ptr::null_mut(),
             map_pages: None,
+            configured: false,
         }
     }
 
@@ -176,22 +180,24 @@ impl<const MAX_ALLOCATIONS: usize> FrameBackedHeap<MAX_ALLOCATIONS> {
         let capacity = capacity_pages
             .checked_mul(PAGE_BYTES)
             .and_then(|bytes| base.checked_add(bytes));
-        if self.map_pages.is_some()
-            || base == 0
+        if base == 0
             || !base.is_multiple_of(PAGE_BYTES)
             || capacity_pages == 0
             || capacity.is_none()
         {
-            return Err(if self.map_pages.is_some() {
-                FrameHeapInitError::AlreadyConfigured
-            } else {
-                FrameHeapInitError::InvalidRange
-            });
+            return Err(FrameHeapInitError::InvalidRange);
+        }
+        if self.map_pages.is_some() {
+            return Err(FrameHeapInitError::AlreadyConfigured);
+        }
+        if self.configured && (self.base != base || self.capacity_pages != capacity_pages) {
+            return Err(FrameHeapInitError::AlreadyConfigured);
         }
         self.base = base;
         self.capacity_pages = capacity_pages;
         self.context = context;
         self.map_pages = Some(map_pages);
+        self.configured = true;
         Ok(())
     }
 
@@ -457,7 +463,9 @@ mod tests {
     use core::alloc::{GlobalAlloc, Layout};
     use core::assert_eq;
 
-    use super::{FixedHeap, FrameBackedHeap, HeapError, LockedHeap, PAGE_BYTES};
+    use super::{
+        FixedHeap, FrameBackedHeap, FrameHeapInitError, HeapError, LockedHeap, PAGE_BYTES,
+    };
 
     #[repr(align(4096))]
     struct TestRegion([u8; PAGE_BYTES * 2]);
@@ -608,6 +616,33 @@ mod tests {
         let growth = unsafe { &*heap.growth.get() };
         assert!(growth.map_pages.is_none());
         assert!(growth.context.is_null());
+        assert!(growth.configured);
+
+        // The same reserved range may be re-armed by the boot path, but a
+        // different range must never reinterpret live allocation offsets.
+        // SAFETY: The mapper context and backing region remain valid here.
+        assert_eq!(
+            unsafe {
+                heap.initialize_frame_backed_region(
+                    region.0.as_mut_ptr() as usize + PAGE_BYTES,
+                    2,
+                    core::ptr::addr_of_mut!(trace).cast(),
+                    test_map_pages,
+                )
+            },
+            Err(FrameHeapInitError::AlreadyConfigured)
+        );
+        // SAFETY: Re-arming the original range preserves all existing offsets.
+        unsafe {
+            heap.initialize_frame_backed_region(
+                region.0.as_mut_ptr() as usize,
+                2,
+                core::ptr::addr_of_mut!(trace).cast(),
+                test_map_pages,
+            )
+        }
+        .unwrap();
+        heap.seal_frame_backed_growth();
 
         // SAFETY: `first_growth` is a live allocation with its original layout.
         unsafe { GlobalAlloc::dealloc(&heap, first_growth, growth_layout) };

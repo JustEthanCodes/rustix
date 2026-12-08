@@ -26,7 +26,7 @@ const PCI_COMMAND_INTX_DISABLE: u16 = 1 << 10;
 const VIRTIO_QUEUE_MAX: u16 = 8;
 const QUEUE_BYTES: usize = 2 * FRAME_SIZE as usize;
 const DESCRIPTORS_OFFSET: usize = 0;
-const AVAILABLE_OFFSET: usize = 128;
+
 const USED_OFFSET: usize = FRAME_SIZE as usize;
 const REQUEST_DATA_OFFSET: usize = 64;
 const REQUEST_STATUS_OFFSET: usize = REQUEST_DATA_OFFSET + 512;
@@ -76,6 +76,7 @@ pub struct VirtioBlkDevice {
     saved_command: u16,
     geometry: BlockGeometry,
     queue_size: u16,
+    available_offset: usize,
     queue_frames: [Option<Frame>; 2],
     queue_virtual: *mut u8,
     request: Option<DmaBuffer>,
@@ -211,6 +212,7 @@ impl VirtioBlkDevice {
             saved_command,
             geometry: BlockGeometry::new(512, 1, 512).expect("constant geometry is valid"),
             queue_size: 0,
+            available_offset: 0,
             queue_frames: [Some(queue0), Some(queue1)],
             queue_virtual,
             request: Some(request),
@@ -291,6 +293,7 @@ impl VirtioBlkDevice {
             return Err(VirtioBlkError::InvalidQueueSize);
         }
         self.queue_size = queue_size;
+        self.available_offset = DESCRIPTORS_OFFSET + 16 * usize::from(queue_size);
 
         let queue0 = self.queue_frames[0]
             .as_ref()
@@ -436,7 +439,7 @@ impl VirtioBlkDevice {
         let lease = request
             .handoff_to_device()
             .map_err(|_| BlockIoError::DeviceFailure)?;
-        let available = unsafe { queue.add(AVAILABLE_OFFSET) };
+        let available = unsafe { queue.add(self.available_offset) };
         let available_index = unsafe { read_volatile(available.add(2).cast::<u16>()) };
         let slot = available_index % self.queue_size;
         unsafe {

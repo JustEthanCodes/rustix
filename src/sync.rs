@@ -27,20 +27,42 @@ pub static INTERRUPT_DEPTH: AtomicUsize = AtomicUsize::new(0);
 /// Fatal paths that never return simply leak their increment, which is the
 /// intended semantics: the machine is stopping. Not `Send`.
 #[doc(hidden)]
-pub struct InterruptContextGuard;
+pub struct InterruptContextGuard {
+    _not_send: PhantomData<*mut ()>,
+}
 
 impl InterruptContextGuard {
     /// Mark the current exception/IRQ entry frame as active.
     pub fn enter() -> Self {
         INTERRUPT_DEPTH.fetch_add(1, Ordering::Relaxed);
-        Self
+        Self {
+            _not_send: PhantomData,
+        }
     }
 }
 
 impl Drop for InterruptContextGuard {
     fn drop(&mut self) {
-        INTERRUPT_DEPTH.fetch_sub(1, Ordering::Relaxed);
+        // A timer-preempted handler may resume only after another thread ran;
+        // its depth was removed before switching, so that suspended guard's
+        // eventual drop must not decrement the resumed thread's depth.
+        let _ = INTERRUPT_DEPTH.try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
+            Some(depth.saturating_sub(1))
+        });
     }
+}
+
+/// Remove the current IRQ frame from the global depth while its stack is
+/// suspended by timer preemption. The suspended guard's later drop is harmless.
+///
+/// Call only from the single-vCPU timer IRQ path when its active IRQ frame is
+/// about to context-switch to a different thread.
+#[doc(hidden)]
+pub fn suspend_interrupt_context_for_switch() {
+    let previous = INTERRUPT_DEPTH.try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
+        depth.checked_sub(1)
+    });
+    debug_assert!(previous.is_ok(), "timer switch without active IRQ context");
 }
 
 /// A spin lock that masks local interrupts for the full guard lifetime.
@@ -139,8 +161,22 @@ fn restore_interrupts(_flags: u64) {}
 
 #[cfg(test)]
 mod tests {
-    use super::IrqSpinLock;
+    use super::{
+        suspend_interrupt_context_for_switch, InterruptContextGuard, IrqSpinLock, INTERRUPT_DEPTH,
+    };
     use core::assert_eq;
+    use core::sync::atomic::Ordering;
+
+    #[test]
+    fn suspended_interrupt_guard_does_not_leak_depth_into_next_context() {
+        assert_eq!(INTERRUPT_DEPTH.load(Ordering::Relaxed), 0);
+        let guard = InterruptContextGuard::enter();
+        assert_eq!(INTERRUPT_DEPTH.load(Ordering::Relaxed), 1);
+        suspend_interrupt_context_for_switch();
+        assert_eq!(INTERRUPT_DEPTH.load(Ordering::Relaxed), 0);
+        drop(guard);
+        assert_eq!(INTERRUPT_DEPTH.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn guard_provides_exclusive_mutable_access_and_releases_lock() {

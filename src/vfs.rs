@@ -736,6 +736,7 @@ impl RamFs {
                     Ok(node)
                 }
             }
+            Err(FsError::NotFound) if path.ends_with('/') => Err(FsError::NotDirectory),
             Err(FsError::NotFound) => self.create_file_path(cwd, path),
             Err(error) => Err(error),
         }
@@ -1371,6 +1372,11 @@ mod tests {
             fs.write_file_path(ROOT_NODE, "/note.txt/", b"clobber"),
             Err(FsError::NotDirectory)
         );
+        assert_eq!(
+            fs.write_file_path(ROOT_NODE, "/new-file/", b"data"),
+            Err(FsError::NotDirectory)
+        );
+        assert_eq!(fs.resolve(ROOT_NODE, "/new-file"), Err(FsError::NotFound));
         // Existing file contents must be preserved.
         let file = fs.resolve(ROOT_NODE, "/note.txt").unwrap();
         assert_eq!(fs.read_file(file).unwrap(), b"data");
