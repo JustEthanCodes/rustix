@@ -1,0 +1,45 @@
+help me change some things about the @/home/ethan/rustix/docs/roadmap/README.md
+
+---
+
+update it bevuase m5b should be done
+
+---
+
+yes
+
+---
+
+i'd like to change the file extentions for executeables in m6
+
+---
+
+like macos
+
+---
+
+what else should be updated in m6 before m6 starts
+
+---
+
+yes
+
+---
+
+whats m7?
+
+---
+
+should m8 come before m7?
+
+---
+
+make m7 become m8 and m8 become m7, swap them
+
+---
+
+before m7 but after m6 i want a area that we go through the other milestones, look at what should have been added at that point and add it. so if some storage features weren't added in m5, they are added in this period(as long as m6 doesnt depend on them, then they will be added then)
+
+---
+
+continue
