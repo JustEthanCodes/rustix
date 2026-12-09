@@ -1,2 +1,4 @@
 .git
 target/
+.entire/
+scripts/__pycache__/

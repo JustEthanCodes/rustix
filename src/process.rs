@@ -347,17 +347,17 @@ impl UserProgramPrepareError {
         roots: &mut crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
         allocator: &mut crate::frame::FrameAllocator,
     ) -> Result<(), Self> {
-        if let Some(process) = self.process.take() {
-            if roots.destroy(allocator, process).is_err() {
-                self.process = Some(process);
-                return Err(self);
-            }
+        if let Some(process) = self.process.take()
+            && roots.destroy(allocator, process).is_err()
+        {
+            self.process = Some(process);
+            return Err(self);
         }
-        if let Some(frame) = self.frame.take() {
-            if let Err(error) = allocator.deallocate(frame) {
-                self.frame = Some(error.frame);
-                return Err(self);
-            }
+        if let Some(frame) = self.frame.take()
+            && let Err(error) = allocator.deallocate(frame)
+        {
+            self.frame = Some(error.frame);
+            return Err(self);
         }
         Ok(())
     }

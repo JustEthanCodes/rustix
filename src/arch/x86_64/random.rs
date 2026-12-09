@@ -8,7 +8,12 @@ use rustix_kernel::sync::IrqSpinLock;
 const CPUID_RDSEED: u32 = 1 << 18;
 const RDSEED_RETRIES: usize = 100;
 
-static CSPRNG: IrqSpinLock<Option<Csprng>> = IrqSpinLock::new(None);
+/// The entropy source lives beside the generator for the life of the
+/// process so its stuck-at-repeated-word detection (`previous_word`)
+/// persists across reseeds in separate `fill_bytes` calls. Constructing a
+/// fresh source per call (the old behaviour) reset that history at every
+/// reseed boundary, hiding a source that repeats words across seeds.
+static CSPRNG: IrqSpinLock<Option<(Csprng, CpuEntropySource)>> = IrqSpinLock::new(None);
 
 pub struct CpuEntropySource {
     previous_word: Option<u64>,
@@ -60,16 +65,16 @@ pub fn initialize() -> Result<(), RandomError> {
     if current.is_some() {
         return Err(RandomError::AlreadyInitialized);
     }
-    *current = Some(generator);
+    // Keep the source (and its duplicate-word history) with the generator.
+    *current = Some((generator, source));
     Ok(())
 }
 
 /// Fill a bounded buffer or return an error without a predictable fallback.
 pub fn fill_bytes(output: &mut [u8]) -> Result<(), RandomError> {
     let mut current = CSPRNG.lock();
-    let generator = current.as_mut().ok_or(RandomError::NotInitialized)?;
-    let mut source = CpuEntropySource::new()?;
-    generator.try_fill_bytes(&mut source, output)
+    let (generator, source) = current.as_mut().ok_or(RandomError::NotInitialized)?;
+    generator.try_fill_bytes(source, output)
 }
 
 /// Read one RDSEED word after CPUID has confirmed instruction support.

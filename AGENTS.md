@@ -29,6 +29,7 @@ Important incomplete work:
 - Milestone 2's local exit criteria were met on 2026-10-24 after final review and successful `just verify`, `just frame-smoke`, and `just fault-smoke` runs. The frame allocator specifies token ownership and preserves the token on failed deallocation; unique allocator-instance use is still caller-enforced. The active root is an allocator-owned clone of Limine's reachable hierarchy, with critical translations checked, kernel-image HHDM aliases set R/NX or RW/NX while PAT bits are preserved, and CR3 transitions flushing the current translations and global entries when PGE is enabled. QEMU exercised the PGE-clear CR3 reload path; the PGE-toggle path is statically reviewed but not exercised by this configuration. QEMU also exercised the 256 KiB requested stack, fixed BSS heap alignment/reuse/exhaustion, frame probes, and fatal page-fault/invalid-opcode paths. Host tests cover clone/table ownership, huge-page splitting, active-state guards, frame rollback, and heap behavior. Hosted CI passed on the published `dev` state on 2026-11-06; physical-hardware validation remains unobserved. The old root and inherited leaf frames are retained; there is no clean-room address-space policy, broad mapping policy, or frame reclamation. IRQ-safe locking exists, but allocation remains prohibited in interrupt context.
 - Milestone 3's single-vCPU exit criteria were met locally on 2026-11-13: `just verify` passed with 130 host tests, target check/build, BIOS/OVMF boot, active mapping/TLB, IRQ-save lock state, non-yielding timer-preemption/FPU-preservation, cooperative wait, and UART/PS/2 input smokes. The kernel scheduler is single-vCPU and preemptive; SMP, persistent filesystem, and physical-hardware validation remain pending.
 - Milestone 4's bounded single-vCPU scope is implemented and locally validated. `process::prepare_user_program` provides reusable static-ELF/root/guard/stack preparation, bounded to 16 initial stack pages, with retryable ownership cleanup; default-boot init and syscall-spawned/replaced processes use it. The kernel supports generation-safe process slots, reusable TSS entry stacks, nested child-originated spawn, append-only `exec` (syscall 11), and controlled userspace launch during normal boot. The runtime remains cooperative, IF-disabled, single-vCPU, and limited to four concurrent processes; general scheduling, curated kernel mappings, SMP, and physical-hardware validation remain future work. The malformed syscall-return regression is covered by `just user-fault-smoke` (status 141, wait/reap, root teardown, kernel survival). `just verify` passed on 2026-11-24 with 195 kernel host tests, target check/build, boot and scheduler/input smokes, process lifecycle coverage, and CPL3/CPL0 fault coverage. Mid-PTE-write injection is unsupported by the current infallible backend write contract.
+- Milestones 5a/5b's bounded storage scope met their local QEMU exit criteria (2026-12-01/2026-12-04): MCFG/ECAM PCI discovery, a QEMU-only transitional virtio-blk path with bounded DMA, deterministic read-only ROFS v1, and a persistent RWFS exposed only through shell `pfs` commands on the dedicated QEMU disk. RWFS persistence is validated across cold QEMU process restarts/remounts only — not in-guest ACPI reboot, physical-media power loss, or syscall/VFS integration; inode/extent reclamation remains future work. Hosted CI runs the same smoke set as `just verify` plus `frame-smoke`. See `docs/index.md` for the current dated status; when this summary and `docs/index.md` disagree, `docs/index.md` plus the roadmap are newer.
 
 Never advance status or check off a roadmap item merely because source code or an interface exists. Update `docs/roadmap/README.md` only to reflect implementation and validation actually achieved.
 
@@ -55,10 +56,16 @@ When code and documentation disagree, inspect the implementation, resolve the di
 - `src/memory.rs` — allocation-free memory-map, address-width, canonical-address, Limine HHDM-range, and linker-defined kernel segment validation.
 - `src/frame.rs` — bounded physical-frame allocator core; it only uses validated `Usable` ranges, reserves the first MiB, and has fixed range metadata.
 - `src/paging.rs` — checked mapping/cache policy, inherited page-table walking, and a bounded candidate-root builder. The default boot path activates a cloned hierarchy and retains its owned table tokens; the HHDM backend accesses only complete allocator-owned `Usable` frames after checked address derivation.
-- `src/shell.rs` — kernel-side Crabshell executor using UART IRQ input and cooperative event waits when the runtime is available; polling remains fallback.
+- `src/shell.rs` — kernel-side Crabshell executor using UART IRQ input and cooperative event waits when the runtime is available; polling remains fallback. Shell `pfs` commands are the only persistent-storage surface.
 - `src/vfs.rs` — fixed-capacity volatile RAM filesystem and host-side tests.
+- `src/acpi.rs`, `src/pci.rs` — bounded ACPI RSDP/SDT/MADT/MCFG/FADT parsing and static PCI header inventory from validated ECAM reads. PCI discovery is not device authorization.
+- `src/block.rs`, `src/dma.rs`, `src/rofs.rs`, `src/rwfs.rs` — block geometry/request contracts, identity-DMA ownership, the read-only ROFS v1 image format, and the bounded persistent RWFS checkpoint filesystem (not integrated with the generic VFS or syscalls).
+- `src/elf.rs`, `src/syscall.rs`, `src/process.rs` — static ELF validation/loading, v1 syscall ABI decoding and bounded user copies, and transactional process address-space/program preparation.
+- `src/permissions.rs`, `src/random.rs`, `src/power.rs`, `src/irq.rs` — shared credential/mode policy for RWFS, the fail-closed ChaCha20 CSPRNG, flush-before-power ordering, and the IRQ vector allocator.
+- `src/arch/x86_64/virtio_blk.rs`, `rtc.rs`, `random.rs`, `power.rs`, `context.rs` — QEMU transitional virtio-blk driver, CMOS RTC reads, RDSEED entropy input, ACPI power writes, and thread context/FX state.
 - `crates/crabshell/` — separate `no_std` parser crate. It has no terminal, filesystem, or kernel dependencies.
 - `crates/rustix-user/` — separate `no_std` v1 syscall-wrapper crate for x86_64; it does not depend on kernel internals and is not yet a complete application runtime.
+- `crates/rustix-init/` — shared static Ring 3 init/child/spawner/exec-probe payload source, compiled directly by `build.rs` (no Cargo manifest of its own).
 - `src/arch/x86_64/serial.rs` — COM1 output/polling plus bounded IRQ RX queue.
 - `src/arch/x86_64/interrupts.rs` — bootstrap GDT/TSS/IDT, exception and device IRQ stubs/dispatch, fatal kernel diagnostics, and the opt-in CPL3 process-exit path.
 - `src/arch/x86_64/cpu.rs` — CPUID identification and selected feature reporting.
@@ -70,8 +77,8 @@ When code and documentation disagree, inspect the implementation, resolve the di
 - `src/arch/x86_64/io.rs` — narrow port-I/O wrappers.
 - `linker.ld`, `.cargo/config.toml`, `rust-toolchain.toml` — target, linker, and toolchain configuration.
 - `limine.conf`, `scripts/boot.py` — boot configuration and pinned image/emulator workflow.
-- `justfile` — supported development commands.
-- `.github/workflows/ci.yml` — CI validation workflow.
+- `justfile`, `Makefile` — supported development commands (`just` is canonical; the Makefile mirrors it and must stay in parity).
+- `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`, `.rwx/ci.yml` — CI validation workflows (GitHub Actions plus the RWX mirror and CodeQL).
 
 ## Engineering rules
 
@@ -103,7 +110,7 @@ Before changing boot or memory code, account for these facts:
 - Physical ranges are half-open `[start, end)` and must use checked arithmetic.
 - Only regions classified `Usable` may enter the frame allocator. ACPI, bootloader-reclaimable, framebuffer, reserved, unknown, and other types are not free frames.
 - A `Frame` is a physical address, not a dereferenceable pointer. HHDM access is allowed only through checked full-frame token-based paths that rely on the documented Limine contract; never access arbitrary physical addresses. Do not change CR3 until a complete, reviewed transition mapping policy and ownership proof exist.
-- The kernel currently inherits Limine's page tables. Do not casually replace or mutate them: preserve the executing kernel, boot stack, `BootInfo`, request/response data, exception stacks, and mappings needed to continue execution.
+- The default boot path activates an allocator-owned clone of Limine's reachable hierarchy (see `src/paging.rs`); the inherited root itself is retained untouched. Do not casually replace or mutate either root outside the reviewed candidate-builder transitions: preserve the executing kernel, boot stack, `BootInfo`, request/response data, exception stacks, and mappings needed to continue execution.
 - Kernel-origin exceptions, NMI, double fault, and machine check remain fatal. Only the opt-in synchronous process probe routes other CPL3 exceptions through process teardown; do not treat this diagnostic handler as general recovery. The single-vCPU APIC path enables only configured, registered routes after IRQ dispatch/EOI setup and tests. Do not broaden IRQ use or add preemption without a reviewed ownership, synchronization, and validation plan.
 - The shell and VFS run in ring 0 and are not isolated or secure.
 
@@ -114,7 +121,7 @@ For hardware changes, document assumptions about CPU mode, selectors, stacks, pa
 - Crabshell is presently a kernel-mode serial shell, not a userspace program or a POSIX shell.
 - Its parser is a separate `no_std`, allocation-free crate; retain that boundary.
 - The RAM filesystem is volatile and bounded. Preserve explicit errors and test capacity, path, and mutation edge cases.
-- Do not imply persistence, permissions, links, process launching, or shell features that do not exist.
+- Do not imply persistence beyond the bounded RWFS `pfs` namespace, or permissions, links, process launching, or shell features that do not exist. RWFS permissions/sticky semantics exist behind `pfs` only; the RAM shell filesystem has none.
 - Update the parser tests and `docs/architecture/crabshell.md` when adding or changing commands.
 
 ## Validation workflow
@@ -134,7 +141,7 @@ just user-fault-smoke
 just verify
 ```
 
-`just test` runs host-side library tests, including ACPI, scheduler, input-queue, paging, frame allocator, heap, VFS, and Crabshell coverage. `just check` checks `x86_64-unknown-none`; `just build` links the optimized ELF. `just verify` includes formatting, host tests, target check, pinned Limine image creation, BIOS/OVMF boot, active-map, cooperative-thread, UART/PS/2 input, fatal kernel #PF/#GP/#UD/#DE, Ring 3 process, and CPL3 #PF/#GP/#UD/#DE QEMU smokes. `just process-smoke` checks syscall write/EFAULT/ready-child wait, running-child `ENOTSUP`, exit, kernel wait/reap, and teardown; `just user-fault-smoke` checks CPL3 exception termination and teardown. Image/boot checks need Python, `xorriso`, QEMU, OVMF, the Rust target, and network access for the first pinned Limine download; Linux/WSL also needs `cc` to build Limine's host utility.
+`just test` runs host-side library tests, including ACPI, scheduler, input-queue, paging, frame allocator, heap, VFS, and Crabshell coverage. `just check` checks `x86_64-unknown-none`; `just build` links the optimized ELF. `just verify` includes formatting, host tests, target check, pinned Limine image creation, BIOS/OVMF boot, active-map, cooperative-thread, UART/PS/2 input, fatal kernel #PF/#GP/#UD/#DE, Ring 3 process, and CPL3 #PF/#GP/#UD/#DE QEMU smokes. `just process-smoke` checks syscall write/EFAULT, blocking child wait (a running represented child blocks; `ENOTSUP` is only for pids outside the bounded task set), exit, kernel wait/reap, and teardown; `just user-fault-smoke` checks CPL3 exception termination and teardown. Image/boot checks need Python, `xorriso`, QEMU, OVMF, the Rust target, and network access for the first pinned Limine download; Linux/WSL also needs `cc` to build Limine's host utility.
 
 For changes to `src/main.rs`, `src/boot.rs`, linker/request configuration, `src/arch/x86_64/`, `src/frame.rs`, or paging/heap code, the intended full validation is `just verify`. If the environment does not permit a check, report the exact blocker and leave the corresponding roadmap criterion pending.
 

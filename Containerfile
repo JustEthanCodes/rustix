@@ -5,7 +5,7 @@
 #
 # The repo is bind-mounted at /src so cargo artifacts and the boot image
 # persist on the host. Toolchain components come from
-# rust-toolchain.toml (channel 1.99.1, x86_64-unknown-none, rustfmt).
+# rust-toolchain.toml (channel 1.99.1, x86_64-unknown-none, rustfmt, clippy).
 
 FROM docker.io/library/rust:1.99.1-bookworm
 
@@ -21,7 +21,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 RUN rustup target add x86_64-unknown-none \
-    && rustup component add rustfmt
+    && rustup component add rustfmt clippy
 
 WORKDIR /src
 

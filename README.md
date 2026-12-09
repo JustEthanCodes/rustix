@@ -12,9 +12,10 @@ Rustix targets `x86_64-unknown-none` and runs as a freestanding `no_std` kernel.
 - A bounded frame allocator, cloned active page-table hierarchy, and a small frame-backed heap extension.
 - Single-vCPU APIC/PIT interrupt routing, cooperative kernel tasks, timer preemption, and bounded UART/PS/2 input queues.
 - A controlled Ring 3 `rustix-init` using a versioned syscall ABI. The runtime supports a limited static ELF format, up to four cooperative processes, selected descriptor operations, anonymous mappings, spawn/exec/wait/exit, and bounded user-memory copying.
+- QEMU-only storage: ACPI MADT/MCFG parsing, PCI discovery, a transitional virtio-blk driver, a read-only ROFS image, and the bounded persistent RWFS volume (shell `pfs` commands only; not integrated with the generic VFS or syscalls).
 - Crabshell, a kernel-mode serial development shell, with a separate allocation-free parser and a fixed-capacity volatile RAM filesystem.
 
-These are experimental, bounded capabilities—not general-purpose userspace, POSIX compatibility, or production security guarantees. Process address spaces share supervisor-only kernel mappings derived from Limine. Persistent storage, SMP, networking, and physical-hardware validation remain outstanding. See [current status and roadmap](docs/index.md) for details and evidence.
+These are experimental, bounded capabilities—not general-purpose userspace, POSIX compatibility, or production security guarantees. Process address spaces share supervisor-only kernel mappings derived from Limine. SMP, networking, and physical-hardware validation remain outstanding; RWFS persistence is validated across cold QEMU restarts only, not in-guest reboot or power loss. See [current status and roadmap](docs/index.md) for details and evidence.
 
 ## Quick start
 
@@ -36,7 +37,7 @@ just verify     # full prescribed test/build/boot validation
 
 ## Exploring the system
 
-The normal image launches the bundled init in Ring 3. Crabshell is a kernel-mode development/recovery shell, not the default userspace command interpreter. Its fixed-capacity RAM filesystem is volatile and disappears on reset. The shell supports `help`, `pwd`, `meminfo`, `ls`, `cd`, `mkdir`, `touch`, `write`, `append`, `cp`, `mv`, `cat`, `rm`, and `rmdir`.
+The normal image launches the bundled init in Ring 3. Crabshell is a kernel-mode development/recovery shell, not the default userspace command interpreter. Its fixed-capacity RAM filesystem is volatile and disappears on reset. The shell supports `help`, `clear`, `pwd`, `meminfo`, `ls`, `cd`, `mkdir`, `touch`, `write`, `append`, `cp`, `mv`, `cat`, `rm`, and `rmdir`, plus a `pfs` namespace (`status`/`info`, `ls`, `cat`, `write`, `mkdir`, `rm`, `rmdir`) for the bounded persistent RWFS volume when started via `just run`.
 
 For a userspace walkthrough and constraints, see the [userspace development guide](docs/development/userspace.md). For shell behavior and filesystem limits, see [Crabshell](docs/architecture/crabshell.md). The [syscall ABI document](docs/architecture/syscall-abi.md) is the source of truth for supported calls and their exact limits.
 
@@ -63,6 +64,7 @@ For a userspace walkthrough and constraints, see the [userspace development guid
 - `src/paging.rs`, `src/frame.rs`, `src/heap.rs` — page tables, physical frames, and bounded heap.
 - `src/process.rs`, `src/syscall.rs`, `src/elf.rs` — process preparation, ABI dispatch, and static ELF loading.
 - `src/arch/x86_64/` — CPU, interrupt, APIC, serial, keyboard, context-switch, and port-I/O code.
+- `src/acpi.rs`, `src/pci.rs`, `src/block.rs`, `src/dma.rs`, `src/rofs.rs`, `src/rwfs.rs`, `src/permissions.rs`, `src/random.rs`, `src/power.rs`, `src/irq.rs` — ACPI/PCI discovery, block/DMA contracts, read-only and persistent filesystems, and shared policy helpers.
 - `src/shell.rs`, `src/vfs.rs`, `crates/crabshell/` — kernel shell, volatile RAM filesystem, and parser crate.
 - `crates/rustix-user/`, `crates/rustix-init/` — userspace syscall wrappers and bundled init payload.
 - `justfile`, `scripts/boot.py`, `limine.conf`, `linker.ld` — development tasks, image workflow, boot configuration, and ELF layout.

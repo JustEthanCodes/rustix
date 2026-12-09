@@ -10,15 +10,15 @@ The project aims toward Unix-like services incrementally. It does not currently 
 
 ## Current state and validation boundaries
 
-Milestones 0–3 have met their documented local exit criteria. The repository has a Limine boot path, validated boot snapshot and memory map, CPUID reporting, a bounded physical-frame allocator, cloned active page tables, a bounded global heap, bootstrap GDT/TSS/IDT exception handling, a validated single-vCPU xAPIC/I/O APIC and PIT path, cooperative waits/yields with timer preemption, Crabshell, and a volatile fixed-capacity RAM filesystem.
+Milestones 0–5 have met their documented local exit criteria within their bounded scopes. The repository has a Limine boot path, validated boot snapshot and memory map, CPUID reporting, a bounded physical-frame allocator, cloned active page tables, a bounded global heap, bootstrap GDT/TSS/IDT exception handling, a validated single-vCPU xAPIC/I/O APIC and PIT path, cooperative waits/yields with timer preemption, a bounded Ring 3 `rustix-init` runtime behind a versioned syscall ABI (Milestone 4), QEMU virtio-blk ROFS/RWFS storage with the persistent volume exposed through shell `pfs` commands (Milestones 5a/5b), Crabshell, and a volatile fixed-capacity RAM filesystem. Physical-hardware validation remains outstanding.
 
 Crabshell's parser is a standalone allocation-free `no_std` workspace crate. Kernel-side I/O and command execution are in `src/shell.rs`. Shell input uses bounded COM1 IRQ input with polling fallback; PS/2 IRQ input remains raw scancode reporting. The shell runs in ring 0 and is not a userspace application or a POSIX shell. `meminfo` reports validated RAM and frame counts. The bounded heap and frame-backed mappings are kernel services, but allocation is not allowed in IRQ/exception context.
 
 Do not assume uncommitted source is validated just because a previous tree passed:
 
-- Milestone 0–3 evidence is recorded in `AGENTS.md` and `docs/roadmap/README.md`; rerun relevant checks for current changes.
+- Milestone 0–5 evidence is recorded in `AGENTS.md`, `docs/index.md`, and `docs/roadmap/README.md`; rerun relevant checks for current changes.
 - Structural boot validation cannot prove that a non-null Limine pointer is readable; this remains a loader trust boundary.
-- Scheduling is single-vCPU, with cooperative waits/yields and timer preemption. Exceptions remain fatal-only. There is no SMP, userspace, syscall ABI, persistent storage, user/kernel isolation, or general-purpose device model.
+- Scheduling is single-vCPU, with cooperative waits/yields (timer preemption for kernel threads only) and timer preemption. Kernel-origin exceptions remain fatal; CPL3 synchronous faults terminate only the faulting process. There is no SMP, general-purpose userspace scheduler, or comprehensive user/kernel isolation (separate lower-half mappings, shared supervisor kernel mappings). Persistent storage is bounded RWFS on the QEMU disk behind shell `pfs` only — not integrated with the generic VFS or syscalls.
 
 Never mark a roadmap item complete merely because an API, design, or source file exists. The relevant implementation and validation evidence must both meet that item's exit criteria.
 

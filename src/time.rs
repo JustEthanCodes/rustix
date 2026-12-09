@@ -211,7 +211,7 @@ fn decode_rtc_value(value: u8, binary_mode: bool) -> Result<u8, RtcTimeError> {
 }
 
 fn is_leap_year(year: u16) -> bool {
-    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 
 /// Convert a stable CMOS register snapshot to seconds since the Unix epoch.

@@ -2,7 +2,10 @@
 //!
 //! This module defines ABI values, validates register-level request shape,
 //! sanitizes user return frames, and provides a host-testable bounded write
-//! service. It does not install an entry gate or dispatch requests from hardware.
+//! service. The x86_64 interrupt layer (`arch::x86_64::interrupts`) installs
+//! the `0x80` entry gate and dispatches hardware requests using these helpers;
+//! this module itself stays free of entry/dispatch machinery so the decoding
+//! and copy policy can be host-tested.
 
 pub const ABI_MAJOR: u16 = 1;
 pub const ABI_MINOR: u16 = 1;
@@ -270,52 +273,16 @@ pub trait ConsoleOutput {
     fn write(&mut self, stream: ConsoleStream, bytes: &[u8]) -> Result<usize, Self::Error>;
 }
 
-/// Copy and write one bounded v1 user buffer through a process root.
+/// Copy and write one bounded user buffer to an already-authorized console stream.
 ///
 /// The complete user range is preflighted by `copy_from_user` before output.
 /// If the frame backend faults after copying a prefix, that prefix is still
 /// offered to the console and a positive short write is returned when accepted.
 ///
-/// # Safety
-/// The current kernel stack, including this function's fixed scratch buffer,
-/// must not be mapped as a user frame in `process`. The boot allocator enforces
-/// this by excluding the kernel image and bootstrap-stack spans from usable
-/// frame allocation; future kernel stacks must preserve the same invariant.
-pub unsafe fn write_user_buffer<M, U, O>(
-    roots: &crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
-    process: crate::paging::ProcessAddressSpaceHandle,
-    fd: u64,
-    user_buffer: u64,
-    length: usize,
-    user_memory: &mut U,
-    output: &mut O,
-) -> Result<usize, SyscallError>
-where
-    M: crate::paging::CandidatePageTableMemory,
-    U: crate::paging::UserFrameMemory,
-    O: ConsoleOutput,
-{
-    let stream = match fd {
-        1 => ConsoleStream::Stdout,
-        2 => ConsoleStream::Stderr,
-        _ => return Err(SyscallError::BadFileDescriptor),
-    };
-    // SAFETY: The caller's stack/user-frame disjointness contract applies to the
-    // shared stream-based copy-and-write implementation below.
-    unsafe {
-        write_user_buffer_to_stream(
-            roots,
-            process,
-            stream,
-            user_buffer,
-            length,
-            user_memory,
-            output,
-        )
-    }
-}
-
-/// Copy and write one bounded user buffer to an already-authorized console stream.
+/// There is deliberately no raw-fd variant: resolving a descriptor to a
+/// stream (and rejecting closed/invalid descriptors) is the dispatcher's
+/// job, so a caller cannot accidentally write to a closed stdout by treating
+/// fd numbers as streams.
 ///
 /// # Safety
 /// The current kernel stack, including the fixed scratch buffer, must not be
@@ -376,6 +343,70 @@ where
         return Err(SyscallError::Io);
     }
     Ok(written)
+}
+
+/// Map a process-table/descriptor failure to its stable v1 syscall error.
+pub fn descriptor_error_to_syscall(error: crate::process::ProcessTableError) -> SyscallError {
+    use crate::process::ProcessTableError;
+
+    match error {
+        ProcessTableError::BadFileDescriptor => SyscallError::BadFileDescriptor,
+        ProcessTableError::DescriptorTableFull => SyscallError::TooManyOpenFiles,
+        _ => SyscallError::InvalidArgument,
+    }
+}
+
+/// Map a user-region reservation failure to its stable v1 syscall error.
+pub fn user_region_error_to_syscall(error: crate::process::UserRegionError) -> SyscallError {
+    use crate::process::UserRegionError;
+
+    match error {
+        UserRegionError::Capacity | UserRegionError::AnonymousAddressSpaceExhausted => {
+            SyscallError::OutOfMemory
+        }
+        UserRegionError::AddressOverflow => SyscallError::Overflow,
+        _ => SyscallError::InvalidArgument,
+    }
+}
+
+/// Map a process page-mapping failure to its stable v1 syscall error.
+pub fn page_map_error_to_syscall<E>(error: crate::paging::ProcessPageMapError<E>) -> SyscallError {
+    use crate::paging::{CandidateMapErrorKind, ProcessPageMapError};
+
+    match error {
+        ProcessPageMapError::Candidate(
+            CandidateMapErrorKind::OutOfFrames
+            | CandidateMapErrorKind::MappingCapacity
+            | CandidateMapErrorKind::TableCapacity,
+        ) => SyscallError::OutOfMemory,
+        ProcessPageMapError::Candidate(CandidateMapErrorKind::TableMemory(_)) => SyscallError::Io,
+        ProcessPageMapError::Candidate(CandidateMapErrorKind::Mapping(_)) => {
+            SyscallError::InvalidArgument
+        }
+        _ => SyscallError::InvalidArgument,
+    }
+}
+
+/// Compute the initial user stack base just below the lower-half canonical end
+/// for the given active linear address width and stack size in pages.
+pub fn initial_user_stack_base(
+    virtual_address_bits: u8,
+    stack_pages: usize,
+) -> Result<u64, SyscallError> {
+    let stack_bytes = (stack_pages as u64)
+        .checked_mul(crate::paging::PAGE_SIZE)
+        .ok_or(SyscallError::Overflow)?;
+    let lower_half_shift = u32::from(
+        virtual_address_bits
+            .checked_sub(1)
+            .ok_or(SyscallError::InvalidArgument)?,
+    );
+    let stack_top = 1u64
+        .checked_shl(lower_half_shift)
+        .ok_or(SyscallError::InvalidArgument)?;
+    stack_top
+        .checked_sub(stack_bytes)
+        .ok_or(SyscallError::InvalidArgument)
 }
 
 /// Decode a v1 syscall number and its register arguments without touching user memory.
@@ -498,11 +529,12 @@ pub const fn decode_syscall(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_syscall, number, sanitize_user_iret_frame, sanitize_user_syscall_return_frame,
-        SyscallArguments, SyscallError, SyscallRequest, UserIretFrame, UserIretFrameError,
-        ABI_VERSION, MAX_SPAWN_IMAGE_BYTES, MAX_SPAWN_STACK_PAGES, MAX_USER_ANONYMOUS_REGION_BYTES,
-        MAX_WRITE_BYTES, SAFE_USER_RFLAGS, USER_ANONYMOUS_PAGE_BYTES, USER_CODE_SELECTOR,
-        USER_DATA_SELECTOR,
+        decode_syscall, descriptor_error_to_syscall, initial_user_stack_base, number,
+        page_map_error_to_syscall, sanitize_user_iret_frame, sanitize_user_syscall_return_frame,
+        user_region_error_to_syscall, SyscallArguments, SyscallError, SyscallRequest,
+        UserIretFrame, UserIretFrameError, ABI_VERSION, MAX_SPAWN_IMAGE_BYTES,
+        MAX_SPAWN_STACK_PAGES, MAX_USER_ANONYMOUS_REGION_BYTES, MAX_WRITE_BYTES, SAFE_USER_RFLAGS,
+        USER_ANONYMOUS_PAGE_BYTES, USER_CODE_SELECTOR, USER_DATA_SELECTOR,
     };
 
     const EMPTY_ARGUMENTS: SyscallArguments = SyscallArguments {
@@ -522,6 +554,77 @@ mod tests {
             stack_pointer: 0x7fff_fff0,
             stack_selector: u64::from(USER_DATA_SELECTOR),
         }
+    }
+
+    #[test]
+    fn error_mapping_helpers_preserve_stable_syscall_errors() {
+        use crate::paging::{CandidateMapErrorKind, ProcessPageMapError};
+        use crate::process::{ProcessTableError, UserRegionError};
+
+        assert_eq!(
+            descriptor_error_to_syscall(ProcessTableError::BadFileDescriptor),
+            SyscallError::BadFileDescriptor
+        );
+        assert_eq!(
+            descriptor_error_to_syscall(ProcessTableError::DescriptorTableFull),
+            SyscallError::TooManyOpenFiles
+        );
+        assert_eq!(
+            descriptor_error_to_syscall(ProcessTableError::NoChild),
+            SyscallError::InvalidArgument
+        );
+
+        assert_eq!(
+            user_region_error_to_syscall(UserRegionError::Capacity),
+            SyscallError::OutOfMemory
+        );
+        assert_eq!(
+            user_region_error_to_syscall(UserRegionError::AnonymousAddressSpaceExhausted),
+            SyscallError::OutOfMemory
+        );
+        assert_eq!(
+            user_region_error_to_syscall(UserRegionError::AddressOverflow),
+            SyscallError::Overflow
+        );
+        assert_eq!(
+            user_region_error_to_syscall(UserRegionError::Overlap),
+            SyscallError::InvalidArgument
+        );
+
+        assert_eq!(
+            page_map_error_to_syscall::<()>(ProcessPageMapError::<()>::Candidate(
+                CandidateMapErrorKind::OutOfFrames
+            )),
+            SyscallError::OutOfMemory
+        );
+        assert_eq!(
+            page_map_error_to_syscall::<()>(ProcessPageMapError::<()>::Candidate(
+                CandidateMapErrorKind::TableMemory(())
+            )),
+            SyscallError::Io
+        );
+        assert_eq!(
+            page_map_error_to_syscall::<()>(ProcessPageMapError::<()>::Candidate(
+                CandidateMapErrorKind::MappingAlreadyPresent
+            )),
+            SyscallError::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn initial_user_stack_base_is_below_the_lower_half_end() {
+        assert_eq!(
+            initial_user_stack_base(48, 2),
+            Ok((1u64 << 47) - 2 * crate::paging::PAGE_SIZE)
+        );
+        assert_eq!(
+            initial_user_stack_base(0, 2),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            initial_user_stack_base(48, usize::MAX),
+            Err(SyscallError::Overflow)
+        );
     }
 
     #[test]

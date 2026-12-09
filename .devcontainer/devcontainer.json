@@ -6,9 +6,9 @@
   },
   "features": {
     "ghcr.io/devcontainers/features/rust:1": {
-      "version": "stable",
+      "version": "1.99.1",
       "profile": "minimal",
-      "components": "rustfmt",
+      "components": "rustfmt,clippy",
       "targets": "x86_64-unknown-none"
     }
   },

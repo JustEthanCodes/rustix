@@ -57,10 +57,27 @@ pub fn run(
                 &mut cwd,
                 memory_map,
                 frame_allocator,
-                persistent_filesystem.as_deref_mut(),
+                &mut persistent_filesystem,
             ),
             Ok(None) => {}
             Err(error) => print_parse_error(error),
+        }
+    }
+}
+
+/// Print display text with terminal control characters replaced by `.`.
+///
+/// Stored names/paths may contain bytes the line editor would never type
+/// (control characters are legal in RWFS/RAMFS component names); file
+/// contents already get this treatment in `print_file_contents`, and names
+/// shown in prompts/listings must get it too so a crafted volume cannot
+/// inject escape sequences into the operator's terminal.
+fn print_sanitized_text(text: &str) {
+    for character in text.chars() {
+        if character.is_control() && character != '\t' {
+            serial::print(format_args!("."));
+        } else {
+            serial::print(format_args!("{}", character));
         }
     }
 }
@@ -69,7 +86,11 @@ fn print_prompt(filesystem: &RamFs, cwd: usize) {
     let mut path = [0u8; MAX_PATH_CAPACITY];
     match filesystem.write_path(cwd, &mut path) {
         Ok(length) => match core::str::from_utf8(&path[..length]) {
-            Ok(path) => serial::print(format_args!("root@rustix:{}# ", path)),
+            Ok(path) => {
+                serial::print(format_args!("root@rustix:"));
+                print_sanitized_text(path);
+                serial::print(format_args!("# "));
+            }
             Err(_) => serial::print(format_args!("root@rustix:/?# ")),
         },
         Err(_) => serial::print(format_args!("root@rustix:/?# ")),
@@ -83,6 +104,17 @@ fn read_line(
     runtime: *mut (),
     reported_input_wait: &mut bool,
 ) -> usize {
+    // Escape-sequence state for terminal keys (arrows/Home/End/Delete send
+    // ESC [ ... or ESC O ...). Sequence bytes must be consumed silently
+    // instead of being inserted into the command line as literal text.
+    #[derive(PartialEq)]
+    enum EscapeState {
+        Normal,
+        Esc,
+        Csi,
+        Ss3,
+    }
+    let mut escape = EscapeState::Normal;
     let mut length = 0;
     loop {
         let byte = match serial::try_read_byte() {
@@ -113,6 +145,39 @@ fn read_line(
                 continue;
             }
         };
+
+        match escape {
+            EscapeState::Csi => {
+                // Consume through the final byte (0x40..=0x7e) of the sequence.
+                if (0x40..=0x7e).contains(&byte) {
+                    escape = EscapeState::Normal;
+                }
+                continue;
+            }
+            EscapeState::Ss3 => {
+                escape = EscapeState::Normal;
+                continue;
+            }
+            EscapeState::Esc => {
+                escape = match byte {
+                    b'[' => EscapeState::Csi,
+                    b'O' => EscapeState::Ss3,
+                    0x1b => EscapeState::Esc,
+                    _ => EscapeState::Normal,
+                };
+                continue;
+            }
+            EscapeState::Normal => {}
+        }
+        if byte == 0x1b {
+            escape = EscapeState::Esc;
+            continue;
+        }
+        if byte == b'\t' {
+            // Ignore Tab silently rather than storing it (the parser splits
+            // on spaces) or ringing the bell for a common key.
+            continue;
+        }
 
         match byte {
             b'\r' | b'\n' => {
@@ -146,7 +211,7 @@ fn execute(
     cwd: &mut usize,
     memory_map: &MemoryMap,
     frame_allocator: *const FrameAllocator,
-    persistent_filesystem: Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+    persistent_filesystem: &mut Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
 ) {
     match command {
         Command::Pfs(command) => execute_persistent(command, persistent_filesystem),
@@ -156,7 +221,10 @@ fn execute(
             let mut path = [0u8; MAX_PATH_CAPACITY];
             match filesystem.write_path(*cwd, &mut path) {
                 Ok(length) => match core::str::from_utf8(&path[..length]) {
-                    Ok(path) => crate::kprintln!("{}", path),
+                    Ok(path) => {
+                        print_sanitized_text(path);
+                        crate::kprintln!();
+                    }
                     Err(_) => crate::kprintln!("crabshell: could not display current path"),
                 },
                 Err(error) => report_fs_error(error),
@@ -260,7 +328,48 @@ fn execute(
     }
 }
 
+/// Run one `pfs` command, remounting first if a previous commit error
+/// latched the handle stale, and again afterwards if this command's commit
+/// failed — a transient I/O error must not disable persistent storage for
+/// the rest of the session.
 fn execute_persistent(
+    command: PersistentCommand<'_>,
+    filesystem: &mut Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+) {
+    if filesystem.as_deref().is_some_and(|fs| fs.stale()) {
+        remount_persistent(filesystem);
+    }
+    execute_persistent_inner(command, filesystem.as_deref_mut());
+    if filesystem.as_deref().is_some_and(|fs| fs.stale()) {
+        crate::kprintln!("crabshell: persistent RWFS went stale; remounting");
+        remount_persistent(filesystem);
+    }
+}
+
+fn remount_persistent(
+    filesystem: &mut Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+) {
+    let Some(filesystem) = filesystem.as_deref_mut() else {
+        return;
+    };
+    match filesystem.try_remount() {
+        Ok(()) => crate::kprintln!(
+            "persistent RWFS remounted: generation {}, {}",
+            filesystem.generation(),
+            if filesystem.writable() {
+                "writable"
+            } else {
+                "read-only recovery"
+            }
+        ),
+        Err(error) => crate::kprintln!(
+            "crabshell: persistent RWFS remount failed (still stale): {:?}",
+            error
+        ),
+    }
+}
+
+fn execute_persistent_inner(
     command: PersistentCommand<'_>,
     filesystem: Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
 ) {
@@ -277,7 +386,9 @@ fn execute_persistent(
         PersistentCommand::Status => crate::kprintln!(
             "persistent RWFS: mounted, generation {}, {}",
             filesystem.generation(),
-            if filesystem.writable() {
+            if filesystem.stale() {
+                "stale (remount required)"
+            } else if filesystem.writable() {
                 "writable"
             } else {
                 "read-only recovery"
@@ -299,9 +410,11 @@ fn execute_persistent(
                             }
                         };
                         if entry.metadata.kind == RwfsNodeKind::Directory {
-                            crate::kprintln!("{}/", name);
+                            print_sanitized_text(name);
+                            crate::kprintln!("/");
                         } else {
-                            crate::kprintln!("{}  {} bytes", name, entry.metadata.size);
+                            print_sanitized_text(name);
+                            crate::kprintln!("  {} bytes", entry.metadata.size);
                         }
                     }
                     Ok(None) => break,
@@ -420,7 +533,10 @@ fn report_persistent_error(error: CheckpointError) {
 fn list_directory(filesystem: &RamFs, directory: usize) {
     match filesystem.kind(directory) {
         Ok(EntryKind::File) => match filesystem.entry(directory) {
-            Ok(entry) => crate::kprintln!("{} ({} bytes)", entry.name, entry.size),
+            Ok(entry) => {
+                print_sanitized_text(entry.name);
+                crate::kprintln!(" ({} bytes)", entry.size);
+            }
             Err(error) => report_fs_error(error),
         },
         Err(error) => report_fs_error(error),
@@ -433,9 +549,13 @@ fn list_directory(filesystem: &RamFs, directory: usize) {
                         return;
                     };
                     match entry.kind {
-                        EntryKind::Directory => crate::kprintln!("{}/", entry.name),
+                        EntryKind::Directory => {
+                            print_sanitized_text(entry.name);
+                            crate::kprintln!("/");
+                        }
                         EntryKind::File => {
-                            crate::kprintln!("{}  {} bytes", entry.name, entry.size)
+                            print_sanitized_text(entry.name);
+                            crate::kprintln!("  {} bytes", entry.size);
                         }
                     }
                 }
@@ -446,6 +566,11 @@ fn list_directory(filesystem: &RamFs, directory: usize) {
 }
 
 fn print_file_contents(text: &str) {
+    // An empty file has no lines; without this guard the split below yields
+    // one empty segment and the trailing-newline logic prints a blank line.
+    if text.is_empty() {
+        return;
+    }
     for (index, line) in text.split('\n').enumerate() {
         if index != 0 {
             serial::print(format_args!("\r\n"));
@@ -453,13 +578,7 @@ fn print_file_contents(text: &str) {
         let line = line.strip_suffix('\r').unwrap_or(line);
         // Never emit raw terminal control bytes from file contents; map them to
         // a printable placeholder so a file cannot inject escape sequences.
-        for character in line.chars() {
-            if character.is_control() && character != '\t' {
-                serial::print(format_args!("."));
-            } else {
-                serial::print(format_args!("{}", character));
-            }
-        }
+        print_sanitized_text(line);
     }
     if !text.ends_with('\n') {
         crate::kprintln!();
@@ -493,7 +612,7 @@ fn print_help() {
     crate::kprintln!("  cat PATH              print a text file");
     crate::kprintln!("  rm PATH               remove a file");
     crate::kprintln!("  rmdir PATH            remove an empty RAM directory");
-    crate::kprintln!("  pfs status            report persistent disk mount state");
+    crate::kprintln!("  pfs status|info       report persistent disk mount state");
     crate::kprintln!("  pfs ls                list persistent volume root");
     crate::kprintln!("  pfs cat NAME          print a persistent text file (up to 4096 bytes)");
     crate::kprintln!("  pfs write NAME TEXT   create or atomically replace a persistent root file");

@@ -72,10 +72,10 @@ pub const fn kernel_image_physical_end(
     let Some(physical_end) = physical_base.checked_add(image_size) else {
         return None;
     };
-    if let Some(bits) = physical_bits {
-        if !physical_range_fits_address_width(physical_base, physical_end, bits) {
-            return None;
-        }
+    if let Some(bits) = physical_bits
+        && !physical_range_fits_address_width(physical_base, physical_end, bits)
+    {
+        return None;
     }
     Some(physical_end)
 }
@@ -173,10 +173,10 @@ pub const fn kernel_image_segments(
     else {
         return None;
     };
-    if let Some(bits) = physical_bits {
-        if !physical_range_fits_address_width(physical_base, mapped_physical_end, bits) {
-            return None;
-        }
+    if let Some(bits) = physical_bits
+        && !physical_range_fits_address_width(physical_base, mapped_physical_end, bits)
+    {
+        return None;
     }
 
     let Some(text_physical_start) = physical_base.checked_add(text_start - image_virtual_start)
@@ -278,10 +278,10 @@ pub const fn limine_v3_hhdm_range_is_valid(
     {
         return false;
     }
-    if let Some(bits) = physical_bits {
-        if !physical_range_fits_address_width(physical_start, physical_end, bits) {
-            return false;
-        }
+    if let Some(bits) = physical_bits
+        && !physical_range_fits_address_width(physical_start, physical_end, bits)
+    {
+        return false;
     }
 
     let mapped_start = physical_start & PAGE_MASK;
@@ -292,10 +292,10 @@ pub const fn limine_v3_hhdm_range_is_valid(
     if mapped_start >= mapped_end {
         return false;
     }
-    if let Some(bits) = physical_bits {
-        if !physical_range_fits_address_width(mapped_start, mapped_end, bits) {
-            return false;
-        }
+    if let Some(bits) = physical_bits
+        && !physical_range_fits_address_width(mapped_start, mapped_end, bits)
+    {
+        return false;
     }
 
     let Some(virtual_start) = offset.checked_add(mapped_start) else {
@@ -751,23 +751,9 @@ impl MemoryMap {
     }
 
     fn range_is_covered_by_kind(&self, start: u64, end: u64, kind: RegionKind) -> bool {
-        if start >= end {
-            return false;
-        }
-        let mut covered_until = start;
-        for region in self.regions() {
-            if region.end <= covered_until {
-                continue;
-            }
-            if region.start > covered_until || region.kind != kind {
-                return false;
-            }
-            covered_until = region.end.min(end);
-            if covered_until == end {
-                return true;
-            }
-        }
-        false
+        // Order-independent greedy coverage: the builder preserves loader
+        // order, which need not be ascending, so never assume region order.
+        self.range_is_covered_by_region_kind(start, end, kind)
     }
 
     pub fn range_is_within_acpi_regions(
@@ -783,25 +769,29 @@ impl MemoryMap {
             return false;
         }
 
+        // Order-independent greedy coverage (see `range_is_covered_by_kind`):
+        // repeatedly extend to the furthest end among ACPI regions covering
+        // the current position, regardless of stored region order.
         let mut covered_until = start;
-        for region in self.regions() {
-            if region.end <= covered_until {
-                continue;
-            }
-            if region.start > covered_until
-                || !matches!(
-                    region.kind,
-                    RegionKind::AcpiReclaimable | RegionKind::AcpiNvs
-                )
-            {
+        while covered_until < end {
+            let next_end = self
+                .regions()
+                .iter()
+                .filter(|region| {
+                    matches!(
+                        region.kind,
+                        RegionKind::AcpiReclaimable | RegionKind::AcpiNvs
+                    ) && region.start <= covered_until
+                        && region.end > covered_until
+                })
+                .map(|region| region.end)
+                .max();
+            let Some(next_end) = next_end else {
                 return false;
-            }
-            covered_until = region.end.min(end);
-            if covered_until == end {
-                return true;
-            }
+            };
+            covered_until = next_end.min(end);
         }
-        false
+        true
     }
 
     /// Calculate the Limine base-revision-3 HHDM address of a page-aligned
@@ -930,14 +920,8 @@ impl MemoryMapBuilder {
             }
         }
 
-        let usable_bytes = if kind == RegionKind::Usable {
-            self.map
-                .usable_bytes
-                .checked_add(length)
-                .ok_or(MemoryMapError::UsableTotalOverflow)?
-        } else {
-            self.map.usable_bytes
-        };
+        let usable_bytes = add_usable_bytes(self.map.usable_bytes, raw_kind, length)
+            .ok_or(MemoryMapError::UsableTotalOverflow)?;
 
         self.map.regions[index] = PhysicalRegion {
             start: base,
@@ -1552,6 +1536,36 @@ mod tests {
             map.validate_acpi_span(0x1000, 64 * 1024 + 1, None),
             Err(super::AcpiSpanError::SpanTooLarge)
         );
+    }
+
+    #[test]
+    fn acpi_coverage_is_independent_of_region_order() {
+        // Loader order is preserved in the snapshot and need not be ascending;
+        // coverage must not assume sorted regions.
+        let map = MemoryMap::from_raw(&[
+            RawMemoryRegion {
+                base: 0x2000,
+                length: 0x1000,
+                kind: 3,
+            },
+            RawMemoryRegion {
+                base: 0x4000,
+                length: 0x1000,
+                kind: 0,
+            },
+            RawMemoryRegion {
+                base: 0x1000,
+                length: 0x1000,
+                kind: 2,
+            },
+        ])
+        .unwrap();
+
+        assert!(map.range_is_within_acpi_regions(0x1000, 0x3000, None));
+        assert!(map.range_is_within_acpi_regions(0x1800, 0x2800, None));
+        // The hole at 0x3000..0x4000 is not ACPI-backed in any order.
+        assert!(!map.range_is_within_acpi_regions(0x1000, 0x4000, None));
+        assert!(!map.range_is_within_acpi_regions(0x2000, 0x5000, None));
     }
 
     #[test]

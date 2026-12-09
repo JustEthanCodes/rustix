@@ -2,10 +2,10 @@
 
 ## Prerequisites
 
-- Rust stable with `rustfmt`; the repository pins these in `rust-toolchain.toml`.
+- Rust stable with `rustfmt` and `clippy`; the repository pins these in `rust-toolchain.toml`.
 - The `x86_64-unknown-none` target. The toolchain file requests it automatically; if needed, install it with `rustup target add x86_64-unknown-none`.
 - [`just`](https://just.systems/) to run the repository's named tasks.
-- Python 3.8 or newer (standard library only), with `python` on `PATH`; `xorriso`; and QEMU with `qemu-system-x86_64` for image creation and boot smoke tests.
+- Python 3 (standard library only), invoked as `python3`; `xorriso`; and QEMU with `qemu-system-x86_64` for image creation and boot smoke tests.
 - OVMF/edk2 firmware for `just uefi-smoke` and `just verify`: the `ovmf` package on Ubuntu/WSL, or a QEMU package that bundles edk2 firmware on macOS (MacPorts/Homebrew install it under `/opt/{local,homebrew}/share/qemu`).
 - A C compiler providing `cc` on Linux/WSL to build Limine's host utility from the pinned archive; Windows uses the bundled `limine.exe`.
 
@@ -19,6 +19,7 @@ Run from the repository root:
 just help
 just fmt       # check Rust formatting
 just test      # ACPI, IRQ, scheduler, input, paging, heap, VFS, and parser host tests
+just clippy    # lint workspace libraries with warnings denied
 just check     # type-check the freestanding kernel target
 just build       # optimized kernel ELF
 just image       # hybrid BIOS/UEFI ISO at target/rustix.iso
@@ -36,6 +37,14 @@ just fault-smoke          # inject CPL0 faults; verify fatal handling
 just process-smoke        # exercise bounded Ring 3 process and syscall lifecycle
 just user-fault-smoke     # exercise supported CPL3 termination and teardown
 just userspace-failure-smoke # verify init-launch failure is reported and shell fallback works
+just storage-write-smoke  # opt-in virtio-blk write/flush probe on a disposable fixture
+just storage-rwfs-smoke   # RWFS replacement across two OVMF boots of one disposable disk
+just storage-boot-smoke   # normal QEMU boot mounts persistent RWFS before Crabshell
+just random-smoke         # RDSEED-backed CSPRNG probe under QEMU -cpu max
+just wall-clock-smoke     # CMOS RTC wall-clock conversion under OVMF
+just acpi-shutdown-smoke  # validated FADT/DSDT S5 shutdown under OVMF
+just acpi-reboot-smoke    # validated FADT reset reboot under OVMF
+just verify-parallel      # fmt/test/check, then every QEMU smoke concurrently in isolated workdirs
 just run                  # interactive QEMU (Ctrl+C to stop)
 just verify               # formatting, tests, build, boot, storage, scheduler, input, and process checks
 ```
@@ -46,7 +55,7 @@ The optimized ELF is written to `target/x86_64-unknown-none/release/rustix`. `ca
 
 ## Target-specific linker setup
 
-`.cargo/config.toml` applies the Rustix linker script and x86_64 kernel constraints only to `x86_64-unknown-none`. `linker.ld` emits an ELF64 x86_64 image at the higher-half base, retains Limine request sections in a writable load segment for bootloader response pointers, defines `_start` as an assembly entry shim, and exports the load-image boundary symbols consumed by `BootInfo`. The shim captures the initial stack pointer before entering Rust. The build uses no third-party Rust crates; the boot protocol is represented by small in-tree Rust structures and constants. The workspace includes `crates/rustix-user`, a `no_std` syscall-wrapper library; the kernel build script compiles it for `x86_64-unknown-none` and links it into the static diagnostic init ELF.
+`.cargo/config.toml` applies the Rustix linker script and x86_64 kernel constraints only to `x86_64-unknown-none`. `linker.ld` emits an ELF64 x86_64 image at the higher-half base, retains Limine request sections in a writable load segment for bootloader response pointers, defines `_start` as an assembly entry shim, and exports the load-image boundary symbols consumed by `BootInfo`. The shim captures the initial stack pointer before entering Rust. The only third-party Rust crates are `rand_chacha` and `rand_core` (the CSPRNG, see `docs/security.md`); the boot protocol is represented by small in-tree Rust structures and constants, and Limine itself is an external pinned binary archive, not a crate. The workspace includes `crates/rustix-user`, a `no_std` syscall-wrapper library; the kernel build script compiles it for `x86_64-unknown-none` and links it into the static diagnostic init ELF.
 
 Changing the target, virtual base, relocation model, or request ABI requires updating the linker script, protocol documentation, and validation plan together. Do not use host builds of the kernel binary as evidence that the freestanding target links correctly.
 
@@ -54,7 +63,7 @@ Changing the target, virtual base, relocation model, or request ABI requires upd
 
 `limine.conf` boots the kernel immediately and enables 38,400-baud serial output. `just image` builds the ELF, fetches Limine v12.9.3's binary ZIP from its immutable GitHub release, checks the pinned SHA-256, prepares a BIOS/UEFI hybrid ISO, and installs the BIOS boot code. The Limine archive and extracted tools remain under ignored `target/`; no third-party binaries are checked into the source tree.
 
-`just smoke` launches `target/rustix.iso` in `qemu-system-x86_64` with a 256 MiB q35 machine in its default BIOS mode, headless display, captured COM1 output, and a 20-second deadline. QEMU is expected to remain running at the interactive shell; the runner terminates it at the deadline and requires the startup banner, Crabshell-ready message, page-table transition, and initial prompt. On a failure it prints the serial log. The log remains at `target/rustix-qemu-serial.log` for inspection.
+`just smoke` launches `target/rustix.iso` in `qemu-system-x86_64` with a 256 MiB q35 machine in its default BIOS mode, headless display, captured COM1 output, and a 20-second deadline. QEMU is expected to remain running at the interactive shell; the runner polls the serial log and terminates QEMU as soon as the required markers appear (the 20-second deadline bounds a hung or failed boot), requiring the startup banner, Crabshell-ready message, page-table transition, and initial prompt. On a failure it prints the serial log. The log remains at `target/rustix-qemu-serial.log` for inspection.
 
 `just uefi-smoke` boots the same ISO under OVMF with the same deadline and checks the normal boot markers plus `ACPI MADT copied: LAPIC=0xfee00000, 1 local APICs, 1 I/O APICs, 5 overrides`. `just storage-smoke` builds an isolated diagnostic kernel and a deterministic read-only ROFS disk, attaches a transitional virtio-blk device under OVMF, checks read/error/timeout/reset markers, and restores the default image. It validates only the configured QEMU identity-DMA path. Both workflows find combined or split OVMF firmware only in standard system directories; for split CODE/VARS firmware they copy the variables template to a temporary directory under `target/` so the installed template is never written. On Ubuntu/WSL, install OVMF with `sudo apt install ovmf`. `just verify` includes the BIOS/OVMF boot checks, storage, active-map, cooperative-thread, and UART/PS/2 input smokes; the BIOS test independently checks the non-UEFI boot path.
 
@@ -70,7 +79,7 @@ The debug build uses a per-command Cargo profile override and does not change th
 
 In the Dev Container, run the `Rustix: QEMU Debug Server` task to build the debug image and start QEMU paused with its GDB stub on `127.0.0.1:1234`. Then start the `Rustix: QEMU (CodeLLDB)` launch configuration; it connects to the stub and sets a breakpoint at `rustix_start`. Continue once from QEMU's initial reset stop to reach the Rust entry point. Stop QEMU from the task terminal when finished. The loopback-only GDB stub must not be exposed on a public interface.
 
-`just verify` includes BIOS and OVMF emulator smoke tests, including the read-only virtio-blk/ROFS storage path, and therefore needs Python 3, xorriso, QEMU, OVMF, network access for the first Limine download, and the Rust target. `.github/workflows/ci.yml` installs the system tools, including `ovmf`, on Ubuntu 24.04 and runs the same checks as separate parallel jobs: host formatting/tests/target check/build, boot/input, memory, storage, scheduler, and process/fault smokes. `.rwx/ci.yml` mirrors that split as RWX tasks triggered by Entire push/trail events (or `rwx run .rwx/ci.yml` locally); it clones the public GitHub mirror and layers a shared deps task (system packages, pinned Rust toolchain, warmed cargo registry) under the same smoke tasks. This verifies both boot paths in CI; it is still not a substitute for testing physical hardware.
+`just verify` includes BIOS and OVMF emulator smoke tests, including the read-only virtio-blk/ROFS storage path, and therefore needs Python 3, xorriso, QEMU, OVMF, network access for the first Limine download, and the Rust target. `.github/workflows/ci.yml` installs the system tools, including `ovmf`, on Ubuntu 24.04 and runs the same checks as separate parallel jobs: host formatting/tests/clippy/target check/build, the boot/input, memory, storage (including normal-boot RWFS), scheduler, process/fault, and ACPI power smokes — i.e. the `just verify` smoke set plus `frame-smoke`. Each job first verifies `rustc --version` is the pinned toolchain from `rust-toolchain.toml`. `.rwx/ci.yml` mirrors that split as RWX tasks triggered by Entire push/trail events (or `rwx run .rwx/ci.yml` locally); it clones the public GitHub mirror and layers a shared deps task (system packages, pinned Rust toolchain, warmed cargo registry) under the same smoke tasks. This verifies both boot paths in CI; it is still not a substitute for testing physical hardware.
 
 ## Troubleshooting
 

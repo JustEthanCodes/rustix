@@ -41,7 +41,7 @@ The kernel welcomes the user in `/home/rustix`. Standard paths and commands (`ls
 | `cat PATH` | Print a UTF-8 text file. Binary data is not displayed. |
 | `rm PATH` | Remove a file. Directories are rejected; a trailing `/` requires a directory operand. |
 | `rmdir PATH` | Remove an empty RAM directory other than the current directory. |
-| `pfs status` | Report whether persistent RWFS is mounted and writable. |
+| `pfs status` / `pfs info` | Report whether persistent RWFS is mounted and writable (or read-only recovery / stale, remounting first when stale). |
 | `pfs ls` | List the persistent volume root. |
 | `pfs cat NAME` | Print a UTF-8 persistent root file up to 4096 bytes. |
 | `pfs write NAME TEXT` | Create or atomically replace a persistent root file. |

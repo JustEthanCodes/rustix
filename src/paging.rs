@@ -1214,12 +1214,11 @@ impl<'a> MtrrLayout<'a> {
         }
 
         let mut next = end;
-        if self.fixed_enabled {
-            if let Some(boundary) = next_fixed_mtrr_boundary(address) {
-                if boundary < next {
-                    next = boundary;
-                }
-            }
+        if self.fixed_enabled
+            && let Some(boundary) = next_fixed_mtrr_boundary(address)
+            && boundary < next
+        {
+            next = boundary;
         }
         for range in self.variable_ranges.iter().filter(|range| range.enabled) {
             for boundary in [range.range_start, range.range_end] {
@@ -1239,13 +1238,12 @@ impl<'a> MtrrLayout<'a> {
         if !self.enabled {
             return Ok(MtrrMemoryType::Uncacheable);
         }
-        if self.fixed_enabled {
-            if let Some(memory_type) = self
+        if self.fixed_enabled
+            && let Some(memory_type) = self
                 .fixed_ranges
                 .and_then(|ranges| ranges.type_for_address(address))
-            {
-                return Ok(memory_type);
-            }
+        {
+            return Ok(memory_type);
         }
 
         let mut matched_types = 0u8;
@@ -5390,10 +5388,10 @@ mod tests {
         // SAFETY: The kernel test stack is separate from allocator-owned synthetic user frames.
         assert_eq!(
             unsafe {
-                crate::syscall::write_user_buffer(
+                crate::syscall::write_user_buffer_to_stream(
                     &roots,
                     process,
-                    1,
+                    crate::syscall::ConsoleStream::Stdout,
                     segment.virtual_start(),
                     16,
                     &mut user_memory,
@@ -5409,10 +5407,10 @@ mod tests {
         // SAFETY: No user memory is accessed for a zero-length write.
         assert_eq!(
             unsafe {
-                crate::syscall::write_user_buffer(
+                crate::syscall::write_user_buffer_to_stream(
                     &roots,
                     process,
-                    1,
+                    crate::syscall::ConsoleStream::Stdout,
                     u64::MAX,
                     0,
                     &mut user_memory,
@@ -5421,29 +5419,16 @@ mod tests {
             },
             Ok(0)
         );
-        // The descriptor is still checked for a zero-length request.
-        // SAFETY: An invalid descriptor is rejected before user memory is accessed.
-        assert_eq!(
-            unsafe {
-                crate::syscall::write_user_buffer(
-                    &roots,
-                    process,
-                    3,
-                    u64::MAX,
-                    0,
-                    &mut user_memory,
-                    &mut console,
-                )
-            },
-            Err(crate::syscall::SyscallError::BadFileDescriptor)
-        );
+        // Descriptor validation lives in the dispatcher, not this helper: an
+        // authorized stream with a zero-length request returns before any
+        // user-memory access (asserted above).
         // SAFETY: The kernel test stack is separate from allocator-owned synthetic user frames.
         assert_eq!(
             unsafe {
-                crate::syscall::write_user_buffer(
+                crate::syscall::write_user_buffer_to_stream(
                     &roots,
                     process,
-                    2,
+                    crate::syscall::ConsoleStream::Stderr,
                     u64::MAX,
                     1,
                     &mut user_memory,
@@ -5462,10 +5447,10 @@ mod tests {
         // SAFETY: The kernel test stack is separate from allocator-owned synthetic user frames.
         assert_eq!(
             unsafe {
-                crate::syscall::write_user_buffer(
+                crate::syscall::write_user_buffer_to_stream(
                     &roots,
                     process,
-                    2,
+                    crate::syscall::ConsoleStream::Stderr,
                     segment.virtual_start() + PAGE_SIZE - 8,
                     16,
                     &mut user_memory,

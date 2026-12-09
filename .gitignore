@@ -1,5 +1,13 @@
 /target/
 /.devcontainer/.env
+.env
+
+# Machine-local tool state
+.claude/settings.local.json
+
+# Boot/disk images belong under target/; never commit them at the repo root
+/*.iso
+/*.img
 
 # Python build artifacts
 __pycache__/

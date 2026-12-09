@@ -455,6 +455,19 @@ fn parse_aml_package_length(bytes: &[u8], offset: usize) -> Result<(usize, usize
     Ok((offset + encoded_length, end))
 }
 
+/// Find the `_S5_` sleep package by linearly scanning for the
+/// `NameOp _S5_ PackageOp` byte pattern.
+///
+/// This is a deliberately bounded heuristic, not AML parsing: the scanner
+/// does not interpret object structure, so pattern bytes occurring inside a
+/// string constant or a nested package could be mistaken for the root
+/// `_S5_` object (or a second occurrence could reject the package). Every
+/// failure mode here is fail-closed — the power control is rejected and ACPI
+/// power transitions stay unavailable — and the accepted sleep types are
+/// still range-checked (≤ 7) with PM1 ports taken from the validated FADT,
+/// so a false positive cannot widen the transition beyond what the FADT
+/// already authorized. A full AML object walker is future work if non-QEMU
+/// DSDTs need support.
 fn parse_aml_s5(aml: &[u8]) -> Result<(u8, u8), AcpiError> {
     let mut sleep_types = None;
     for name_opcode in 0..aml.len() {
@@ -783,7 +796,9 @@ pub fn read_mcfg<R: AcpiPhysicalReader>(
 /// Read validated FADT/DSDT power controls supported by the x86 QEMU path.
 ///
 /// Only System-I/O PM1 control blocks, an optional System-I/O reset register,
-/// and a bounded root-level AML `_S5_` package are accepted. This is not an AML
+/// and a bounded AML `_S5_` package are accepted. The `_S5_` lookup is a
+/// linear byte-pattern scan with documented fail-closed limits (see
+/// `parse_aml_s5`), not root-level AML parsing. This is not an AML
 /// interpreter or a general ACPI power-resource implementation.
 pub fn read_power_control<R: AcpiPhysicalReader>(
     reader: &mut R,

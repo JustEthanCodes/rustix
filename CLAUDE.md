@@ -6,7 +6,7 @@ These are project-specific instructions for Claude Code and Claude-based agents 
 
 Rustix is an experimental 64-bit Unix-like operating system with its own Rust kernel. The kernel is `no_std` and targets `x86_64-unknown-none`. Limine is only the external boot protocol/loader. Do not conflate the loader with Rustix or describe a host tool as the kernel.
 
-The project is deliberately staged. Rustix currently boots to a kernel-mode Crabshell over COM1, with bounded IRQ input and a volatile RAM filesystem. A single-vCPU runtime supports cooperative waits/yields and timer preemption; this is not a userspace terminal, persistent filesystem, secure shell, or POSIX implementation. The `crabshell` workspace crate parses commands only; kernel I/O and filesystem operations remain in the kernel.
+The project is deliberately staged. Rustix currently boots through a controlled Ring 3 `rustix-init` (bounded syscall ABI, at most four cooperative IF-disabled processes) and then falls back to a kernel-mode Crabshell over COM1 with bounded IRQ input and a volatile RAM filesystem; persistent storage exists only as bounded RWFS on the QEMU virtio disk, exposed through shell `pfs` commands, not through the generic VFS or syscalls. This is not a general-purpose userspace terminal, secure shell, or POSIX implementation. The `crabshell` workspace crate parses commands only; kernel I/O and filesystem operations remain in the kernel.
 
 ## Status must stay honest
 
@@ -20,10 +20,10 @@ Before planning a task, read `docs/roadmap/README.md` and the relevant architect
 
 Important limitations:
 
-- Milestone 0–3 validation evidence is documented in `AGENTS.md` and `docs/roadmap/README.md`; it does not validate uncommitted changes in the current working tree.
+- Milestone 0–5 validation evidence is documented in `AGENTS.md`, `docs/index.md`, and `docs/roadmap/README.md`; it does not validate uncommitted changes in the current working tree. Milestone 4's bounded Ring 3 runtime and Milestone 5a/5b's QEMU-only ROFS/RWFS storage met their documented local exit criteria; physical-hardware validation remains outstanding.
 - Structural boot checks cannot prove that a non-null Limine pointer is readable; the loader trust boundary remains.
-- Scheduling is single-vCPU with cooperative waits/yields and timer preemption. There is no SMP, userspace, syscall ABI, persistent storage, user/kernel isolation, or general-purpose device model.
-- Exceptions remain fatal-only. The shell and VFS run in ring 0 and are not isolated or secure.
+- Scheduling is single-vCPU with cooperative waits/yields and timer preemption. There is no SMP, general-purpose userspace scheduler, user/kernel isolation boundary beyond separate lower-half mappings with shared supervisor kernel mappings, or general-purpose device model. Persistent storage is limited to the bounded RWFS behind `pfs` on the QEMU disk.
+- Kernel-origin exceptions remain fatal; CPL3 synchronous faults terminate only the faulting process. The shell and VFS run in ring 0 and are not isolated or secure.
 
 Do not check off roadmap criteria merely because code or an interface exists. Only report builds, tests, and emulator checks that you actually ran and observed passing.
 

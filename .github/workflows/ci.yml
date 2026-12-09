@@ -20,13 +20,22 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
       - name: Install build tools
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential just
 
-      - name: Run formatting, host tests, target check, and release build
-        run: just fmt test check build
+      - name: Run formatting, host tests, clippy, target check, and release build
+        run: just fmt test clippy check build
 
   boot-smoke:
     runs-on: ubuntu-24.04
@@ -34,6 +43,15 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
 
       - name: Install image and emulator tools
         run: |
@@ -50,6 +68,15 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
       - name: Install image and emulator tools
         run: |
           sudo apt-get update
@@ -64,6 +91,15 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
 
       - name: Install image and emulator tools
         run: |
@@ -80,6 +116,15 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
       - name: Install image and emulator tools
         run: |
           sudo apt-get update
@@ -95,6 +140,15 @@ jobs:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
       - name: Install image and emulator tools
         run: |
           sudo apt-get update
@@ -102,3 +156,51 @@ jobs:
 
       - name: Run process lifecycle and fault-injection smokes
         run: just process-smoke userspace-failure-smoke user-fault-smoke fault-smoke
+
+  storage-boot-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
+      - name: Install image and emulator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential just ovmf python-is-python3 qemu-system-x86 xorriso
+
+      - name: Run normal-boot persistent RWFS smoke
+        run: just storage-boot-smoke
+
+  acpi-power-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify pinned Rust toolchain
+        run: |
+          version="$(rustc --version)"
+          echo "$version"
+          case "$version" in
+            *"1.99.1"*) ;;
+            *) echo "rustc is not the pinned 1.99.1 toolchain from rust-toolchain.toml; refusing to build with the wrong toolchain" >&2; exit 1 ;;
+          esac
+
+      - name: Install image and emulator tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential just ovmf python-is-python3 qemu-system-x86 xorriso
+
+      - name: Run ACPI shutdown and reboot smokes
+        run: just acpi-shutdown-smoke acpi-reboot-smoke

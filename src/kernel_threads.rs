@@ -481,7 +481,12 @@ pub(crate) unsafe fn spawn_process_task<M: CandidatePageTableMemory>(
         Ok(_) => {
             rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
             rollback_stack(candidate, allocator, stack_start, PROCESS_STACK_PAGES);
-            return Err("scheduler slot and stack slot diverged");
+            // The mismatched policy thread now exists and is Ready, but has
+            // no stacks or runtime metadata. Returning a recoverable error
+            // would leave that armed orphan to be dispatched later (a stale
+            // stack pop / resurrected trampoline), so this invariant break
+            // halts fail-closed like the neighbouring checks in this file.
+            halt_on_stack_cleanup_failure();
         }
         Err(_) => {
             rollback_stack(candidate, allocator, entry_stack_start, PROCESS_STACK_PAGES);
@@ -1171,7 +1176,10 @@ fn spawn_thread<M: CandidatePageTableMemory>(
         Ok(thread) if thread.slot_index() == slot => thread,
         Ok(_) => {
             rollback_stack(candidate, allocator, stack_start, stack_pages);
-            return Err("scheduler slot and stack slot diverged");
+            // See `spawn_process_task`: an armed policy thread with no
+            // stacks/metadata must never be left behind as a recoverable
+            // error. Halt fail-closed on this invariant break.
+            halt_on_stack_cleanup_failure();
         }
         Err(_) => {
             rollback_stack(candidate, allocator, stack_start, stack_pages);

@@ -142,6 +142,13 @@ static USER_VIRTUAL_ADDRESS_BITS: AtomicU8 = AtomicU8::new(0);
 pub(crate) type UserSyscallHandler =
     extern "C" fn(*mut rustix_kernel::syscall::SyscallContext, *mut ()) -> i64;
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
+/// Terminate a Ring 3 process after a synchronous user exception or an
+/// invalid syscall-return frame. Returning `true` is a promise that the
+/// handler requested exit via `request_user_process_exit` — kernel root
+/// restored, process root marked inactive, `exit_pending` set — and that the
+/// exit trampoline may consume the saved frame. Returning `false` routes to
+/// the fatal kernel halt. Callers verify `exit_pending` before trusting a
+/// `true` result; handlers must not return `true` for any other outcome.
 pub(crate) type UserExceptionHandler = extern "C" fn(u64, *mut ()) -> bool;
 
 #[derive(Clone, Copy)]
@@ -605,7 +612,11 @@ pub unsafe fn register_irq_handler(
     handler: IrqHandler,
 ) -> Result<(), IrqRegistrationError> {
     let vector = vector as usize;
-    if !(IRQ_FIRST_VECTOR..=IRQ_LAST_VECTOR).contains(&vector) {
+    // 0x80 lies inside the allocatable range but is reserved for the dedicated
+    // DPL-3 syscall gate: a generic handler registered there would be stored
+    // yet never dispatched (the IDT entry is not the IRQ stub), so reject it
+    // instead of silently accepting a dead registration.
+    if !(IRQ_FIRST_VECTOR..=IRQ_LAST_VECTOR).contains(&vector) || vector == USER_SYSCALL_VECTOR {
         return Err(IrqRegistrationError::InvalidVector);
     }
 
@@ -704,7 +715,16 @@ pub extern "C" fn rustix_syscall_dispatch(context: *mut rustix_kernel::syscall::
                         unsafe { core::ptr::addr_of!((*state).syscall_context).read() };
                     crate::kprintln!("USER SYSCALL RETURN FRAME: invalid; terminating process");
                     if (runtime.exception_handler)(13, callback_context) {
-                        return;
+                        core::sync::atomic::compiler_fence(Ordering::Acquire);
+                        // Mirror the exception path: only trust the `true`
+                        // result once the handler has actually requested exit
+                        // (kernel root restored + `exit_pending` set). The
+                        // return frame here was never sanitized, so falling
+                        // through to IRETQ with it would be fatal; halt instead.
+                        if unsafe { core::ptr::addr_of!((*state).exit_pending).read() } != 0 {
+                            return;
+                        }
+                        fatal_irq_halt();
                     }
                 }
             }

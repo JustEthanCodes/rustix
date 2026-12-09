@@ -4,9 +4,11 @@ CARGO ?= cargo
 PYTHON ?= python3
 KERNEL_TARGET ?= x86_64-unknown-none
 
-.PHONY: help fmt test check build debug-build debug-image debug-run image smoke uefi-smoke \
+.PHONY: help fmt test check clippy build debug-build debug-image debug-run image smoke uefi-smoke \
 	active-map-smoke frame-smoke process-smoke user-fault-smoke thread-smoke \
-	input-smoke fault-smoke run verify
+	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
+	storage-smoke storage-write-smoke storage-rwfs-smoke storage-boot-smoke \
+	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke
 
 help:
 	@printf '%s\n' \
@@ -18,22 +20,26 @@ help:
 		'  image               Build the BIOS/UEFI hybrid ISO' \
 		'  smoke               Run the BIOS boot smoke test' \
 		'  uefi-smoke          Run the OVMF boot smoke test' \
-		'  verify              Run the full verification sequence'
+		'  verify              Run the full verification sequence (mirrors `just verify`)' \
+		'  verify-parallel     Run every QEMU smoke concurrently'
 
 fmt:
 	$(CARGO) fmt --all -- --check
 
 test:
-	$(CARGO) test --workspace --lib
+	$(CARGO) test --locked --workspace --lib
 
 check:
-	$(CARGO) check --target $(KERNEL_TARGET)
+	$(CARGO) check --locked --target $(KERNEL_TARGET)
+
+clippy:
+	$(CARGO) clippy --locked --workspace --lib -- -D warnings
 
 build:
-	$(CARGO) build --release --target $(KERNEL_TARGET)
+	$(CARGO) build --locked --release --target $(KERNEL_TARGET)
 
 debug-build:
-	$(CARGO) build --release --target $(KERNEL_TARGET) --config profile.release.debug=true
+	$(CARGO) build --locked --release --target $(KERNEL_TARGET) --config profile.release.debug=true
 
 debug-image: debug-build
 	$(PYTHON) scripts/boot.py image
@@ -71,19 +77,55 @@ input-smoke: image
 fault-smoke:
 	$(PYTHON) scripts/boot.py fault-smoke
 
+wall-clock-smoke: image
+	$(PYTHON) scripts/boot.py wall-clock-smoke
+
+random-smoke:
+	$(PYTHON) scripts/boot.py random-smoke
+
+storage-smoke:
+	$(PYTHON) scripts/boot.py storage-smoke
+
+storage-write-smoke:
+	$(PYTHON) scripts/boot.py storage-write-smoke
+
+storage-rwfs-smoke:
+	$(PYTHON) scripts/boot.py storage-rwfs-smoke
+
+storage-boot-smoke:
+	$(PYTHON) scripts/boot.py storage-boot-smoke
+
+userspace-failure-smoke:
+	$(PYTHON) scripts/boot.py userspace-failure-smoke
+
+acpi-shutdown-smoke:
+	$(PYTHON) scripts/boot.py acpi-shutdown-smoke
+
+acpi-reboot-smoke:
+	$(PYTHON) scripts/boot.py acpi-reboot-smoke
+
 run: image
 	$(PYTHON) scripts/boot.py run
 
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
+# Mirrors `just verify` exactly (fmt, test, check, then the 13 QEMU smokes).
 verify:
 	$(MAKE) fmt
 	$(MAKE) test
 	$(MAKE) check
 	$(MAKE) smoke
 	$(MAKE) uefi-smoke
+	$(MAKE) storage-smoke
+	$(MAKE) storage-boot-smoke
 	$(MAKE) active-map-smoke
 	$(MAKE) thread-smoke
 	$(MAKE) input-smoke
 	$(MAKE) fault-smoke
 	$(MAKE) process-smoke
+	$(MAKE) userspace-failure-smoke
 	$(MAKE) user-fault-smoke
+	$(MAKE) acpi-shutdown-smoke
+	$(MAKE) acpi-reboot-smoke
+
+verify-parallel:
+	$(PYTHON) scripts/boot.py verify-parallel

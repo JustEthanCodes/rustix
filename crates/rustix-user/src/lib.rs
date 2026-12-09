@@ -32,6 +32,10 @@ pub const USER_PAGE_SIZE: usize = 4096;
 pub const MAX_MAPPED_REGION_SIZE: usize = 1024 * 1024;
 pub const MAX_SPAWN_IMAGE_SIZE: usize = 1024 * 1024;
 pub const MAX_INITIAL_STACK_PAGES: usize = 16;
+/// Largest buffer a single v1 `SYS_WRITE` accepts; larger requests fail with
+/// [`SyscallError::ArgumentListTooLong`] before any byte is written.
+/// [`write_all`] chunks down to this bound.
+pub const MAX_WRITE_BYTES: usize = 4096;
 
 pub const STDOUT: u64 = 1;
 pub const STDERR: u64 = 2;
@@ -88,6 +92,8 @@ pub fn abi_version() -> Result<u64, SyscallError> {
 }
 
 /// Write one buffer to a v1 file descriptor. A successful short write is valid.
+/// Buffers longer than [`MAX_WRITE_BYTES`] are rejected by the kernel; use
+/// [`write_all`] for complete writes of arbitrary length.
 pub fn write(file_descriptor: u64, bytes: &[u8]) -> Result<usize, SyscallError> {
     let result = decode_result(syscall(
         SYS_WRITE,
@@ -311,7 +317,11 @@ where
     W: FnMut(&[u8]) -> Result<usize, SyscallError>,
 {
     while !remaining.is_empty() {
-        let written = write(remaining)?;
+        // The kernel rejects a single write larger than MAX_WRITE_BYTES
+        // before touching the buffer, so chunk first; retrying the whole
+        // remainder would fail on the first iteration having written nothing.
+        let chunk = &remaining[..remaining.len().min(MAX_WRITE_BYTES)];
+        let written = write(chunk)?;
         if written == 0 {
             return Err(SyscallError::Io);
         }
@@ -356,9 +366,10 @@ where
 
 /// Wait for a child and optionally copy its signed 32-bit status to `status`.
 ///
-/// The current kernel probe supports already-exited children; a running child
-/// returns [`SyscallError::NotSupported`] until blocking process scheduling is
-/// integrated.
+/// The kernel blocks until a matching child in the bounded task set exits
+/// (see the syscall ABI doc). [`SyscallError::NotSupported`] is returned only
+/// for a pid not represented in that set, never merely because the child is
+/// still running.
 pub fn wait(child_pid: u64, status: Option<&mut i32>) -> Result<u64, SyscallError> {
     let status_address = status.map_or(0, |status| status as *mut i32 as u64);
     decode_result(syscall(SYS_WAIT, [child_pid, status_address, 0, 0, 0, 0]))
@@ -367,9 +378,11 @@ pub fn wait(child_pid: u64, status: Option<&mut i32>) -> Result<u64, SyscallErro
 /// Exit the current process. The kernel ABI does not return from a successful exit.
 pub fn exit(status: i32) -> ! {
     let _ = syscall(SYS_EXIT, [status as u32 as u64, 0, 0, 0, 0, 0]);
-    loop {
-        core::hint::spin_loop();
-    }
+    // Unreachable under the ABI contract. Trap instead of spinning: user mode
+    // runs with interrupts disabled under cooperative scheduling, so a spin
+    // here would hang the whole machine rather than just this process,
+    // whereas #UD routes through the kernel's CPL3-fault termination path.
+    unsafe { core::arch::asm!("ud2", options(noreturn)) }
 }
 
 /// Run a process `main` and exit with its status.
@@ -674,7 +687,8 @@ mod heap_tests {
 mod tests {
     use super::{
         decode_result, exec_with, spawn_with, write_all_with, write_fmt_with, SyscallError,
-        ABI_VERSION, MAX_INITIAL_STACK_PAGES, MAX_SPAWN_IMAGE_SIZE, SYS_EXEC, SYS_SPAWN,
+        ABI_VERSION, MAX_INITIAL_STACK_PAGES, MAX_SPAWN_IMAGE_SIZE, MAX_WRITE_BYTES, SYS_EXEC,
+        SYS_SPAWN,
     };
 
     #[test]
@@ -829,6 +843,29 @@ mod tests {
         });
         assert_eq!(result, Ok(()));
         assert_eq!(&output[..output_length], b"hello");
+    }
+
+    #[test]
+    fn write_all_chunks_requests_to_the_kernel_write_maximum() {
+        // The kernel rejects a single write over MAX_WRITE_BYTES before
+        // touching the buffer; write_all must chunk so that a >4 KiB buffer
+        // is written completely instead of failing on the first iteration.
+        let input = [b'x'; MAX_WRITE_BYTES * 2 + 123];
+        let mut output = [0u8; MAX_WRITE_BYTES * 2 + 123];
+        let mut output_length = 0usize;
+        let mut max_chunk = 0usize;
+        let result = write_all_with(&input, |remaining| {
+            max_chunk = max_chunk.max(remaining.len());
+            // Simulate the kernel short-write behaviour as well.
+            let count = remaining.len().min(1000);
+            output[output_length..output_length + count].copy_from_slice(&remaining[..count]);
+            output_length += count;
+            Ok(count)
+        });
+        assert_eq!(result, Ok(()));
+        assert!(max_chunk <= MAX_WRITE_BYTES);
+        assert_eq!(output_length, input.len());
+        assert_eq!(&output, &input);
     }
 
     #[test]

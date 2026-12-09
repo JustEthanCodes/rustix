@@ -3,13 +3,16 @@ name: Rustix CodeQL configuration
 # Rust extraction runs in `none` build mode (see codeql.yml); no compiler
 # invocation is required, so freestanding/no_std targets are analyzed from
 # source without needing the x86_64-unknown-none toolchain or linker setup.
+# Limitation: `none` mode extracts a single default feature configuration, so
+# `#[cfg(feature = "probe-*")]` code is analyzed as written but not in every
+# configuration CI builds. The Python harness under scripts/ is analyzed by
+# the separate python job in codeql.yml, not by this config.
 
 paths:
   - src
   - crates
   - build.rs
   - Cargo.toml
-  - Cargo.lock
 
 paths-ignore:
   - target

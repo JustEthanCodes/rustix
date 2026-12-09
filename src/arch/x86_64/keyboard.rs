@@ -35,11 +35,43 @@ pub fn initialize_interrupts() -> bool {
         if !wait_input_empty() {
             return false;
         }
-        write_u8(STATUS_PORT, 0x20);
-        if !wait_output_full() {
+        // Disable the keyboard interface while reading the configuration
+        // byte so a keypress byte arriving in the window after the drain
+        // cannot be mistaken for the config response (and then written back
+        // corrupted by command 0x60 below). Auxiliary-device bytes are
+        // discarded via the status AUX bit while waiting for the response.
+        write_u8(STATUS_PORT, 0xad);
+        for _ in 0..IRQ_DRAIN_LIMIT {
+            if read_u8(STATUS_PORT) & OUTPUT_BUFFER_FULL == 0 {
+                break;
+            }
+            let _ = read_u8(DATA_PORT);
+        }
+        if !wait_input_empty() {
+            write_u8(STATUS_PORT, 0xae);
             return false;
         }
-        let mut config = read_u8(DATA_PORT);
+        write_u8(STATUS_PORT, 0x20);
+        let mut found_config = None;
+        for _ in 0..CONFIGURE_MAX_POLLS {
+            let status = read_u8(STATUS_PORT);
+            if status & OUTPUT_BUFFER_FULL == 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let byte = read_u8(DATA_PORT);
+            if status & (AUXILIARY_OUTPUT | TIMEOUT_ERROR | PARITY_ERROR) == 0 {
+                found_config = Some(byte);
+                break;
+            }
+            // Auxiliary/error byte: discarded; keep waiting for the config
+            // response within the same bounded poll budget.
+        }
+        let Some(mut config) = found_config else {
+            write_u8(STATUS_PORT, 0xae);
+            return false;
+        };
+        write_u8(STATUS_PORT, 0xae);
         config |= 1 << 1;
         config &= !(1 << 4);
         if !wait_input_empty() {
@@ -62,17 +94,6 @@ fn wait_input_empty() -> bool {
     for _ in 0..CONFIGURE_MAX_POLLS {
         // SAFETY: Caller runs at CPL 0 and this is the controller status port.
         if unsafe { read_u8(STATUS_PORT) } & (1 << 1) == 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    false
-}
-
-fn wait_output_full() -> bool {
-    for _ in 0..CONFIGURE_MAX_POLLS {
-        // SAFETY: Caller runs at CPL 0 and this is the controller status port.
-        if unsafe { read_u8(STATUS_PORT) } & OUTPUT_BUFFER_FULL != 0 {
             return true;
         }
         core::hint::spin_loop();

@@ -10,15 +10,19 @@ fmt:
 
 # Check the freestanding kernel for the target architecture.
 check:
-    cargo check --target {{kernel_target}}
+    cargo check --locked --target {{kernel_target}}
+
+# Lint the workspace libraries; warnings are errors.
+clippy:
+    cargo clippy --locked --workspace --lib -- -D warnings
 
 # Build the optimized kernel ELF for the target architecture.
 build:
-    cargo build --release --target {{kernel_target}}
+    cargo build --locked --release --target {{kernel_target}}
 
 # Build the optimized kernel ELF with full debug symbols for CodeLLDB.
 debug-build:
-    cargo build --release --target {{kernel_target}} --config profile.release.debug=true
+    cargo build --locked --release --target {{kernel_target}} --config profile.release.debug=true
 
 # Create a debug-symbol-enabled Limine ISO.
 debug-image: debug-build
@@ -110,7 +114,7 @@ run: image
 
 # Run host-side unit tests for architecture-independent kernel and shell code.
 test:
-    cargo test --workspace --lib
+    cargo test --locked --workspace --lib
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
 verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke

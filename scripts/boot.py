@@ -28,10 +28,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # RUSTIX_TARGET_DIR isolates boot artifacts (ISO, serial logs, disk images,
 # OVMF temp dirs) so `verify-parallel` workers can run concurrently; it defaults
 # to the shared target/ directory used by every serial workflow.
-TARGET_DIR = Path(os.environ.get("RUSTIX_TARGET_DIR", ROOT / "target"))
+TARGET_DIR = Path(os.environ.get("RUSTIX_TARGET_DIR", ROOT / "target")).resolve()
 # CARGO_TARGET_DIR is honored by cargo itself; mirroring it here keeps the
 # expected kernel ELF path consistent with wherever the build actually landed.
-CARGO_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", TARGET_DIR))
+CARGO_TARGET_DIR = Path(os.environ.get("CARGO_TARGET_DIR", TARGET_DIR)).resolve()
 # The pinned Limine tool cache stays shared across workdirs: it is read-only
 # after the first verified extraction and must not be duplicated per worker.
 TOOLS_DIR = ROOT / "target" / "tools"
@@ -39,11 +39,16 @@ LIMINE_VERSION = "12.9.3"
 LIMINE_ARCHIVE_NAME = "limine-binary.zip"
 # Provenance: SHA-256 of limine-binary.zip v12.9.3 as published for the
 # upstream v12.9.3 release (cross-checked against the GitHub release API
-# digest at pin time; the release is marked immutable upstream). The archive is
-# re-hashed on every run and mismatch is fatal. The upstream PGP signature
+# digest at pin time; the release is marked immutable upstream). The archive
+# is re-hashed before extraction and on every cache hit, and the extracted
+# host tool's hash is recorded in the completion marker and re-verified on
+# hits; any mismatch discards the cache. The upstream PGP signature
 # (limine-binary.zip.sig) is NOT verified by this script; verify it out-of-band
 # whenever the pin is bumped.
 LIMINE_ARCHIVE_SHA256 = "1bdbbcda650c5dba9b1eca5833d598137bf11bd6289bc89b6bcc4f8f112fa676"
+# Hard cap on the download so a hostile/broken mirror cannot fill the disk;
+# the real archive is far smaller than this bound.
+LIMINE_ARCHIVE_MAX_BYTES = 64 * 1024 * 1024
 LIMINE_ARCHIVE_URL = (
     "https://github.com/Limine-Bootloader/Limine/releases/download/"
     f"v{LIMINE_VERSION}/{LIMINE_ARCHIVE_NAME}"
@@ -71,6 +76,19 @@ def require_tool(name: str) -> str:
     return path
 
 
+def display_path(path: Path) -> str:
+    """Repo-relative display path when possible; absolute path otherwise.
+
+    Success messages must not crash when RUSTIX_TARGET_DIR points outside
+    the repository (the old unconditional ``relative_to(ROOT)`` raised
+    ``ValueError`` after the smoke had already passed).
+    """
+    try:
+        return str(path.relative_to(ROOT))
+    except ValueError:
+        return str(path)
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -94,7 +112,36 @@ def safe_extract(archive: zipfile.ZipFile, destination: Path) -> None:
     archive.extractall(destination)
 
 
+def _cached_limine_tool(extracted: Path) -> Path | None:
+    try:
+        if sys.platform == "win32":
+            return next(iter(sorted(extracted.rglob("limine.exe"))), None)
+        cached_source = next(iter(sorted(extracted.rglob("limine.c"))), None)
+        return None if cached_source is None else cached_source.with_name("limine")
+    except OSError:
+        return None
+
+
 def ensure_limine() -> tuple[Path, Path]:
+    # Serialize cache population across concurrent invocations (e.g. two
+    # verify-parallel runs or a manual build racing a smoke): the cache is
+    # shared under target/tools even in per-worker isolated target dirs.
+    # Windows has no fcntl; there the atomic replace below still prevents a
+    # torn archive, and extraction races degrade to a re-extract next run.
+    TOOLS_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        import fcntl
+    except ImportError:
+        return _ensure_limine()
+    with (TOOLS_DIR / ".limine-cache.lock").open("a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            return _ensure_limine()
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _ensure_limine() -> tuple[Path, Path]:
     cache = TOOLS_DIR / f"limine-{LIMINE_VERSION}"
     archive_path = TOOLS_DIR / LIMINE_ARCHIVE_NAME
     extracted = cache / "archive"
@@ -103,33 +150,58 @@ def ensure_limine() -> tuple[Path, Path]:
     extracted.mkdir(parents=True, exist_ok=True)
 
     if complete_marker.is_file():
-        try:
-            if sys.platform == "win32":
-                cached_tool = next(iter(sorted(extracted.rglob("limine.exe"))), None)
-            else:
-                cached_source = next(iter(sorted(extracted.rglob("limine.c"))), None)
-                cached_tool = (
-                    None if cached_source is None else cached_source.with_name("limine")
-                )
-        except OSError:
-            cached_tool = None
-        if cached_tool is not None and cached_tool.is_file():
+        cached_tool = _cached_limine_tool(extracted)
+        # A cache hit is trusted only after re-verifying BOTH hashes: the
+        # pinned archive hash and the host tool hash recorded in the marker
+        # at extraction time. (The marker previously was an empty touch()
+        # file and hits returned unverified, contradicting the pin comment.)
+        if (
+            cached_tool is not None
+            and cached_tool.is_file()
+            and archive_path.is_file()
+            and sha256(archive_path) == LIMINE_ARCHIVE_SHA256
+            and complete_marker.read_text(encoding="ascii").strip()
+            == sha256(cached_tool)
+        ):
             return cached_tool, extracted
-        complete_marker.unlink(missing_ok=True)
+        # Stale/tampered/incompletely-verified cache: discard the extracted
+        # tree and rebuild from the (re-verified below) archive.
+        print("Discarding unverified Limine tool cache; re-extracting...")
+        shutil.rmtree(cache, ignore_errors=True)
+        cache.mkdir(parents=True, exist_ok=True)
+        extracted.mkdir(parents=True, exist_ok=True)
 
-    if not archive_path.exists():
+    if not archive_path.is_file() or sha256(archive_path) != LIMINE_ARCHIVE_SHA256:
         print(f"Downloading Limine {LIMINE_VERSION} binary release...")
         request = urllib.request.Request(
             LIMINE_ARCHIVE_URL,
             headers={"User-Agent": "Rustix-OS-build/0.1"},
         )
+        # Download to a per-process temp file and atomically replace, so a
+        # concurrent or interrupted run never observes a torn archive; cap
+        # the size so a bad mirror cannot fill the disk.
+        temp_path = TOOLS_DIR / f".{LIMINE_ARCHIVE_NAME}.tmp{os.getpid()}"
         try:
-            with urllib.request.urlopen(request, timeout=60) as response, archive_path.open(
+            with urllib.request.urlopen(request, timeout=60) as response, temp_path.open(
                 "wb"
             ) as output:
-                shutil.copyfileobj(response, output)
+                downloaded = 0
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > LIMINE_ARCHIVE_MAX_BYTES:
+                        raise BuildError(
+                            f"Limine archive exceeds the {LIMINE_ARCHIVE_MAX_BYTES}-byte download cap"
+                        )
+                    output.write(chunk)
+            os.replace(temp_path, archive_path)
+        except BuildError:
+            temp_path.unlink(missing_ok=True)
+            raise
         except Exception as error:
-            archive_path.unlink(missing_ok=True)
+            temp_path.unlink(missing_ok=True)
             raise BuildError(f"could not download pinned Limine release: {error}") from error
 
     actual_hash = sha256(archive_path)
@@ -178,7 +250,8 @@ def ensure_limine() -> tuple[Path, Path]:
         limine_tool.chmod(
             limine_tool.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
         )
-    complete_marker.touch()
+    # Record the verified host-tool hash; cache hits must reproduce it.
+    complete_marker.write_text(sha256(limine_tool) + "\n", encoding="ascii")
     return limine_tool, extracted
 
 
@@ -221,7 +294,7 @@ def build_rofs_image(path: Path) -> None:
     superblock[44:48] = zlib.crc32(superblock[:44]).to_bytes(4, "little")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(image)
-    print(f"Created deterministic read-only ROFS fixture: {path.relative_to(ROOT)}")
+    print(f"Created deterministic read-only ROFS fixture: {display_path(path)}")
 
 
 def build_rwfs_image(path: Path) -> None:
@@ -231,7 +304,7 @@ def build_rwfs_image(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as image:
         image.write(bytes(sector_size * sector_count))
-    print(f"Created new blank {sector_count}-sector RWFS image: {path.relative_to(ROOT)}")
+    print(f"Created new blank {sector_count}-sector RWFS image: {display_path(path)}")
 
 
 def rwfs_device_arguments(path: Path) -> tuple[str, ...]:
@@ -294,7 +367,7 @@ def build_image() -> None:
     ]
     subprocess.run(xorriso_command, cwd=ROOT, check=True)
     subprocess.run([str(limine_tool), "bios-install", str(ISO_PATH)], cwd=ROOT, check=True)
-    print(f"Created hybrid BIOS/UEFI image: {ISO_PATH.relative_to(ROOT)}")
+    print(f"Created hybrid BIOS/UEFI image: {display_path(ISO_PATH)}")
 
 
 def find_ovmf_firmware() -> tuple[Path, Path | None]:
@@ -451,7 +524,7 @@ def smoke_test(
 
     label = "UEFI boot" if uefi else "boot"
     print(f"QEMU {label} smoke test passed (bounded to {timeout}s).")
-    print(f"Captured serial log: {serial_log.relative_to(ROOT)}")
+    print(f"Captured serial log: {display_path(serial_log)}")
 
 
 def uefi_smoke_test(
@@ -589,7 +662,7 @@ def acpi_power_smoke_test(timeout: int, operation: str) -> None:
             + f"\nSerial output:\n{output or '<empty>'}"
         )
     print(f"QEMU ACPI {operation} smoke passed; the guest transition exited QEMU.")
-    print(f"Captured serial log: {serial_log.relative_to(ROOT)}")
+    print(f"Captured serial log: {display_path(serial_log)}")
 
 
 def acpi_power_smoke_workflow(timeout: int, operation: str) -> None:
@@ -817,7 +890,7 @@ def input_smoke_test(timeout: int) -> None:
                     process.kill()
                     process.wait(timeout=3)
 
-    print(f"Captured input serial log: {serial_log.relative_to(ROOT)}")
+    print(f"Captured input serial log: {display_path(serial_log)}")
 
 
 def fault_smoke_test(kind: str, timeout: int) -> None:
@@ -828,7 +901,13 @@ def fault_smoke_test(kind: str, timeout: int) -> None:
     serial_log = TARGET_DIR / f"rustix-qemu-fault-{kind}.log"
     serial_log.parent.mkdir(parents=True, exist_ok=True)
     serial_log.unlink(missing_ok=True)
-    serial_device = "file:" + serial_log.relative_to(ROOT).as_posix()
+    # Absolute path with the same comma guard as smoke_test: a comma in a
+    # relative segment would corrupt QEMU's file: device parsing, and a
+    # relative path breaks when RUSTIX_TARGET_DIR is outside the repo.
+    serial_path = serial_log.as_posix()
+    if "," in serial_path:
+        raise BuildError("serial log path must not contain ',': " + serial_path)
+    serial_device = "file:" + serial_path
     command = [
         qemu,
         "-machine",
@@ -900,25 +979,38 @@ def fault_smoke_test(kind: str, timeout: int) -> None:
         )
 
     print(f"QEMU {kind} fault-injection test passed (halt observed within {timeout}s).")
-    print(f"Captured serial log: {serial_log.relative_to(ROOT)}")
+    print(f"Captured serial log: {display_path(serial_log)}")
 
 
-def build_kernel(features: tuple[str, ...] = (), no_default_features: bool = False) -> None:
+def build_kernel(
+    features: tuple[str, ...] = (),
+    no_default_features: bool = False,
+    *,
+    thin_lto: bool = True,
+) -> None:
     command = [
         "cargo",
         "build",
+        "--locked",
         "--release",
         "--target",
         "x86_64-unknown-none",
-        # Smoke/probe kernels don't need fat LTO or single-CGU codegen; relaxing
-        # both cuts each variant build several-fold. Every boot.py build uses
-        # these flags, so smoke artifacts stay self-consistent, while `just
-        # build`/`just image` still produce the fully optimized ELF.
-        "--config",
-        'profile.release.lto="thin"',
-        "--config",
-        "profile.release.codegen-units=16",
     ]
+    if thin_lto:
+        # Smoke/probe kernels don't need fat LTO or single-CGU codegen; relaxing
+        # both cuts each variant build several-fold. Probe variants boot only
+        # in their own smoke, so the faster-but-different codegen artifacts are
+        # acceptable there. The default image that `just build`/`just image`
+        # (and verify-parallel's parent) produce must stay on the release
+        # profile exactly, so callers pass thin_lto=False for it.
+        command.extend(
+            [
+                "--config",
+                'profile.release.lto="thin"',
+                "--config",
+                "profile.release.codegen-units=16",
+            ]
+        )
     if no_default_features:
         command.append("--no-default-features")
     if features:
@@ -1606,9 +1698,11 @@ def verify_parallel(max_jobs: int) -> int:
     script = Path(__file__).resolve()
     work_root = ROOT / "target" / "verify"
 
-    # Build the default image once: the default-image jobs reuse it, and it
-    # leaves a usable ISO behind exactly like the serial restore path does.
-    build_kernel()
+    # Build the default image once with the exact release profile `just
+    # build`/`just image` produce (no thin-LTO overrides): the default-image
+    # jobs reuse it, and it leaves a usable ISO behind exactly like the
+    # serial restore path does. Probe workers keep thin LTO for speed.
+    build_kernel(thin_lto=False)
     build_image()
     ensure_limine()
 
@@ -1655,14 +1749,17 @@ def verify_parallel(max_jobs: int) -> int:
                         f"log: {log_path}",
                         flush=True,
                     )
-    except KeyboardInterrupt:
-        for process, _, log_file in running.values():
+    except BaseException:
+        # KeyboardInterrupt or any launch/poll failure: never leave worker
+        # builds/QEMU instances orphaned behind us.
+        for process, _, _ in running.values():
             process.terminate()
         for process, _, log_file in running.values():
             try:
                 process.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 process.kill()
+                process.wait()
             log_file.close()
         raise
 
@@ -1748,7 +1845,7 @@ def run_interactive() -> None:
         print("Stopping interactive QEMU session.")
     finally:
         restore_default_image()
-    print(f"Persistent QEMU disk retained at {disk_image.relative_to(ROOT)}")
+    print(f"Persistent QEMU disk retained at {display_path(disk_image)}")
 
 
 def run_debug() -> None:

@@ -420,6 +420,15 @@ unsafe impl<const HEAP_SIZE: usize, const MAX_ALLOCATIONS: usize> GlobalAlloc
             crate::sync::INTERRUPT_DEPTH.load(core::sync::atomic::Ordering::Relaxed) == 0,
             "kernel heap allocation from interrupt/exception context"
         );
+        // GlobalAlloc contract: a zero-sized layout must return a non-null,
+        // properly aligned dangling pointer, not failure. The internal
+        // FixedHeap/FrameBackedHeap accounting still rejects size 0, so
+        // handle it at this boundary instead of mapping it to null.
+        if layout.size() == 0 {
+            return NonNull::new(layout.align() as *mut u8)
+                .unwrap_or_else(NonNull::dangling)
+                .as_ptr();
+        }
         let _lock = self.acquire();
         // SAFETY: The lock grants exclusive access to both allocator regions.
         let heap = unsafe { &mut *self.heap.get() };
@@ -433,6 +442,11 @@ unsafe impl<const HEAP_SIZE: usize, const MAX_ALLOCATIONS: usize> GlobalAlloc
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        // Zero-sized allocations own no arena/growth storage; matching the
+        // dangling pointer returned by `alloc`, dealloc is a no-op.
+        if layout.size() == 0 {
+            return;
+        }
         let Some(pointer) = NonNull::new(pointer) else {
             return;
         };
@@ -699,6 +713,25 @@ mod tests {
         let mut heap = FixedHeap::<128, 4>::new();
         let layout = Layout::from_size_align(0, 8).unwrap();
         assert_eq!(heap.allocate(layout), Err(HeapError::ZeroSizedAllocation));
+    }
+
+    #[test]
+    fn global_alloc_returns_dangling_pointer_for_zero_sized_layouts() {
+        let heap = LockedHeap::<256, 4>::new();
+        let zero = Layout::from_size_align(0, 16).unwrap();
+        // SAFETY: GlobalAlloc contract; zero-sized allocation owns no storage.
+        let pointer = unsafe { heap.alloc(zero) };
+        assert!(!pointer.is_null());
+        assert_eq!(pointer as usize % zero.align(), 0);
+        // SAFETY: Matches the zero-sized allocation layout above.
+        unsafe { heap.dealloc(pointer, zero) };
+        // Normal allocation still works afterwards.
+        let layout = Layout::from_size_align(8, 8).unwrap();
+        // SAFETY: Nonzero layout within the arena capacity.
+        let allocation = unsafe { heap.alloc(layout) };
+        assert!(!allocation.is_null());
+        // SAFETY: Matches the allocation layout above.
+        unsafe { heap.dealloc(allocation, layout) };
     }
 
     use core::ptr::NonNull;

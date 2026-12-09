@@ -4,7 +4,7 @@
 
 Security is an important part of Rustix's development. As an operating system project, Rustix aims to provide a reliable and secure foundation for running software.
 
-Although Rustix is currently under active development and should not be considered production-ready, security vulnerabilities are taken seriously.
+Although Rustix is currently under active development and should not be considered production-ready, security vulnerabilities are taken seriously. For the kernel's unsafe-code boundaries, trust model, and hardening history, see [`docs/security.md`](docs/security.md).
 
 ## Supported Versions
 
@@ -12,7 +12,7 @@ Rustix is currently in active development.
 
 | Version | Security Support |
 |---|---|
-| Development (`main`) | Supported |
+| Development (`dev`, the default branch) | Supported |
 | Latest release | Supported, where applicable |
 | Older releases | Not guaranteed |
 

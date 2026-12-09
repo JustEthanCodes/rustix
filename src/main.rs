@@ -546,6 +546,10 @@ unsafe fn map_kernel_heap_pages(
             if let Err(failure) =
                 unsafe { candidate.map_owned_page_active(allocator, frame, mapping, attributes) }
             {
+                log_retained_table_frames(
+                    "heap growth mapping",
+                    failure.rollback_retained_table_frames,
+                );
                 deallocate_kernel_heap_frame(allocator, failure.frame);
                 rollback_kernel_heap_pages(candidate, allocator, first_page, mapped);
                 return None;
@@ -559,6 +563,21 @@ unsafe fn map_kernel_heap_pages(
         unsafe { core::arch::asm!("sti") };
     }
     result
+}
+
+/// Report candidate table frames that a failed mapping rollback could not
+/// return to the frame allocator. They remain owned by (but unlinked from)
+/// the candidate and consume its bounded table capacity, so silently
+/// discarding this count can surface much later as unexplained
+/// TableCapacity exhaustion; always surface it at the failure site.
+fn log_retained_table_frames(context: &str, retained: usize) {
+    if retained != 0 {
+        kprintln!(
+            "candidate rollback during {} retained {} table frame(s); candidate table capacity reduced",
+            context,
+            retained
+        );
+    }
 }
 
 fn rollback_kernel_heap_pages(
@@ -718,7 +737,13 @@ impl CandidateAcpiReader<'_, '_, '_> {
                 .map_err(AcpiMappingError::InvalidMapping)?;
             self.candidate
                 .map_acpi_page(self.allocator, span, mapping, cache_attributes)
-                .map_err(|failure| AcpiMappingError::CandidateMap(failure.cause))?;
+                .map_err(|failure| {
+                    log_retained_table_frames(
+                        "ACPI temporary mapping",
+                        failure.rollback_retained_table_frames,
+                    );
+                    AcpiMappingError::CandidateMap(failure.cause)
+                })?;
 
             let candidate_mapping_is_valid = matches!(
                 self.candidate.walk(self.virtual_address),
@@ -1029,9 +1054,13 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         release_candidate_after_probe_failure(candidate, &mut boot_info.frame_allocator);
     }
     kprintln!("kernel HHDM aliases validated: text/rodata R/NX, data RW/NX, PAT preserved");
-    let candidate_root = candidate
-        .root_physical_address()
-        .expect("a live candidate retains its root frame");
+    let candidate_root = match candidate.root_physical_address() {
+        Some(root) => root,
+        None => {
+            kprintln!("page-table transition rejected: live candidate has no root frame");
+            release_candidate_after_probe_failure(candidate, &mut boot_info.frame_allocator);
+        }
+    };
     let root_hhdm_address = match boot_info.memory_map.limine_hhdm_address(
         boot_info.hhdm_offset,
         candidate_root,
@@ -1979,7 +2008,13 @@ fn read_ecam_page_group<'memory, 'map>(
             unsafe {
                 candidate
                     .map_mmio_page_readonly(allocator, span, mapping, attributes)
-                    .map_err(|_| "ECAM page-table mapping failed")?;
+                    .map_err(|failure| {
+                        log_retained_table_frames(
+                            "ECAM temporary mapping",
+                            failure.rollback_retained_table_frames,
+                        );
+                        "ECAM page-table mapping failed"
+                    })?;
             }
             mapped[slot] = true;
             if !matches!(
@@ -2248,68 +2283,106 @@ fn map_bootstrap_apic_pages<'memory, 'map>(
         executable: false,
         user_accessible: false,
     };
-    for (virtual_address, physical_address) in pages {
-        if !matches!(
-            candidate.walk(virtual_address),
-            Ok(PageWalkOutcome::NotPresent { .. })
-        ) {
-            return Err("reserved APIC virtual address is not unmapped");
-        }
-        if physical_address & (PAGE_SIZE - 1) != 0 {
-            return Err("APIC MMIO page is not 4 KiB aligned");
-        }
-        // Platform data does not authorize writing to ordinary memory: the APIC
-        // MMIO pages must lie outside known non-MMIO memory-map regions and the
-        // kernel image. A hostile or buggy MADT can name an arbitrary page.
-        let mmio_span = memory_map
-            .validate_mmio_page(physical_address, Some(physical_address_bits))
-            .map_err(|_| "APIC MMIO page failed physical-memory authorization")?;
-        let page_end = physical_address
-            .checked_add(PAGE_SIZE)
-            .ok_or("APIC MMIO page address overflows")?;
-        if physical_address < kernel_physical_span.1 && kernel_physical_span.0 < page_end {
-            return Err("APIC MMIO page overlaps the kernel image");
-        }
-        let mapping = validate_mapping_range(
-            virtual_address,
-            physical_address,
-            PAGE_SIZE,
-            permissions,
-            Some(physical_address_bits),
-            cpu_info.active_linear_address_bits,
-        )
-        .map_err(|_| "APIC mapping range rejected")?;
-        let attributes = mapping
-            .select_cache_attributes(
-                CachePolicy::Uncacheable,
-                pat,
-                &cache_layout,
-                cpu_info.normal_caching,
+    // Install transactionally: if either page fails after the first lands,
+    // roll the installed page back out. Previously a LAPIC-only mapping
+    // survived an I/O-APIC failure into the activated candidate (an unused
+    // RW device mapping plus wasted table slots), and a retry then failed
+    // because the virtual address was already mapped.
+    let mut mapped = [false; 2];
+    let mut result: Result<(), &'static str> = Ok(());
+    for (index, (virtual_address, physical_address)) in pages.iter().copied().enumerate() {
+        let step = (|| -> Result<(), &'static str> {
+            if !matches!(
+                candidate.walk(virtual_address),
+                Ok(PageWalkOutcome::NotPresent { .. })
+            ) {
+                return Err("reserved APIC virtual address is not unmapped");
+            }
+            if physical_address & (PAGE_SIZE - 1) != 0 {
+                return Err("APIC MMIO page is not 4 KiB aligned");
+            }
+            // Platform data does not authorize writing to ordinary memory: the APIC
+            // MMIO pages must lie outside known non-MMIO memory-map regions and the
+            // kernel image. A hostile or buggy MADT can name an arbitrary page.
+            let mmio_span = memory_map
+                .validate_mmio_page(physical_address, Some(physical_address_bits))
+                .map_err(|_| "APIC MMIO page failed physical-memory authorization")?;
+            let page_end = physical_address
+                .checked_add(PAGE_SIZE)
+                .ok_or("APIC MMIO page address overflows")?;
+            if physical_address < kernel_physical_span.1 && kernel_physical_span.0 < page_end {
+                return Err("APIC MMIO page overlaps the kernel image");
+            }
+            let mapping = validate_mapping_range(
+                virtual_address,
+                physical_address,
+                PAGE_SIZE,
+                permissions,
+                Some(physical_address_bits),
+                cpu_info.active_linear_address_bits,
             )
-            .map_err(|_| "APIC page has no uniform UC cache policy")?;
-        if attributes.effective_type() != EffectiveMemoryType::Uncacheable {
-            return Err("APIC page is not effectively uncacheable");
-        }
-        // SAFETY: Both physical addresses come from the copied MADT, were
-        // validated against the physical memory map and the kernel image span,
-        // and are used only as device registers; they will be mapped with the
-        // validated UC policy. The API enforces supervisor RW/NX mappings and
-        // non-ownership.
-        unsafe {
-            candidate
-                .map_mmio_page(allocator, mmio_span, mapping, attributes)
-                .map_err(|_| "APIC candidate mapping failed")?;
-        }
-        match candidate.walk(virtual_address) {
-            Ok(PageWalkOutcome::Mapped(translation))
-                if translation.physical_address == physical_address
-                    && translation.page_size == PAGE_SIZE
-                    && translation.permissions == permissions
-                    && translation.pat_index == attributes.pat_index() => {}
-            _ => return Err("APIC candidate mapping did not verify"),
+            .map_err(|_| "APIC mapping range rejected")?;
+            let attributes = mapping
+                .select_cache_attributes(
+                    CachePolicy::Uncacheable,
+                    pat,
+                    &cache_layout,
+                    cpu_info.normal_caching,
+                )
+                .map_err(|_| "APIC page has no uniform UC cache policy")?;
+            if attributes.effective_type() != EffectiveMemoryType::Uncacheable {
+                return Err("APIC page is not effectively uncacheable");
+            }
+            // SAFETY: Both physical addresses come from the copied MADT, were
+            // validated against the physical memory map and the kernel image span,
+            // and are used only as device registers; they will be mapped with the
+            // validated UC policy. The API enforces supervisor RW/NX mappings and
+            // non-ownership.
+            unsafe {
+                candidate
+                    .map_mmio_page(allocator, mmio_span, mapping, attributes)
+                    .map_err(|failure| {
+                        log_retained_table_frames(
+                            "APIC mapping",
+                            failure.rollback_retained_table_frames,
+                        );
+                        "APIC candidate mapping failed"
+                    })?;
+            }
+            match candidate.walk(virtual_address) {
+                Ok(PageWalkOutcome::Mapped(translation))
+                    if translation.physical_address == physical_address
+                        && translation.page_size == PAGE_SIZE
+                        && translation.permissions == permissions
+                        && translation.pat_index == attributes.pat_index() => {}
+                _ => return Err("APIC candidate mapping did not verify"),
+            }
+            mapped[index] = true;
+            Ok(())
+        })();
+        if let Err(error) = step {
+            result = Err(error);
+            break;
         }
     }
-    Ok((LOCAL_APIC_VIRTUAL_ADDRESS, IO_APIC_VIRTUAL_ADDRESS))
+    if result.is_err() {
+        for (index, is_mapped) in mapped.iter().copied().enumerate().rev() {
+            if !is_mapped {
+                continue;
+            }
+            let virtual_address = pages[index].0;
+            if candidate.unmap_mmio_page(virtual_address).is_err()
+                || !matches!(
+                    candidate.walk(virtual_address),
+                    Ok(PageWalkOutcome::NotPresent { .. })
+                )
+            {
+                kprintln!("APIC page rollback failed");
+                halt_forever();
+            }
+        }
+    }
+    result.map(|()| (LOCAL_APIC_VIRTUAL_ADDRESS, IO_APIC_VIRTUAL_ADDRESS))
 }
 
 // Error payloads provide boot diagnostics through the derived `Debug` output.
@@ -3006,14 +3079,18 @@ extern "C" fn dispatch_active_user_process_syscall(
             // SAFETY: Process-table mutation is serialized by IF=0 on the single CPU.
             match unsafe { &mut *state.process_table }.close_descriptor(state.process_id, fd) {
                 Ok(()) => 0,
-                Err(error) => descriptor_error_to_syscall(error).return_value(),
+                Err(error) => {
+                    rustix_kernel::syscall::descriptor_error_to_syscall(error).return_value()
+                }
             }
         }
         SyscallRequest::Duplicate { fd } => {
             // SAFETY: Process-table mutation is serialized by IF=0 on the single CPU.
             match unsafe { &mut *state.process_table }.duplicate_descriptor(state.process_id, fd) {
                 Ok(duplicate) => duplicate as i64,
-                Err(error) => descriptor_error_to_syscall(error).return_value(),
+                Err(error) => {
+                    rustix_kernel::syscall::descriptor_error_to_syscall(error).return_value()
+                }
             }
         }
         SyscallRequest::Exit { status } => finish_active_user_process(state, roots, status),
@@ -3149,30 +3226,6 @@ fn copy_user_image_to_staging(
     Ok(())
 }
 
-/// Compute the initial user stack base just below the lower-half canonical end.
-#[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn initial_user_stack_base(
-    virtual_address_bits: u8,
-    stack_pages: usize,
-) -> Result<u64, rustix_kernel::syscall::SyscallError> {
-    use rustix_kernel::syscall::SyscallError;
-
-    let stack_bytes = (stack_pages as u64)
-        .checked_mul(rustix_kernel::paging::PAGE_SIZE)
-        .ok_or(SyscallError::Overflow)?;
-    let lower_half_shift = u32::from(
-        virtual_address_bits
-            .checked_sub(1)
-            .ok_or(SyscallError::InvalidArgument)?,
-    );
-    let stack_top = 1u64
-        .checked_shl(lower_half_shift)
-        .ok_or(SyscallError::InvalidArgument)?;
-    stack_top
-        .checked_sub(stack_bytes)
-        .ok_or(SyscallError::InvalidArgument)
-}
-
 /// Replace the calling process's image, root, and stack (syscall 11).
 ///
 /// On success the saved syscall return frame is rewritten to the replacement
@@ -3267,7 +3320,8 @@ fn exec_replace_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
             )
             .map_err(|_| "no uniform write-back cache policy for exec process page")
     };
-    let stack_base = initial_user_stack_base(state.virtual_address_bits, stack_pages)?;
+    let stack_base =
+        rustix_kernel::syscall::initial_user_stack_base(state.virtual_address_bits, stack_pages)?;
     let program = match rustix_kernel::process::prepare_user_program(
         roots,
         allocator,
@@ -3417,7 +3471,8 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
             )
             .map_err(|_| "no uniform write-back cache policy for spawned process page")
     };
-    let stack_base = initial_user_stack_base(state.virtual_address_bits, stack_pages)?;
+    let stack_base =
+        rustix_kernel::syscall::initial_user_stack_base(state.virtual_address_bits, stack_pages)?;
     let program = match rustix_kernel::process::prepare_user_program(
         roots,
         allocator,
@@ -3918,20 +3973,6 @@ extern "C" fn run_user_process_task(runtime_pointer: *mut (), context: usize) {
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn descriptor_error_to_syscall(
-    error: rustix_kernel::process::ProcessTableError,
-) -> rustix_kernel::syscall::SyscallError {
-    use rustix_kernel::process::ProcessTableError;
-    use rustix_kernel::syscall::SyscallError;
-
-    match error {
-        ProcessTableError::BadFileDescriptor => SyscallError::BadFileDescriptor,
-        ProcessTableError::DescriptorTableFull => SyscallError::TooManyOpenFiles,
-        _ => SyscallError::InvalidArgument,
-    }
-}
-
-#[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn map_anonymous_user_page<M, U>(
     state: &mut ActiveUserProcessSyscallContext,
     roots: &mut rustix_kernel::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
@@ -3947,7 +3988,7 @@ where
     };
     let region = regions
         .allocate_anonymous(requested_length, state.virtual_address_bits)
-        .map_err(user_region_error_to_syscall)?;
+        .map_err(rustix_kernel::syscall::user_region_error_to_syscall)?;
 
     switch_process_to_kernel_root(state, roots);
     let map_result = allocate_and_map_user_page(state, roots, user_memory, region.start());
@@ -3985,7 +4026,7 @@ where
     };
     let region = regions
         .allocate_anonymous(requested_length, state.virtual_address_bits)
-        .map_err(user_region_error_to_syscall)?;
+        .map_err(rustix_kernel::syscall::user_region_error_to_syscall)?;
     switch_process_to_kernel_root(state, roots);
     let mut mapped_pages = 0u64;
     let mut result = Ok(());
@@ -4134,7 +4175,7 @@ where
     match roots.map_user_page(allocator, state.process, frame, mapping, cache_attributes) {
         Ok(()) => Ok(()),
         Err(failure) => {
-            let error = page_map_error_to_syscall(failure.cause);
+            let error = rustix_kernel::syscall::page_map_error_to_syscall(failure.cause);
             if allocator.deallocate(failure.frame).is_err() {
                 halt_forever();
             }
@@ -4297,43 +4338,6 @@ fn switch_kernel_to_process_root<M: rustix_kernel::paging::CandidatePageTableMem
     // root set remain live until this synchronous process exits.
     if unsafe { roots.mark_active(state.process) }.is_err() {
         halt_forever();
-    }
-}
-
-#[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn user_region_error_to_syscall(
-    error: rustix_kernel::process::UserRegionError,
-) -> rustix_kernel::syscall::SyscallError {
-    use rustix_kernel::process::UserRegionError;
-    use rustix_kernel::syscall::SyscallError;
-
-    match error {
-        UserRegionError::Capacity | UserRegionError::AnonymousAddressSpaceExhausted => {
-            SyscallError::OutOfMemory
-        }
-        UserRegionError::AddressOverflow => SyscallError::Overflow,
-        _ => SyscallError::InvalidArgument,
-    }
-}
-
-#[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn page_map_error_to_syscall<E>(
-    error: rustix_kernel::paging::ProcessPageMapError<E>,
-) -> rustix_kernel::syscall::SyscallError {
-    use rustix_kernel::paging::{CandidateMapErrorKind, ProcessPageMapError};
-    use rustix_kernel::syscall::SyscallError;
-
-    match error {
-        ProcessPageMapError::Candidate(
-            CandidateMapErrorKind::OutOfFrames
-            | CandidateMapErrorKind::MappingCapacity
-            | CandidateMapErrorKind::TableCapacity,
-        ) => SyscallError::OutOfMemory,
-        ProcessPageMapError::Candidate(CandidateMapErrorKind::TableMemory(_)) => SyscallError::Io,
-        ProcessPageMapError::Candidate(CandidateMapErrorKind::Mapping(_)) => {
-            SyscallError::InvalidArgument
-        }
-        _ => SyscallError::InvalidArgument,
     }
 }
 

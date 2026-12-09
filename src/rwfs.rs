@@ -388,6 +388,29 @@ pub fn mount_checkpoint<D: crate::block::WritableBlockDevice>(
     device: &mut D,
     metadata_output: &mut [u8],
 ) -> Result<CheckpointMount, CheckpointError> {
+    // Opaque form: checkpoints are length+CRC checked here; interpreting the
+    // metadata bytes is the caller's layer (see `mount_rwfs`).
+    mount_checkpoint_validated(device, metadata_output, |_| Ok(()))
+}
+
+/// [`mount_checkpoint`] plus a validation hook over each candidate snapshot.
+///
+/// A candidate is acceptable only if it loads (whole-metadata CRC) *and* the
+/// validator accepts its bytes. The newest acceptable candidate wins; if the
+/// selected root fails either check but the other root is valid, recovery
+/// falls back to that older snapshot read-only — including the case where the
+/// newest snapshot is CRC-valid but semantically invalid (future version,
+/// bad fields with recomputed CRCs, writer bug), which previously made the
+/// whole volume unmountable. Device I/O errors are not recoverable here and
+/// propagate immediately, as before.
+fn mount_checkpoint_validated<
+    D: crate::block::WritableBlockDevice,
+    V: Fn(&[u8]) -> Result<(), CheckpointError>,
+>(
+    device: &mut D,
+    metadata_output: &mut [u8],
+    validate: V,
+) -> Result<CheckpointMount, CheckpointError> {
     if device.geometry().block_size() != RWFS_SECTOR_SIZE as u32 {
         return Err(CheckpointError::InvalidGeometry);
     }
@@ -400,8 +423,31 @@ pub fn mount_checkpoint<D: crate::block::WritableBlockDevice>(
     let root_a = decode_root_record(0, &root_a_sector, device.geometry().block_count());
     let root_b = decode_root_record(1, &root_b_sector, device.geometry().block_count());
     let mut selection = select_recovery_root(root_a, root_b)?;
-    if let Err(error) = load_checkpoint_metadata(device, selection.active, metadata_output) {
-        if error != CheckpointError::MetadataChecksumMismatch {
+
+    // Returns Err(error) for a candidate that loaded but failed validation,
+    // Err(error) for a load failure, or Ok(len) when fully acceptable. The
+    // `loaded` flag distinguishes validation failures (recoverable via the
+    // older snapshot) from load failures (recoverable only on CRC mismatch,
+    // matching the historical behaviour for I/O errors).
+    fn try_candidate<
+        D: crate::block::WritableBlockDevice,
+        V: Fn(&[u8]) -> Result<(), CheckpointError>,
+    >(
+        device: &mut D,
+        record: CheckpointRecord,
+        metadata_output: &mut [u8],
+        validate: &V,
+    ) -> Result<(), (CheckpointError, bool)> {
+        let loaded = load_checkpoint_metadata(device, record, metadata_output)
+            .map_err(|error| (error, false))?;
+        validate(&metadata_output[..loaded]).map_err(|error| (error, true))
+    }
+
+    if let Err((error, loaded)) =
+        try_candidate(device, selection.active, metadata_output, &validate)
+    {
+        let recoverable = loaded || error == CheckpointError::MetadataChecksumMismatch;
+        if !recoverable {
             return Err(error);
         }
         let fallback = if selection.active.slot == 0 {
@@ -412,7 +458,9 @@ pub fn mount_checkpoint<D: crate::block::WritableBlockDevice>(
         let Ok(Some(fallback)) = fallback else {
             return Err(error);
         };
-        load_checkpoint_metadata(device, fallback, metadata_output)?;
+        if try_candidate(device, fallback, metadata_output, &validate).is_err() {
+            return Err(error);
+        }
         selection.active = fallback;
         selection.writable = false;
     }
@@ -551,13 +599,26 @@ pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, Che
     })
 }
 
-pub fn mount_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, CheckpointError> {
+/// Load and decode the mounted checkpoint from `device` without taking
+/// ownership of it, so an existing handle can be remounted in place.
+fn load_mounted<D: WritableBlockDevice>(
+    device: &mut D,
+) -> Result<(CheckpointMount, RwfsMetadata), CheckpointError> {
     let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
-    let checkpoint = mount_checkpoint(&mut device, &mut encoded)?;
-    let metadata = decode_fs_metadata(
-        &encoded[..checkpoint.metadata_len()],
-        device.geometry().block_count(),
-    )?;
+    // Validate during checkpoint selection: a newest snapshot that is
+    // CRC-valid but semantically invalid falls back read-only to the older
+    // snapshot instead of failing the whole mount. Capture the block count
+    // first so the validator closure does not borrow the device.
+    let block_count = device.geometry().block_count();
+    let checkpoint = mount_checkpoint_validated(device, &mut encoded, |bytes| {
+        decode_fs_metadata(bytes, block_count).map(|_| ())
+    })?;
+    let metadata = decode_fs_metadata(&encoded[..checkpoint.metadata_len()], block_count)?;
+    Ok((checkpoint, metadata))
+}
+
+pub fn mount_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, CheckpointError> {
+    let (checkpoint, metadata) = load_mounted(&mut device)?;
     Ok(Rwfs {
         device,
         checkpoint,
@@ -577,6 +638,24 @@ impl<D: WritableBlockDevice> Rwfs<D> {
 
     pub const fn writable(&self) -> bool {
         !self.stale && self.checkpoint.writable()
+    }
+
+    /// Whether a commit I/O error has latched this handle stale. A stale
+    /// handle rejects every operation until [`Self::try_remount`] succeeds.
+    pub const fn stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Reload checkpoint + metadata from the device in place, clearing the
+    /// stale latch on success. On failure the handle is left untouched
+    /// (still stale, same generation), so callers can retry later; the
+    /// underlying device is never consumed by a failed attempt.
+    pub fn try_remount(&mut self) -> Result<(), CheckpointError> {
+        let (checkpoint, metadata) = load_mounted(&mut self.device)?;
+        self.checkpoint = checkpoint;
+        self.metadata = metadata;
+        self.stale = false;
+        Ok(())
     }
 
     pub fn into_device(self) -> D {
@@ -2081,6 +2160,90 @@ mod tests {
             mount_checkpoint(&mut disk, &mut output),
             Err(CheckpointError::BlockIo(BlockIoError::DeviceFailure))
         );
+    }
+
+    #[test]
+    fn semantically_invalid_newest_snapshot_falls_back_readonly_to_older() {
+        let credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root = filesystem.root_node();
+        let keep = filesystem
+            .create_file(root, "keep", credentials, 0o022, b"old")
+            .unwrap();
+        filesystem.replace_file(keep, credentials, b"new").unwrap();
+        let mut disk = filesystem.into_device();
+        disk.sectors = disk.stable;
+
+        // Corrupt the newest snapshot semantically (zero inode_count in the
+        // header) but keep every checkpoint CRC valid by re-encoding its
+        // root record over the corrupted bytes.
+        let mut newest_bytes = [0; RWFS_METADATA_MAX_BYTES];
+        let newest = mount_checkpoint(&mut disk, &mut newest_bytes).unwrap();
+        let len = newest.metadata_len();
+        let mut corrupted = newest_bytes[..len].to_vec();
+        corrupted[10] = 0;
+        corrupted[11] = 0;
+        let slot = newest.active.slot;
+        let generation = newest.generation();
+        let record = record(slot, generation, &corrupted);
+        encode_root_record(slot, generation, &corrupted, &mut disk.sectors[slot]).unwrap();
+        for (index, chunk) in corrupted.chunks(RWFS_SECTOR_SIZE).enumerate() {
+            let sector = &mut disk.sectors[(metadata_lba_for_slot(slot) as usize) + index];
+            sector[..chunk.len()].copy_from_slice(chunk);
+        }
+        disk.stable = disk.sectors;
+        // The checkpoint layer alone accepts it: CRCs are all valid now.
+        let mut probe = [0; RWFS_METADATA_MAX_BYTES];
+        assert!(load_checkpoint_metadata(&mut disk, record, &mut probe).is_ok());
+
+        // mount_rwfs must recover the older snapshot read-only instead of
+        // failing the whole mount on decode.
+        let mut recovered = mount_rwfs(disk).unwrap();
+        assert_eq!(recovered.generation(), generation - 1);
+        assert!(!recovered.writable());
+        let keep = recovered
+            .lookup(recovered.root_node(), "keep", credentials)
+            .unwrap();
+        let mut contents = [0; 3];
+        assert_eq!(
+            recovered.read_file(keep, credentials, 0, &mut contents),
+            Ok(3)
+        );
+        assert_eq!(&contents, b"old");
+    }
+
+    #[test]
+    fn stale_handle_recovers_by_remounting_in_place() {
+        let credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root = filesystem.root_node();
+        let note = filesystem
+            .create_file(root, "note", credentials, 0o022, b"data")
+            .unwrap();
+        // Simulate a latched commit error without disturbing the disk.
+        filesystem.stale = true;
+        assert!(filesystem.stale());
+        assert!(!filesystem.writable());
+        assert_eq!(
+            filesystem.read_file(note, credentials, 0, &mut [0; 4]),
+            Err(CheckpointError::StaleCheckpoint)
+        );
+
+        filesystem.try_remount().unwrap();
+        assert!(!filesystem.stale());
+        assert!(filesystem.writable());
+        let mut contents = [0; 4];
+        assert_eq!(
+            filesystem.read_file(note, credentials, 0, &mut contents),
+            Ok(4)
+        );
+        assert_eq!(&contents, b"data");
     }
 
     #[test]

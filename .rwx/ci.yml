@@ -22,7 +22,9 @@ on:
       commit-sha: ${{ event.git.sha }}
 
 base:
-  image: ubuntu:26.04
+  # Aligned with GitHub Actions (ubuntu-24.04) so both CIs exercise the same
+  # OS/package versions; the floating tag matches the GHA runner label.
+  image: ubuntu:24.04
   config: rwx/base 1.2.2
 
 tasks:
@@ -47,31 +49,36 @@ tasks:
         xorriso
       sudo apt-get clean
 
-  # rust-toolchain.toml pins channel 1.99.1 plus the rustfmt component and
-  # the x86_64-unknown-none target. rust-lang/install cannot be used here:
+  # rust-toolchain.toml pins channel 1.99.1 plus the rustfmt/clippy components
+  # and the x86_64-unknown-none target. rust-lang/install cannot be used here:
   # it installs the combined rust tarball without rustup, so the toml's
   # targets/components are never applied. Install rustup instead and let it
-  # provision the pinned toolchain with both extras.
+  # provision the pinned toolchain with both extras. The installer script is
+  # pinned by SHA-256 (verified 2026-12-09) so an upstream change fails loudly
+  # here instead of executing whatever the URL serves that day; bump the hash
+  # deliberately when updating rustup.
   - key: rust
     run: |
-      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+      echo "d890e2fef6fa991b19cde2e608199bc1dca4e37f41f884edf8849ff693048de6  /tmp/rustup-init.sh" | sha256sum -c -
+      sh /tmp/rustup-init.sh -y --default-toolchain none --profile minimal
       export PATH="$HOME/.cargo/bin:$PATH"
-      rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-none --component rustfmt
+      rustup toolchain install 1.99.1 --profile minimal --target x86_64-unknown-none --component rustfmt,clippy
 
   - key: deps
     use: [code, system-packages, rust]
     run: |
       export PATH="$HOME/.cargo/bin:$PATH"
       rustup target add x86_64-unknown-none
-      rustup component add rustfmt
-      cargo fetch
+      rustup component add rustfmt clippy
+      cargo fetch --locked
 
   - key: host-checks
     timeout: 20m
     use: deps
     run: |
       export PATH="$HOME/.cargo/bin:$PATH"
-      just fmt test check build
+      just fmt test clippy check build
 
   - key: boot-smoke
     timeout: 45m
@@ -93,6 +100,20 @@ tasks:
     run: |
       export PATH="$HOME/.cargo/bin:$PATH"
       just storage-smoke
+
+  - key: storage-boot-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just storage-boot-smoke
+
+  - key: acpi-power-smoke
+    timeout: 45m
+    use: deps
+    run: |
+      export PATH="$HOME/.cargo/bin:$PATH"
+      just acpi-shutdown-smoke acpi-reboot-smoke
 
   - key: scheduler-smoke
     timeout: 45m

@@ -123,6 +123,30 @@ impl VirtioBlkDevice {
             return Err(VirtioBlkError::UnsupportedFunction);
         }
 
+        // Defence in depth: never trust the caller's cached identity alone.
+        // Re-read this function's config header from hardware and require it
+        // to match before touching BAR0 or enabling bus mastering, so a
+        // stale/synthetic `PciDevice` cannot aim DMA at the wrong function.
+        let mut header = [0u8; 16];
+        for (index, chunk) in header.chunks_mut(4).enumerate() {
+            // SAFETY: Segment/device/function bounds were validated above and
+            // the offsets are the aligned first 16 config bytes.
+            let value = unsafe { pci_read_u32(device.address, (index * 4) as u8)? };
+            chunk.copy_from_slice(&value.to_le_bytes());
+        }
+        let Some(current) = PciDevice::from_config_header(device.address, &header) else {
+            return Err(VirtioBlkError::UnsupportedFunction);
+        };
+        if current.vendor_id != device.vendor_id
+            || current.device_id != device.device_id
+            || current.programming_interface != device.programming_interface
+            || current.subclass != device.subclass
+            || current.class_code != device.class_code
+            || current.header_type & 0x7f != device.header_type & 0x7f
+        {
+            return Err(VirtioBlkError::UnsupportedFunction);
+        }
+
         // SAFETY: The only caller is the opt-in QEMU smoke, which configures a
         // coherent identity-addressed virtio device and retains these frames.
         let dma_policy = unsafe { IdentityDmaPolicy::new(32, true) }
@@ -487,11 +511,25 @@ impl VirtioBlkDevice {
             return Err(BlockIoError::TimedOut);
         }
         self.last_used_index = expected_index;
-        let used_element_id = unsafe { read_volatile(queue.add(USED_OFFSET + 4).cast::<u32>()) };
+        // Read the used element for *this* completion: slot
+        // `(expected_index - 1) % queue_size`. Always reading slot 0 (the old
+        // behaviour) validated a stale entry after the first ring wrap.
+        let used_slot = usize::from(expected_index.wrapping_sub(1) % self.queue_size);
+        let used_element = unsafe { queue.add(USED_OFFSET + 4 + used_slot * 8) };
+        let used_element_id = unsafe { read_volatile(used_element.cast::<u32>()) };
+        let used_length = unsafe { read_volatile(used_element.add(4).cast::<u32>()) };
         // Completion was observed in the used ring; the device cannot continue
         // accessing this request's descriptors.
         unsafe { lease.complete_after_device_quiesced() };
         if used_element_id != 0 {
+            return Err(BlockIoError::DeviceFailure);
+        }
+        // The used length must cover exactly the device-written bytes: the
+        // data sector for reads, plus the status byte. Anything else (short
+        // transfer, wrong descriptor chain) is a device failure even if the
+        // status byte later reads zero.
+        let expected_used_length = (if device_writes_data { data_len } else { 0 }) as u32 + 1;
+        if used_length != expected_used_length {
             return Err(BlockIoError::DeviceFailure);
         }
         let status = unsafe {

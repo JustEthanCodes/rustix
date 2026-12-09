@@ -3,8 +3,35 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Read the `edition` key from a crate manifest so payload compilation can
+/// never drift from the manifests on an edition bump (the previous hardcoded
+/// `--edition=2024` in two places silently kept payloads on the old edition).
+fn manifest_edition(manifest: &Path) -> String {
+    let text = std::fs::read_to_string(manifest)
+        .unwrap_or_else(|_| panic!("failed to read {}", manifest.display()));
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("edition")
+            && let Some((_, value)) = rest.split_once('=')
+        {
+            let value = value.trim().trim_matches('"');
+            if !value.is_empty() {
+                return value.to_string();
+            }
+        }
+    }
+    panic!("no edition key found in {}", manifest.display());
+}
+
 /// Compile one static user payload from the shared rustix-init source with the
 /// given variant cfgs, linking the prebuilt rustix-user runtime.
+///
+/// Flag divergence from `.cargo/config.toml` is deliberate: the kernel uses
+/// `code-model=kernel` + `no-redzone`, while these are freestanding Ring-3
+/// payloads linked at fixed low addresses (`code-model=small` is correct
+/// there). No red-zone handling is needed because payloads execute with
+/// maskable interrupts disabled and the syscall entry swaps to a per-task
+/// kernel stack, so nothing asynchronously consumes a user red zone.
 #[allow(clippy::too_many_arguments)]
 fn build_payload(
     rustc: &OsStr,
@@ -16,6 +43,7 @@ fn build_payload(
     crate_name: &str,
     output: &Path,
     cfgs: &[&str],
+    edition: &str,
 ) {
     let mut command = Command::new(rustc);
     command
@@ -23,7 +51,7 @@ fn build_payload(
         .env("OUT_DIR", out_dir)
         .arg("--crate-name")
         .arg(crate_name)
-        .arg("--edition=2024")
+        .arg(format!("--edition={edition}"))
         .arg("--check-cfg=cfg(rustix_fault_probe)")
         .arg("--check-cfg=cfg(rustix_child_probe)")
         .arg("--check-cfg=cfg(rustix_spawner_probe)")
@@ -70,10 +98,27 @@ fn main() {
     println!("cargo:rerun-if-changed={}", runtime_source.display());
     println!("cargo:rerun-if-changed={}", runtime_manifest.display());
     println!("cargo:rerun-if-env-changed=RUSTC");
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
+    // The fault-probe feature selection below branches on these env vars;
+    // without explicit triggers Cargo could reuse payloads built for a
+    // different probe configuration.
+    for feature_env in [
+        "CARGO_FEATURE_PROBE_USER_FAULT",
+        "CARGO_FEATURE_PROBE_USER_PAGE_FAULT",
+        "CARGO_FEATURE_PROBE_USER_GENERAL_PROTECTION",
+        "CARGO_FEATURE_PROBE_USER_DIVIDE_ERROR",
+        "CARGO_FEATURE_PROBE_USER_INVALID_SYSCALL_RETURN",
+    ] {
+        println!("cargo:rerun-if-env-changed={feature_env}");
+    }
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("none") {
         return;
     }
+
+    // rustix-init has no manifest of its own; it shares the rustix-user
+    // crate's edition by construction (same source tree, compiled together).
+    let edition = manifest_edition(&runtime_manifest);
 
     let rustc = env::var_os("RUSTC").expect("Cargo provides RUSTC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
@@ -82,7 +127,7 @@ fn main() {
         .current_dir(&root)
         .arg("--crate-name")
         .arg("rustix_user")
-        .arg("--edition=2024")
+        .arg(format!("--edition={edition}"))
         .arg("--crate-type=rlib")
         .arg("--target=x86_64-unknown-none")
         .arg("-Cpanic=abort")
@@ -114,6 +159,7 @@ fn main() {
         "rustix_child",
         &out_dir.join("rustix-child.elf"),
         &["rustix_child_probe"],
+        &edition,
     );
     build_payload(
         &rustc,
@@ -125,6 +171,7 @@ fn main() {
         "rustix_exec_target",
         &out_dir.join("rustix-exec-target.elf"),
         &["rustix_exec_target_probe"],
+        &edition,
     );
     build_payload(
         &rustc,
@@ -136,6 +183,7 @@ fn main() {
         "rustix_exec",
         &out_dir.join("rustix-exec.elf"),
         &["rustix_exec_probe"],
+        &edition,
     );
     build_payload(
         &rustc,
@@ -147,6 +195,7 @@ fn main() {
         "rustix_spawner",
         &out_dir.join("rustix-spawner.elf"),
         &["rustix_spawner_probe"],
+        &edition,
     );
 
     let fault_modes = [
@@ -191,5 +240,6 @@ fn main() {
         "rustix_init",
         &out_dir.join("rustix-init.elf"),
         &init_cfgs,
+        &edition,
     );
 }
