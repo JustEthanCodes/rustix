@@ -50,6 +50,39 @@ const EXEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-exec.
 #[cfg(rustix_exec_probe)]
 const EXEC_TARGET_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustix-exec-target.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe)
+))]
+const SDK_HELLO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe)
+))]
+const HELLO_EXEC_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello-exec.elf"));
+/// Path the filesystem-launch round writes the SDK sample to on RWFS.
+const SDK_FS_PATH_BYTES: &[u8] = b"/usr/bin/rustix-hello\0";
+const SDK_FS_WRITTEN_MESSAGE: &[u8] =
+    b"rustix-init: SDK sample written to persistent storage via open/write\n";
+const SDK_FS_SPAWNED_MESSAGE: &[u8] =
+    b"rustix-init: SDK sample spawned by path with argv from persistent storage\n";
+const SDK_FS_EXISTING_MESSAGE: &[u8] =
+    b"rustix-init: SDK sample spawned by path from existing persistent file\n";
+const SDK_FS_SEARCHED_MESSAGE: &[u8] =
+    b"rustix-init: SDK sample launched by executable search\n";
+const SDK_FS_EXEC_MESSAGE: &[u8] =
+    b"rustix-init: SDK sample exec-by-path replacement verified\n";
+const SDK_FS_CHDIR_MESSAGE: &[u8] =
+    b"rustix-init: chdir/getcwd and relative open verified\n";
+const SDK_FS_SKIPPED_MESSAGE: &[u8] =
+    b"rustix-init: SDK filesystem launch skipped (no persistent volume)\n";
 
 #[cfg(rustix_child_probe)]
 #[unsafe(no_mangle)]
@@ -678,7 +711,275 @@ fn init_main() -> i32 {
             exit(179);
         }
 
+        // Standalone SDK sample (Milestone 6 groundwork): the hello payload
+        // is built from the `rustix-hello` crate against `librustix`, not
+        // from this source file's direct `rustix-user` calls. Spawning,
+        // waiting, and checking its distinct exit status proves the SDK
+        // application surface end to end through the normal launch path.
+        let sdk_region = match rustix_user::mmap_region(SDK_HELLO_IMAGE.len()) {
+            Ok(region) => region,
+            Err(_) => exit(201),
+        };
+        // SAFETY: The region is writable and large enough for the embedded ELF.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                SDK_HELLO_IMAGE.as_ptr(),
+                sdk_region.as_mut_ptr(),
+                SDK_HELLO_IMAGE.len(),
+            );
+        }
+        let sdk_pid = {
+            let bytes =
+                unsafe { core::slice::from_raw_parts(sdk_region.as_mut_ptr(), SDK_HELLO_IMAGE.len()) };
+            match rustix_user::spawn(bytes, 2) {
+                Ok(pid) => pid,
+                Err(_) => exit(202),
+            }
+        };
+        if rustix_user::munmap_region(sdk_region).is_err() {
+            exit(203);
+        }
+        let mut sdk_status = i32::MIN;
+        match rustix_user::wait(sdk_pid, Some(&mut sdk_status)) {
+            Ok(pid) if pid == sdk_pid && sdk_status == 24 => {}
+            _ => exit(204),
+        }
+        if rustix_user::write_all(
+            rustix_user::STDOUT,
+            b"rustix-init: standalone SDK sample spawned, waited, and reaped\n",
+        )
+        .is_err()
+        {
+            exit(205);
+        }
+
+        // Filesystem launch round (ABI v1.3): ensure /usr/bin, write the SDK
+        // sample there through open/write (or reuse the persisted file),
+        // spawn it by path with argv, spawn it again by executable search,
+        // and exec it by path from an execer child. Without a persistent
+        // volume (mkdir reports ENOTSUP) the round skips explicitly.
+        {
+            let path = match core::ffi::CStr::from_bytes_with_nul(SDK_FS_PATH_BYTES) {
+                Ok(path) => path,
+                Err(_) => exit(206),
+            };
+            let usr = match core::ffi::CStr::from_bytes_with_nul(b"/usr\0") {
+                Ok(path) => path,
+                Err(_) => exit(206),
+            };
+            let usr_bin = match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin\0") {
+                Ok(path) => path,
+                Err(_) => exit(206),
+            };
+            let mut volume_ready = true;
+            for dir in [usr, usr_bin] {
+                match rustix_user::mkdir(dir) {
+                    Ok(()) | Err(rustix_user::SyscallError::AlreadyExists) => {}
+                    Err(rustix_user::SyscallError::NotSupported) => {
+                        volume_ready = false;
+                        break;
+                    }
+                    Err(_) => exit(207),
+                }
+            }
+            if !volume_ready {
+                if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_SKIPPED_MESSAGE).is_err() {
+                    exit(208);
+                }
+            } else {
+                match rustix_user::open(path, 0) {
+                    Ok(fd) => {
+                        if rustix_user::close(fd).is_err() {
+                            exit(209);
+                        }
+                        if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_EXISTING_MESSAGE)
+                            .is_err()
+                        {
+                            exit(210);
+                        }
+                    }
+                    Err(rustix_user::SyscallError::NotFound) => {
+                        let fd = match rustix_user::open(
+                            path,
+                            rustix_user::OPEN_FLAG_WRITE
+                                | rustix_user::OPEN_FLAG_CREATE
+                                | rustix_user::OPEN_FLAG_TRUNCATE,
+                        ) {
+                            Ok(fd) => fd,
+                            Err(_) => exit(211),
+                        };
+                        let mut offset = 0usize;
+                        while offset < SDK_HELLO_IMAGE.len() {
+                            let end = (offset + rustix_user::MAX_WRITE_BYTES)
+                                .min(SDK_HELLO_IMAGE.len());
+                            match rustix_user::write(fd, &SDK_HELLO_IMAGE[offset..end]) {
+                                Ok(0) => exit(212),
+                                Ok(written) => offset += written,
+                                Err(_) => exit(212),
+                            }
+                        }
+                        if rustix_user::close(fd).is_err() {
+                            exit(213);
+                        }
+                        if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_WRITTEN_MESSAGE)
+                            .is_err()
+                        {
+                            exit(214);
+                        }
+                    }
+                    Err(_) => exit(215),
+                }
+                let pid = match rustix_user::spawn_path_argv(
+                    path,
+                    &["rustix-hello", "from-path"],
+                    &["HELLO_FS=1"],
+                    2,
+                ) {
+                    Ok(pid) => pid,
+                    Err(_) => exit(216),
+                };
+                let mut status = i32::MIN;
+                match rustix_user::wait(pid, Some(&mut status)) {
+                    Ok(waited) if waited == pid && status == 24 => {}
+                    _ => exit(217),
+                }
+                if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_SPAWNED_MESSAGE).is_err() {
+                    exit(218);
+                }
+                let search_name = match core::ffi::CStr::from_bytes_with_nul(b"rustix-hello\0") {
+                    Ok(path) => path,
+                    Err(_) => exit(219),
+                };
+                let pid = match rustix_user::spawn_path(search_name, 2) {
+                    Ok(pid) => pid,
+                    Err(_) => exit(220),
+                };
+                let mut status = i32::MIN;
+                match rustix_user::wait(pid, Some(&mut status)) {
+                    Ok(waited) if waited == pid && status == 24 => {}
+                    _ => exit(221),
+                }
+                if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_SEARCHED_MESSAGE).is_err() {
+                    exit(222);
+                }
+                // Exec round: the execer child replaces itself with the
+                // installed hello via exec_path_argv and exits 24.
+                let exec_region = match rustix_user::mmap_region(HELLO_EXEC_IMAGE.len()) {
+                    Ok(region) => region,
+                    Err(_) => exit(223),
+                };
+                // SAFETY: The region is writable and large enough for the ELF.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        HELLO_EXEC_IMAGE.as_ptr(),
+                        exec_region.as_mut_ptr(),
+                        HELLO_EXEC_IMAGE.len(),
+                    );
+                }
+                let exec_pid = {
+                    let bytes = unsafe {
+                        core::slice::from_raw_parts(
+                            exec_region.as_mut_ptr(),
+                            HELLO_EXEC_IMAGE.len(),
+                        )
+                    };
+                    match rustix_user::spawn(bytes, 2) {
+                        Ok(pid) => pid,
+                        Err(_) => exit(224),
+                    }
+                };
+                if rustix_user::munmap_region(exec_region).is_err() {
+                    exit(225);
+                }
+                let mut status = i32::MIN;
+                match rustix_user::wait(exec_pid, Some(&mut status)) {
+                    Ok(waited) if waited == exec_pid && status == 24 => {}
+                    _ => exit(226),
+                }
+                if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_EXEC_MESSAGE).is_err() {
+                    exit(227);
+                }
+                // cwd round: chdir into /usr/bin, confirm getcwd, and open
+                // the sample by relative path.
+                let usr_bin = match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin\0") {
+                    Ok(path) => path,
+                    Err(_) => exit(228),
+                };
+                if rustix_user::chdir(usr_bin).is_err() {
+                    exit(229);
+                }
+                let mut cwd_buffer = [0u8; 256];
+                match rustix_user::getcwd(&mut cwd_buffer) {
+                    Ok(len) if &cwd_buffer[..len] == b"/usr/bin" => {}
+                    _ => exit(230),
+                }
+                let relative = match core::ffi::CStr::from_bytes_with_nul(b"rustix-hello\0") {
+                    Ok(path) => path,
+                    Err(_) => exit(231),
+                };
+                match rustix_user::open(relative, 0) {
+                    Ok(fd) => {
+                        if rustix_user::close(fd).is_err() {
+                            exit(232);
+                        }
+                    }
+                    Err(_) => exit(233),
+                }
+                if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_CHDIR_MESSAGE).is_err() {
+                    exit(234);
+                }
+            }
+        }
+
+        fd0_probe_round();
+
         42
+    }
+}
+
+/// Descriptor-0 round, compiled in only for the interactive fd0 smoke
+/// (`probe-fd0-input` feature): announce readiness, then read one line from
+/// terminal input and echo it. Other variants never touch fd0, so automated
+/// smokes without a sender cannot hang here.
+fn fd0_probe_round() {
+    if !cfg!(rustix_fd0_probe) {
+        return;
+    }
+    if rustix_user::write_all(
+        rustix_user::STDOUT,
+        b"rustix-init: reading terminal input on descriptor 0\n",
+    )
+    .is_err()
+    {
+        exit(220);
+    }
+    let mut line = [0u8; 64];
+    let mut len = 0usize;
+    loop {
+        let mut byte = [0u8; 1];
+        match rustix_user::read(0, &mut byte) {
+            Ok(0) => core::hint::spin_loop(),
+            Ok(_) if byte[0] == b'\n' || byte[0] == b'\r' => break,
+            Ok(_) => {
+                if len < line.len() {
+                    line[len] = byte[0];
+                    len += 1;
+                }
+            }
+            Err(_) => exit(221),
+        }
+    }
+    let text = match core::str::from_utf8(&line[..len]) {
+        Ok(text) => text,
+        Err(_) => exit(222),
+    };
+    if rustix_user::write_fmt(
+        rustix_user::STDOUT,
+        format_args!("rustix-init: fd0 read: {text}\n"),
+    )
+    .is_err()
+    {
+        exit(223);
     }
 }
 

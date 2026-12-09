@@ -8,9 +8,23 @@
 //! and copy policy can be host-tested.
 
 pub const ABI_MAJOR: u16 = 1;
-pub const ABI_MINOR: u16 = 1;
+/// Minor 2 adds the implemented ABI v1.2 filesystem calls (12–15) and errors
+/// 13–17; minor 3 adds chdir/getcwd (16–17), argv launch (18–19), mkdir (20),
+/// and error 18. Earlier callers keep working because no meaning changed.
+pub const ABI_MINOR: u16 = 3;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
+/// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
+pub const MAX_READ_BYTES: u64 = 4096;
+/// Maximum path bytes (excluding NUL) for the ABI v1.2 path syscalls.
+pub const MAX_PATH_BYTES: usize = 255;
+/// `open` flag: open for writing (default is read-only).
+pub const OPEN_FLAG_WRITE: u64 = 1 << 0;
+/// `open` flag: create the file if it does not exist.
+pub const OPEN_FLAG_CREATE: u64 = 1 << 1;
+/// `open` flag: truncate an existing file (requires `OPEN_FLAG_WRITE`).
+pub const OPEN_FLAG_TRUNCATE: u64 = 1 << 2;
+pub const OPEN_FLAGS_MASK: u64 = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE;
 pub const USER_ANONYMOUS_PAGE_BYTES: u64 = crate::paging::PAGE_SIZE;
 pub const MAX_USER_ANONYMOUS_REGION_BYTES: u64 = 1 << 20;
 pub const MAX_SPAWN_IMAGE_BYTES: u64 = 1 << 20;
@@ -37,6 +51,18 @@ pub mod number {
     pub const MUNMAP_REGION: u64 = 9;
     pub const SPAWN: u64 = 10;
     pub const EXEC: u64 = 11;
+    // ABI v1.2 filesystem numbers. Decoding recognizes them now; the
+    // dispatcher returns `-ENOSYS` until the RWFS implementation lands and
+    // `ABI_MINOR` is bumped — they must never be repurposed meanwhile.
+    pub const OPEN: u64 = 12;
+    pub const READ: u64 = 13;
+    pub const SPAWN_PATH: u64 = 14;
+    pub const EXEC_PATH: u64 = 15;
+    pub const CHDIR: u64 = 16;
+    pub const GETCWD: u64 = 17;
+    pub const SPAWN_PATH_ARGV: u64 = 18;
+    pub const EXEC_PATH_ARGV: u64 = 19;
+    pub const MKDIR: u64 = 20;
 }
 
 /// Stable v1 error numbers. Syscall returns encode these as negative `i64`s.
@@ -55,6 +81,13 @@ pub enum SyscallError {
     Overflow = 10,
     NotSupported = 11,
     TooManyOpenFiles = 12,
+    // Appended for ABI v1.2 filesystem calls; stable and never reused.
+    NoSuchFileOrDirectory = 13,
+    IsDirectory = 14,
+    PermissionDenied = 15,
+    NoSpace = 16,
+    NotDirectory = 17,
+    AlreadyExists = 18,
 }
 
 impl SyscallError {
@@ -258,6 +291,45 @@ pub enum SyscallRequest {
     Duplicate {
         fd: u64,
     },
+    Open {
+        path_address: u64,
+        flags: u64,
+    },
+    Read {
+        fd: u64,
+        user_buffer: u64,
+        length: usize,
+    },
+    SpawnPath {
+        path_address: u64,
+        stack_pages: usize,
+    },
+    ExecPath {
+        path_address: u64,
+        stack_pages: usize,
+    },
+    Chdir {
+        path_address: u64,
+    },
+    Getcwd {
+        user_buffer: u64,
+        capacity: usize,
+    },
+    SpawnPathArgv {
+        path_address: u64,
+        stack_pages: usize,
+        argv_address: u64,
+        envp_address: u64,
+    },
+    ExecPathArgv {
+        path_address: u64,
+        stack_pages: usize,
+        argv_address: u64,
+        envp_address: u64,
+    },
+    Mkdir {
+        path_address: u64,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -353,6 +425,34 @@ pub fn descriptor_error_to_syscall(error: crate::process::ProcessTableError) -> 
         ProcessTableError::BadFileDescriptor => SyscallError::BadFileDescriptor,
         ProcessTableError::DescriptorTableFull => SyscallError::TooManyOpenFiles,
         _ => SyscallError::InvalidArgument,
+    }
+}
+
+/// Map an RWFS failure to its stable v1 syscall error. Corruption and
+/// device failures collapse to `EIO` (the caller must not distinguish them
+/// into user-visible detail); read-only recovery mounts report `ENOTSUP`
+/// for mutation attempts instead of pretending success.
+pub fn rwfs_error_to_syscall(error: crate::rwfs::CheckpointError) -> SyscallError {
+    use crate::rwfs::CheckpointError;
+
+    match error {
+        CheckpointError::NotFound => SyscallError::NoSuchFileOrDirectory,
+        CheckpointError::IsDirectory => SyscallError::IsDirectory,
+        CheckpointError::PermissionDenied => SyscallError::PermissionDenied,
+        CheckpointError::NoSpace | CheckpointError::InodeTableFull => SyscallError::NoSpace,
+        CheckpointError::NotDirectory => SyscallError::NotDirectory,
+        CheckpointError::AlreadyExists => SyscallError::AlreadyExists,
+        CheckpointError::ReadOnly => SyscallError::NotSupported,
+        CheckpointError::InvalidName
+        | CheckpointError::InvalidMode
+        | CheckpointError::InvalidSlot
+        | CheckpointError::OutOfRange
+        | CheckpointError::BufferTooSmall
+        | CheckpointError::MetadataTooLarge
+        | CheckpointError::DirectoryNotEmpty
+        | CheckpointError::IsRoot
+        | CheckpointError::RenameCycle => SyscallError::InvalidArgument,
+        _ => SyscallError::Io,
     }
 }
 
@@ -522,6 +622,96 @@ pub const fn decode_syscall(
         }
         number::CLOSE => Ok(SyscallRequest::Close { fd: arguments.rdi }),
         number::DUP => Ok(SyscallRequest::Duplicate { fd: arguments.rdi }),
+        number::OPEN => {
+            if arguments.rdi == 0
+                || arguments.rsi & !OPEN_FLAGS_MASK != 0
+                || (arguments.rsi & OPEN_FLAG_TRUNCATE != 0 && arguments.rsi & OPEN_FLAG_WRITE == 0)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Open {
+                path_address: arguments.rdi,
+                flags: arguments.rsi,
+            })
+        }
+        number::READ => {
+            if arguments.rdx > MAX_READ_BYTES {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::Read {
+                fd: arguments.rdi,
+                user_buffer: arguments.rsi,
+                length: arguments.rdx as usize,
+            })
+        }
+        number::SPAWN_PATH => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SpawnPath {
+                path_address: arguments.rdi,
+                stack_pages: arguments.rsi as usize,
+            })
+        }
+        number::EXEC_PATH => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::ExecPath {
+                path_address: arguments.rdi,
+                stack_pages: arguments.rsi as usize,
+            })
+        }
+        number::CHDIR => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Chdir {
+                path_address: arguments.rdi,
+            })
+        }
+        number::GETCWD => {
+            if arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rsi > (MAX_PATH_BYTES + 1) as u64 {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::Getcwd {
+                user_buffer: arguments.rdi,
+                capacity: arguments.rsi as usize,
+            })
+        }
+        number::SPAWN_PATH_ARGV => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SpawnPathArgv {
+                path_address: arguments.rdi,
+                stack_pages: arguments.rsi as usize,
+                argv_address: arguments.r10,
+                envp_address: arguments.r8,
+            })
+        }
+        number::EXEC_PATH_ARGV => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::ExecPathArgv {
+                path_address: arguments.rdi,
+                stack_pages: arguments.rsi as usize,
+                argv_address: arguments.r10,
+                envp_address: arguments.r8,
+            })
+        }
+        number::MKDIR => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Mkdir {
+                path_address: arguments.rdi,
+            })
+        }
         _ => Err(SyscallError::NoSys),
     }
 }
@@ -612,6 +802,43 @@ mod tests {
     }
 
     #[test]
+    fn rwfs_errors_map_to_stable_filesystem_syscall_errors() {
+        use crate::block::BlockIoError;
+        use crate::rwfs::CheckpointError;
+
+        for (error, expected) in [
+            (
+                CheckpointError::NotFound,
+                SyscallError::NoSuchFileOrDirectory,
+            ),
+            (CheckpointError::IsDirectory, SyscallError::IsDirectory),
+            (
+                CheckpointError::PermissionDenied,
+                SyscallError::PermissionDenied,
+            ),
+            (CheckpointError::NoSpace, SyscallError::NoSpace),
+            (CheckpointError::InodeTableFull, SyscallError::NoSpace),
+            (CheckpointError::NotDirectory, SyscallError::NotDirectory),
+            (CheckpointError::ReadOnly, SyscallError::NotSupported),
+            (CheckpointError::InvalidName, SyscallError::InvalidArgument),
+            (CheckpointError::AlreadyExists, SyscallError::AlreadyExists),
+            (
+                CheckpointError::BlockIo(BlockIoError::DeviceFailure),
+                SyscallError::Io,
+            ),
+            (CheckpointError::StaleCheckpoint, SyscallError::Io),
+            (CheckpointError::CorruptRoots, SyscallError::Io),
+            (CheckpointError::ChecksumMismatch, SyscallError::Io),
+        ] {
+            assert_eq!(
+                super::rwfs_error_to_syscall(error),
+                expected,
+                "{error:?} must map stably"
+            );
+        }
+    }
+
+    #[test]
     fn initial_user_stack_base_is_below_the_lower_half_end() {
         assert_eq!(
             initial_user_stack_base(48, 2),
@@ -629,7 +856,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_0001);
+        assert_eq!(ABI_VERSION, 0x0001_0003);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -642,6 +869,15 @@ mod tests {
         assert_eq!(number::MUNMAP_REGION, 9);
         assert_eq!(number::SPAWN, 10);
         assert_eq!(number::EXEC, 11);
+        assert_eq!(number::OPEN, 12);
+        assert_eq!(number::READ, 13);
+        assert_eq!(number::SPAWN_PATH, 14);
+        assert_eq!(number::EXEC_PATH, 15);
+        assert_eq!(number::CHDIR, 16);
+        assert_eq!(number::GETCWD, 17);
+        assert_eq!(number::SPAWN_PATH_ARGV, 18);
+        assert_eq!(number::EXEC_PATH_ARGV, 19);
+        assert_eq!(number::MKDIR, 20);
         assert_eq!(
             decode_syscall(number::ABI_VERSION, EMPTY_ARGUMENTS),
             Ok(SyscallRequest::AbiVersion)
@@ -693,6 +929,142 @@ mod tests {
         assert_eq!(SyscallError::Overflow.return_value(), -10);
         assert_eq!(SyscallError::NotSupported.return_value(), -11);
         assert_eq!(SyscallError::TooManyOpenFiles.return_value(), -12);
+        assert_eq!(SyscallError::NoSuchFileOrDirectory.return_value(), -13);
+        assert_eq!(SyscallError::IsDirectory.return_value(), -14);
+        assert_eq!(SyscallError::PermissionDenied.return_value(), -15);
+        assert_eq!(SyscallError::NoSpace.return_value(), -16);
+        assert_eq!(SyscallError::NotDirectory.return_value(), -17);
+    }
+
+    #[test]
+    fn open_decoding_validates_flags_and_path_pointer() {
+        use super::{OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE, OPEN_FLAG_WRITE};
+        for flags in [
+            0,
+            OPEN_FLAG_WRITE,
+            OPEN_FLAG_CREATE,
+            OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE,
+        ] {
+            let arguments = SyscallArguments {
+                rdi: 0x4000,
+                rsi: flags,
+                ..EMPTY_ARGUMENTS
+            };
+            assert_eq!(
+                decode_syscall(number::OPEN, arguments),
+                Ok(SyscallRequest::Open {
+                    path_address: 0x4000,
+                    flags,
+                })
+            );
+        }
+        for (path, flags) in [
+            (0, 0),
+            (0x4000, OPEN_FLAG_TRUNCATE),
+            (0x4000, OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE),
+            (0x4000, 1 << 3),
+            (0x4000, u64::MAX),
+        ] {
+            let arguments = SyscallArguments {
+                rdi: path,
+                rsi: flags,
+                ..EMPTY_ARGUMENTS
+            };
+            assert_eq!(
+                decode_syscall(number::OPEN, arguments),
+                Err(SyscallError::InvalidArgument),
+                "path={path:#x} flags={flags:#x} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn read_decoding_mirrors_write_bounds() {
+        let zero_length = SyscallArguments {
+            rdi: 0,
+            rsi: u64::MAX,
+            ..EMPTY_ARGUMENTS
+        };
+        assert_eq!(
+            decode_syscall(number::READ, zero_length),
+            Ok(SyscallRequest::Read {
+                fd: 0,
+                user_buffer: u64::MAX,
+                length: 0,
+            })
+        );
+        let maximum = SyscallArguments {
+            rdi: 3,
+            rsi: 0x4000,
+            rdx: super::MAX_READ_BYTES,
+            ..EMPTY_ARGUMENTS
+        };
+        assert_eq!(
+            decode_syscall(number::READ, maximum),
+            Ok(SyscallRequest::Read {
+                fd: 3,
+                user_buffer: 0x4000,
+                length: super::MAX_READ_BYTES as usize,
+            })
+        );
+        let oversized = SyscallArguments {
+            rdx: super::MAX_READ_BYTES + 1,
+            ..EMPTY_ARGUMENTS
+        };
+        assert_eq!(
+            decode_syscall(number::READ, oversized),
+            Err(SyscallError::TooBig)
+        );
+    }
+
+    #[test]
+    fn path_spawn_and_exec_decoding_validate_pointer_and_stack_pages() {
+        for number in [number::SPAWN_PATH, number::EXEC_PATH] {
+            let arguments = SyscallArguments {
+                rdi: 0x4000,
+                rsi: MAX_SPAWN_STACK_PAGES,
+                ..EMPTY_ARGUMENTS
+            };
+            let decoded = decode_syscall(number, arguments).unwrap();
+            match (number, decoded) {
+                (
+                    number::SPAWN_PATH,
+                    SyscallRequest::SpawnPath {
+                        path_address,
+                        stack_pages,
+                    },
+                ) => {
+                    assert_eq!(
+                        (path_address, stack_pages),
+                        (0x4000, MAX_SPAWN_STACK_PAGES as usize)
+                    );
+                }
+                (
+                    number::EXEC_PATH,
+                    SyscallRequest::ExecPath {
+                        path_address,
+                        stack_pages,
+                    },
+                ) => {
+                    assert_eq!(
+                        (path_address, stack_pages),
+                        (0x4000, MAX_SPAWN_STACK_PAGES as usize)
+                    );
+                }
+                _ => panic!("path launch decoded to the wrong request shape"),
+            }
+            for (path, stack_pages) in [(0, 1), (0x4000, 0), (0x4000, MAX_SPAWN_STACK_PAGES + 1)] {
+                let arguments = SyscallArguments {
+                    rdi: path,
+                    rsi: stack_pages,
+                    ..EMPTY_ARGUMENTS
+                };
+                assert_eq!(
+                    decode_syscall(number, arguments),
+                    Err(SyscallError::InvalidArgument)
+                );
+            }
+        }
     }
 
     #[test]
@@ -1010,6 +1382,100 @@ mod tests {
     }
 
     #[test]
+    fn v13_calls_decode_with_bounded_arguments() {
+        for number in [number::CHDIR, number::MKDIR] {
+            assert_eq!(
+                decode_syscall(
+                    number,
+                    SyscallArguments {
+                        rdi: 0x4000,
+                        ..EMPTY_ARGUMENTS
+                    }
+                ),
+                Ok(match number {
+                    number::CHDIR => SyscallRequest::Chdir {
+                        path_address: 0x4000
+                    },
+                    _ => SyscallRequest::Mkdir {
+                        path_address: 0x4000
+                    },
+                })
+            );
+            assert_eq!(
+                decode_syscall(number, EMPTY_ARGUMENTS),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+        // getcwd capacity bounds.
+        assert_eq!(
+            decode_syscall(
+                number::GETCWD,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: super::MAX_PATH_BYTES as u64 + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Getcwd {
+                user_buffer: 0x4000,
+                capacity: super::MAX_PATH_BYTES + 1,
+            })
+        );
+        assert_eq!(
+            decode_syscall(number::GETCWD, EMPTY_ARGUMENTS),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::GETCWD,
+                SyscallArguments {
+                    rsi: super::MAX_PATH_BYTES as u64 + 2,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::TooBig)
+        );
+        // argv launch: r10/r8 pass through unchecked (kernel copies bounds
+        // them); null pointers and stack bounds still decode-reject.
+        for number in [number::SPAWN_PATH_ARGV, number::EXEC_PATH_ARGV] {
+            let arguments = SyscallArguments {
+                rdi: 0x4000,
+                rsi: 2,
+                r10: 0x5000,
+                r8: 0,
+                ..EMPTY_ARGUMENTS
+            };
+            let decoded = decode_syscall(number, arguments).unwrap();
+            let (path, pages, argv, envp) = match decoded {
+                SyscallRequest::SpawnPathArgv {
+                    path_address,
+                    stack_pages,
+                    argv_address,
+                    envp_address,
+                }
+                | SyscallRequest::ExecPathArgv {
+                    path_address,
+                    stack_pages,
+                    argv_address,
+                    envp_address,
+                } => (path_address, stack_pages, argv_address, envp_address),
+                _ => panic!("argv launch decoded to the wrong request shape"),
+            };
+            assert_eq!((path, pages, argv, envp), (0x4000, 2, 0x5000, 0));
+            assert_eq!(
+                decode_syscall(
+                    number,
+                    SyscallArguments {
+                        rsi: 1,
+                        ..EMPTY_ARGUMENTS
+                    }
+                ),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
     fn user_iret_frame_checks_selectors_addresses_alignment_and_sanitizes_flags() {
         let mut frame = valid_iret_frame();
         let sanitized = sanitize_user_iret_frame(frame, 48).unwrap().into_raw();
@@ -1085,8 +1551,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
+        // 12–20 are assigned ABI v1.2/v1.3 numbers; 21 is unassigned.
         assert_eq!(
-            decode_syscall(12, EMPTY_ARGUMENTS),
+            decode_syscall(21, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

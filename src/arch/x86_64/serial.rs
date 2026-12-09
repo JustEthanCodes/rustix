@@ -31,6 +31,8 @@ pub fn print(arguments: fmt::Arguments<'_>) {
 }
 
 /// Return a received COM1 byte if one is ready, without waiting for input.
+/// In interrupt mode this pops only the IRQ-filled queue; use
+/// [`try_poll_byte`] to also drain the hardware FIFO directly.
 pub fn try_read_byte() -> Option<u8> {
     if !INITIALIZED.load(Ordering::Acquire) {
         return None;
@@ -38,9 +40,23 @@ pub fn try_read_byte() -> Option<u8> {
     if RX_INTERRUPT_MODE.load(Ordering::Acquire) {
         return rustix_kernel::input::UART_INPUT.try_pop();
     }
+    try_poll_byte()
+}
 
-    // SAFETY: COM1 is configured by `initialize`; the line-status register and
-    // receive register are accessed only by the single-core polling shell.
+/// Poll the COM1 hardware directly for one received byte.
+///
+/// # Safety of the calling context
+/// The IRQ handler is the other receive consumer. Callers must guarantee it
+/// cannot run concurrently — the supported use is the single-core,
+/// interrupts-disabled syscall dispatch draining descriptor 0, plus the
+/// pre-interrupt polling shell. Reading the receive register is otherwise
+/// the same port access `initialize` configured.
+pub fn try_poll_byte() -> Option<u8> {
+    if !INITIALIZED.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: COM1 is configured by `initialize`; see the calling-context
+    // requirement above for exclusion with the IRQ handler.
     unsafe {
         if super::io::read_u8(COM1 + 5) & 0x01 != 0 {
             Some(super::io::read_u8(COM1))

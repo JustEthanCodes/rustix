@@ -30,6 +30,7 @@ Important incomplete work:
 - Milestone 3's single-vCPU exit criteria were met locally on 2026-11-13: `just verify` passed with 130 host tests, target check/build, BIOS/OVMF boot, active mapping/TLB, IRQ-save lock state, non-yielding timer-preemption/FPU-preservation, cooperative wait, and UART/PS/2 input smokes. The kernel scheduler is single-vCPU and preemptive; SMP, persistent filesystem, and physical-hardware validation remain pending.
 - Milestone 4's bounded single-vCPU scope is implemented and locally validated. `process::prepare_user_program` provides reusable static-ELF/root/guard/stack preparation, bounded to 16 initial stack pages, with retryable ownership cleanup; default-boot init and syscall-spawned/replaced processes use it. The kernel supports generation-safe process slots, reusable TSS entry stacks, nested child-originated spawn, append-only `exec` (syscall 11), and controlled userspace launch during normal boot. The runtime remains cooperative, IF-disabled, single-vCPU, and limited to four concurrent processes; general scheduling, curated kernel mappings, SMP, and physical-hardware validation remain future work. The malformed syscall-return regression is covered by `just user-fault-smoke` (status 141, wait/reap, root teardown, kernel survival). `just verify` passed on 2026-11-24 with 195 kernel host tests, target check/build, boot and scheduler/input smokes, process lifecycle coverage, and CPL3/CPL0 fault coverage. Mid-PTE-write injection is unsupported by the current infallible backend write contract.
 - Milestones 5a/5b's bounded storage scope met their local QEMU exit criteria (2026-12-01/2026-12-04): MCFG/ECAM PCI discovery, a QEMU-only transitional virtio-blk path with bounded DMA, deterministic read-only ROFS v1, and a persistent RWFS exposed only through shell `pfs` commands on the dedicated QEMU disk. RWFS persistence is validated across cold QEMU process restarts/remounts only — not in-guest ACPI reboot, physical-media power loss, or syscall/VFS integration; inode/extent reclamation remains future work. Hosted CI runs the same smoke set as `just verify` plus `frame-smoke`. See `docs/index.md` for the current dated status; when this summary and `docs/index.md` disagree, `docs/index.md` plus the roadmap are newer.
+- Milestone 6a met its local exit criteria on 2026-12-09: the separate `librustix` SDK crate and standalone `rustix-hello` sample build outside the kernel (`just sdk-build`) and run in QEMU through spawn-from-memory, spawn-by-path with argv/environment, executable search, and exec-by-path (`just process-smoke`, `just sdk-fs-smoke`, `just fd0-smoke`). ABI is now 1.3 (`chdir`/`getcwd`/`mkdir`, argv launch); accounts/login, userspace shell, tools, configurable `PATH`, and blocking TTY reads remain M6b work. Storage-default decision for M6 (2026-12-09): persistent RWFS becomes the default root filesystem for shell/syscall paths; volatile RamFs is retained as an optional backend behind an explicit planned `ramfs` command (plus volatile `/tmp`/`/run` mounts later and a banner-labelled no-volume fallback), not deleted and not the silent default; the transitional kernel-shell `pfs` namespace is removed in that same M6 flip, not kept as an alias.
 
 Never advance status or check off a roadmap item merely because source code or an interface exists. Update `docs/roadmap/README.md` only to reflect implementation and validation actually achieved.
 
@@ -65,6 +66,8 @@ When code and documentation disagree, inspect the implementation, resolve the di
 - `src/arch/x86_64/virtio_blk.rs`, `rtc.rs`, `random.rs`, `power.rs`, `context.rs` — QEMU transitional virtio-blk driver, CMOS RTC reads, RDSEED entropy input, ACPI power writes, and thread context/FX state.
 - `crates/crabshell/` — separate `no_std` parser crate. It has no terminal, filesystem, or kernel dependencies.
 - `crates/rustix-user/` — separate `no_std` v1 syscall-wrapper crate for x86_64; it does not depend on kernel internals and is not yet a complete application runtime.
+- `crates/librustix/` — separate `no_std` Milestone 6 SDK crate layered on `rustix-user` with a curated application-facing surface (checked entry, console print macros, exit/spawn/exec/wait, panic, allocator). It exposes only implemented kernel services; filesystem launch/open/read are specified for ABI v1.2 in `docs/architecture/syscall-abi.md` but not yet implemented.
+- `crates/rustix-hello/` — standalone `librustix` sample application with its own linker script; builds outside the kernel via `just sdk-build` (explicit `RUSTFLAGS` overriding the kernel-only root cargo config) and is also compiled by `build.rs` as the QEMU process-smoke SDK payload.
 - `crates/rustix-init/` — shared static Ring 3 init/child/spawner/exec-probe payload source, compiled directly by `build.rs` (no Cargo manifest of its own).
 - `src/arch/x86_64/serial.rs` — COM1 output/polling plus bounded IRQ RX queue.
 - `src/arch/x86_64/interrupts.rs` — bootstrap GDT/TSS/IDT, exception and device IRQ stubs/dispatch, fatal kernel diagnostics, and the opt-in CPL3 process-exit path.
@@ -147,6 +150,19 @@ For changes to `src/main.rs`, `src/boot.rs`, linker/request configuration, `src/
 
 Do not claim a check passed unless it was run and its successful result was observed. Editor diagnostics are useful but are not a substitute for `cargo test`, a target build, or QEMU. A target check is not a final link; a linked ELF is not proof of boot; a prompt smoke test is not proof of interactive shell behavior or physical-hardware correctness.
 
+## Record durable knowledge (Entire Brain) — do not skip
+
+This repository uses Entire Brain/Graph (see `.entire/agent-guide.md`, included at the end of this file). Retrieval (`entire brain brief`/`recall`, `entire graph query`) is only half the workflow; the other half is writing back what you learned. Before reporting work complete, record durable knowledge that the code and docs do not already state:
+
+```sh
+entire brain remember "<memory>" --path <category.subcategory.type> --json
+```
+
+- Categories are `architecture`, `constraints`, `preferences`, `project`, `workflow`. Supply `--path` explicitly (do not rely on auto-classification); each segment is lowercase letters, digits, and underscores only, e.g. `project.build.standalone_apps`, `project.storage.default_filesystem`, `workflow.entire_brain.remember`.
+- Record: decisions and their rationale (including user decisions), rejected approaches, invariants that must stay true, gotchas and build/tool quirks you discovered, and validation limits or blockers a future agent would otherwise rediscover the hard way.
+- Do not record: secrets or credentials, unverified speculation, transient status already stated in code/docs, or one memory per trivial edit. One concise memory per durable lesson is enough. Brain complements — never replaces — updating the relevant `docs/` and roadmap status in the same change.
+- If the `entire` command is unavailable or the remember call fails, say so in your final report instead of silently skipping this step.
+
 ## Completion criteria for agent changes
 
 Before reporting work complete:
@@ -154,6 +170,7 @@ Before reporting work complete:
 - Ensure source, tests, docs, and call sites agree.
 - Review unsafe and hardware assumptions, including error paths and capacity limits.
 - Run appropriate formatting/tests/build/boot checks, or clearly state why they could not run.
+- Record any durable decision, gotcha, or invariant learned this session with `entire brain remember` (see the section above), or confirm there was none worth recording.
 - Report files changed, behavior delivered, validation actually observed, and remaining risks.
 - Keep milestone status accurate. A subsystem is not complete just because it has code.
 

@@ -306,6 +306,7 @@ pub enum UserProgramPrepareErrorKind {
     StackGuard,
     StackAllocation,
     StackInitialization,
+    InitialStackLayout,
     StackMapping,
     InvalidInitialState,
     InvalidIretFrame,
@@ -322,6 +323,7 @@ impl UserProgramPrepareErrorKind {
             Self::StackGuard => "stack guard is not unmapped",
             Self::StackAllocation => "no frame available for the user stack",
             Self::StackInitialization => "user stack frame could not be zeroed",
+            Self::InitialStackLayout => "initial stack argument layout failed",
             Self::StackMapping => "user stack page could not be mapped",
             Self::InvalidInitialState => "ELF entry or user stack failed validation",
             Self::InvalidIretFrame => "initial user IRET frame was rejected",
@@ -400,9 +402,132 @@ fn cleanup_failed_user_program<M: crate::paging::CandidatePageTableMemory>(
     }
 }
 
+/// Maximum argument/environment entries on the initial stack.
+pub const MAX_INITIAL_ARGS: usize = 16;
+/// Maximum bytes in one argument/environment string, excluding NUL.
+pub const MAX_INITIAL_ARG_BYTES: usize = 255;
+
+/// Computed initial-stack layout for argv/environment placement. Pure
+/// arithmetic over the stack extent; see `layout_initial_stack`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct InitialStackLayout {
+    pub rsp: u64,
+    pub argv_ptrs: [u64; MAX_INITIAL_ARGS],
+    pub argc: usize,
+    pub env_ptrs: [u64; MAX_INITIAL_ARGS],
+    pub envc: usize,
+}
+
+/// Lay out `argc`, argv pointers, NULL, envp pointers, NULL, and the empty
+/// auxv terminator below NUL-terminated strings packed from the stack top
+/// (argv strings first, then environment strings). The returned `rsp` is
+/// 16-byte aligned and at least `stack_base`. Empty inputs still produce
+/// the four-word header so entry code can always parse the layout.
+pub fn layout_initial_stack(
+    stack_base: u64,
+    stack_top: u64,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<InitialStackLayout, crate::syscall::SyscallError> {
+    use crate::syscall::SyscallError;
+
+    if argv.len() > MAX_INITIAL_ARGS || envp.len() > MAX_INITIAL_ARGS {
+        return Err(SyscallError::TooBig);
+    }
+    if stack_top < stack_base || !stack_top.is_multiple_of(16) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let mut layout = InitialStackLayout {
+        rsp: 0,
+        argv_ptrs: [0; MAX_INITIAL_ARGS],
+        argc: argv.len(),
+        env_ptrs: [0; MAX_INITIAL_ARGS],
+        envc: envp.len(),
+    };
+    let mut cursor = stack_top;
+    for (index, text) in argv.iter().enumerate() {
+        layout.argv_ptrs[index] = place_stack_string(&mut cursor, text)?;
+    }
+    for (index, text) in envp.iter().enumerate() {
+        layout.env_ptrs[index] = place_stack_string(&mut cursor, text)?;
+    }
+    let header_words = 1 + layout.argc + 1 + layout.envc + 1 + 1;
+    let header_bytes = (header_words * 8) as u64;
+    let header_start = cursor
+        .checked_sub(header_bytes)
+        .ok_or(SyscallError::TooBig)?;
+    let rsp = header_start & !15;
+    if rsp < stack_base {
+        return Err(SyscallError::TooBig);
+    }
+    layout.rsp = rsp;
+    Ok(layout)
+}
+
+fn place_stack_string(cursor: &mut u64, text: &[u8]) -> Result<u64, crate::syscall::SyscallError> {
+    use crate::syscall::SyscallError;
+
+    if text.len() > MAX_INITIAL_ARG_BYTES || text.contains(&0) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    *cursor = cursor
+        .checked_sub(text.len() as u64 + 1)
+        .ok_or(SyscallError::TooBig)?;
+    Ok(*cursor)
+}
+
+/// Write a computed layout into the new process stack through checked
+/// frame-token copies. Returns `Err` on any copy failure.
+#[allow(clippy::too_many_arguments)]
+fn write_initial_stack<M, U>(
+    roots: &mut crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
+    process: crate::paging::ProcessAddressSpaceHandle,
+    layout: &InitialStackLayout,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+    user_memory: &mut U,
+) -> Result<(), ()>
+where
+    M: crate::paging::CandidatePageTableMemory,
+    U: crate::paging::UserFrameMemory,
+{
+    for (text, address) in argv
+        .iter()
+        .zip(layout.argv_ptrs.iter().take(layout.argc))
+        .chain(envp.iter().zip(layout.env_ptrs.iter().take(layout.envc)))
+    {
+        let mut buffer = [0u8; MAX_INITIAL_ARG_BYTES + 1];
+        buffer[..text.len()].copy_from_slice(text);
+        // SAFETY: Destination lies inside the freshly mapped stack of the
+        // new process root; copy_to_user preflights range and writability.
+        match unsafe {
+            roots.copy_to_user(process, *address, &buffer[..text.len() + 1], user_memory)
+        } {
+            Ok(copied) if copied == text.len() + 1 => {}
+            _ => return Err(()),
+        }
+    }
+    let mut words = [0u64; 1 + MAX_INITIAL_ARGS + 1 + MAX_INITIAL_ARGS + 1 + 1];
+    words[0] = layout.argc as u64;
+    words[1..1 + layout.argc].copy_from_slice(&layout.argv_ptrs[..layout.argc]);
+    let env_start = 1 + layout.argc + 1;
+    words[env_start..env_start + layout.envc].copy_from_slice(&layout.env_ptrs[..layout.envc]);
+    let word_count = env_start + layout.envc + 1 + 1;
+    for (index, word) in words[..word_count].iter().enumerate() {
+        let address = layout.rsp + (index as u64) * 8;
+        // SAFETY: Header words lie inside the mapped stack below the strings.
+        match unsafe { roots.copy_to_user(process, address, &word.to_le_bytes(), user_memory) } {
+            Ok(8) => {}
+            _ => return Err(()),
+        }
+    }
+    Ok(())
+}
+
 /// Load a static ELF image into a fresh process root and prepare its guarded,
 /// zero-filled initial user stack. All limits are explicit and failures return
-/// any root or frame whose ownership could not be reclaimed.
+/// any root or frame whose ownership could not be reclaimed. The initial
+/// stack carries an empty argv/environment layout (argc = envc = 0).
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_user_program<M, U, F>(
     roots: &mut crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
@@ -417,6 +542,52 @@ pub fn prepare_user_program<M, U, F>(
     user_code_selector: u16,
     user_data_selector: u16,
     select_cache: &mut F,
+) -> Result<PreparedUserProgram, UserProgramPrepareError>
+where
+    M: crate::paging::CandidatePageTableMemory,
+    U: crate::paging::UserFrameMemory,
+    F: FnMut(
+        crate::paging::ValidatedMappingRange,
+    ) -> Result<crate::paging::SelectedCacheAttributes, &'static str>,
+{
+    prepare_user_program_with_args(
+        roots,
+        allocator,
+        user_memory,
+        image_bytes,
+        stack_base,
+        stack_pages,
+        guard_pages,
+        physical_address_bits,
+        virtual_address_bits,
+        user_code_selector,
+        user_data_selector,
+        select_cache,
+        &[],
+        &[],
+    )
+}
+
+/// Like [`prepare_user_program`], but also writes `argv`/`environment`
+/// strings and the header layout described in `layout_initial_stack`.
+/// Strings are copied by value semantics: callers pass owned slices that
+/// outlive the call (the dispatch staging buffers).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_user_program_with_args<M, U, F>(
+    roots: &mut crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
+    allocator: &mut crate::frame::FrameAllocator,
+    user_memory: &mut U,
+    image_bytes: &[u8],
+    stack_base: u64,
+    stack_pages: u64,
+    guard_pages: u64,
+    physical_address_bits: u8,
+    virtual_address_bits: u8,
+    user_code_selector: u16,
+    user_data_selector: u16,
+    select_cache: &mut F,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
 ) -> Result<PreparedUserProgram, UserProgramPrepareError>
 where
     M: crate::paging::CandidatePageTableMemory,
@@ -590,8 +761,37 @@ where
         }
     }
 
+    let initial_stack_pointer = match layout_initial_stack(
+        stack_layout.stack_region().start(),
+        stack_layout.stack_pointer(),
+        argv,
+        envp,
+    ) {
+        Ok(layout) => {
+            if write_initial_stack(roots, process, &layout, argv, envp, user_memory).is_err() {
+                return Err(cleanup_failed_user_program(
+                    roots,
+                    allocator,
+                    process,
+                    UserProgramPrepareErrorKind::InitialStackLayout,
+                    None,
+                ));
+            }
+            layout.rsp
+        }
+        Err(_) => {
+            return Err(cleanup_failed_user_program(
+                roots,
+                allocator,
+                process,
+                UserProgramPrepareErrorKind::InitialStackLayout,
+                None,
+            ))
+        }
+    };
+
     if roots
-        .validate_initial_user_state(process, image.entry_point(), stack_layout.stack_pointer())
+        .validate_initial_user_state(process, image.entry_point(), initial_stack_pointer)
         .is_err()
     {
         return Err(cleanup_failed_user_program(
@@ -606,7 +806,7 @@ where
         instruction_pointer: image.entry_point(),
         code_selector: u64::from(user_code_selector),
         flags: crate::syscall::SAFE_USER_RFLAGS,
-        stack_pointer: stack_layout.stack_pointer(),
+        stack_pointer: initial_stack_pointer,
         stack_selector: u64::from(user_data_selector),
     };
     let user_frame = match crate::syscall::sanitize_user_iret_frame(raw_frame, virtual_address_bits)
@@ -685,6 +885,176 @@ pub enum ProcessTableError {
     BadFileDescriptor,
     DescriptorTableFull,
     ProcessIdExhausted,
+    InvalidFileMode,
+    FileOffsetOverflow,
+    InvalidCwdPath,
+}
+
+/// Storage backend an open file description refers to. Node IDs are opaque
+/// backend-local values (an RWFS inode index or a RamFs node index); this
+/// table tracks identity and offset only and never interprets the node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileBackend {
+    Rwfs,
+    RamFs,
+}
+
+/// Snapshot of one open file description: the shared state behind every
+/// descriptor duplicated or inherited from the same `open`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct OpenFileDescription {
+    pub backend: FileBackend,
+    pub node: u64,
+    pub offset: u64,
+    pub readable: bool,
+    pub writable: bool,
+}
+
+/// Maximum simultaneously live open file descriptions across all processes.
+/// Descriptors are capped at `MAX_PROCESSES * MAX_PROCESS_DESCRIPTORS`, so
+/// this bound can only be hit through a reference leak, never legitimately.
+pub const MAX_OPEN_FILE_DESCRIPTIONS: usize = 32;
+
+/// Maximum byte length of a per-process current-directory path, excluding NUL.
+pub const MAX_PROCESS_CWD_BYTES: usize = 255;
+
+#[derive(Clone, Copy)]
+struct OpenDescriptionRecord {
+    description: OpenFileDescription,
+    references: usize,
+}
+
+/// One per-process descriptor slot. File slots hold an index into the
+/// table-owned open-description array, so `dup` and spawn inheritance share
+/// offset and mode while closing one handle only drops its reference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProcessDescriptor {
+    Console(crate::syscall::ConsoleStream),
+    File(usize),
+}
+
+/// Normalized absolute current-directory path owned by one process record.
+/// Stored as bytes (not a backend node ID) so resolution stays
+/// backend-neutral; the future dispatcher resolves it against the default
+/// root filesystem at each relative-path syscall.
+#[derive(Clone, Copy)]
+struct ProcessCwd {
+    path: [u8; MAX_PROCESS_CWD_BYTES + 1],
+    len: usize,
+}
+
+impl ProcessCwd {
+    const ROOT: Self = Self {
+        path: [0; MAX_PROCESS_CWD_BYTES + 1],
+        len: 1,
+    };
+
+    fn new() -> Self {
+        let mut cwd = Self::ROOT;
+        cwd.path[0] = b'/';
+        cwd
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.path[..self.len]
+    }
+
+    /// Accept only an already-normalized absolute path: leading `/`, no NUL,
+    /// no empty/`.`/`..` components, and no trailing slash except for `/`.
+    /// A future `chdir` dispatcher normalizes user input before calling this.
+    fn set(&mut self, path: &[u8]) -> Result<(), ProcessTableError> {
+        validate_cwd_path(path)?;
+        let mut next = ProcessCwd {
+            path: [0; MAX_PROCESS_CWD_BYTES + 1],
+            len: path.len(),
+        };
+        next.path[..path.len()].copy_from_slice(path);
+        *self = next;
+        Ok(())
+    }
+}
+
+/// Normalize `path` against a normalized absolute `cwd` into an absolute
+/// path satisfying `validate_cwd_path`. Relative paths start from `cwd`;
+/// `.` and empty components are dropped, `..` pops one component (staying
+/// at root when empty). Pure byte arithmetic — no filesystem access; the
+/// caller resolves the result to prove it names a directory.
+pub fn normalize_cwd(
+    cwd: &[u8],
+    path: &[u8],
+) -> Result<([u8; MAX_PROCESS_CWD_BYTES + 1], usize), ProcessTableError> {
+    validate_cwd_path(cwd)?;
+    if path.is_empty() || path.contains(&0) {
+        return Err(ProcessTableError::InvalidCwdPath);
+    }
+    let mut out = [0u8; MAX_PROCESS_CWD_BYTES + 1];
+    let mut out_len = 0usize;
+    // Seed with cwd components for relative paths.
+    let sources: [&[u8]; 2] = if path.starts_with(b"/") {
+        [b"", path]
+    } else {
+        [cwd, path]
+    };
+    for source in sources {
+        for component in source.split(|byte| *byte == b'/') {
+            if component.is_empty() || component == b"." {
+                continue;
+            }
+            if component == b".." {
+                // Pop to the previous slash; root stays root.
+                if out_len > 1 {
+                    let mut cut = out_len - 1;
+                    while cut > 0 && out[cut] != b'/' {
+                        cut -= 1;
+                    }
+                    out_len = if cut == 0 { 1 } else { cut };
+                    if out_len == 1 {
+                        out[0] = b'/';
+                    }
+                }
+                continue;
+            }
+            if out_len == 0 {
+                out[0] = b'/';
+                out_len = 1;
+            }
+            let needed = out_len + usize::from(out_len > 1) + component.len();
+            if needed > MAX_PROCESS_CWD_BYTES {
+                return Err(ProcessTableError::InvalidCwdPath);
+            }
+            if out_len > 1 {
+                out[out_len] = b'/';
+                out_len += 1;
+            }
+            out[out_len..out_len + component.len()].copy_from_slice(component);
+            out_len += component.len();
+        }
+    }
+    if out_len == 0 {
+        out[0] = b'/';
+        out_len = 1;
+    }
+    validate_cwd_path(&out[..out_len])?;
+    Ok((out, out_len))
+}
+
+fn validate_cwd_path(path: &[u8]) -> Result<(), ProcessTableError> {
+    if path.is_empty() || path.len() > MAX_PROCESS_CWD_BYTES || path[0] != b'/' {
+        return Err(ProcessTableError::InvalidCwdPath);
+    }
+    if path == b"/" {
+        return Ok(());
+    }
+    if path.len() > 1 && path[path.len() - 1] == b'/' {
+        return Err(ProcessTableError::InvalidCwdPath);
+    }
+    for component in path[1..].split(|byte| *byte == b'/') {
+        if component.is_empty() || component == b"." || component == b".." || component.contains(&0)
+        {
+            return Err(ProcessTableError::InvalidCwdPath);
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -692,14 +1062,18 @@ struct ProcessRecord {
     pid: ProcessId,
     parent: ProcessId,
     state: ProcessState,
-    descriptors: [Option<crate::syscall::ConsoleStream>; MAX_PROCESS_DESCRIPTORS],
+    descriptors: [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS],
+    cwd: ProcessCwd,
 }
 
-fn initial_console_descriptors() -> [Option<crate::syscall::ConsoleStream>; MAX_PROCESS_DESCRIPTORS]
-{
+fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS] {
     let mut descriptors = [None; MAX_PROCESS_DESCRIPTORS];
-    descriptors[1] = Some(crate::syscall::ConsoleStream::Stdout);
-    descriptors[2] = Some(crate::syscall::ConsoleStream::Stderr);
+    descriptors[1] = Some(ProcessDescriptor::Console(
+        crate::syscall::ConsoleStream::Stdout,
+    ));
+    descriptors[2] = Some(ProcessDescriptor::Console(
+        crate::syscall::ConsoleStream::Stderr,
+    ));
     descriptors
 }
 
@@ -707,10 +1081,15 @@ fn initial_console_descriptors() -> [Option<crate::syscall::ConsoleStream>; MAX_
 ///
 /// Exited records remain waitable zombies until their parent calls `try_wait`.
 /// If a parent exits first, its children are reparented to the kernel supervisor
-/// so their exit records remain reapable. This table models only inherited console
-/// stream descriptors; file objects and address-space ownership live elsewhere.
+/// so their exit records remain reapable. This table owns per-process
+/// descriptors (console streams and shared open file descriptions), each
+/// process's current directory, and descriptor reference counts; storage
+/// contents and address spaces live elsewhere. Callers opening files must
+/// have already resolved and validated the backend node — this layer tracks
+/// identity, mode, and offset only.
 pub struct ProcessTable {
     records: [Option<ProcessRecord>; MAX_PROCESSES],
+    descriptions: [Option<OpenDescriptionRecord>; MAX_OPEN_FILE_DESCRIPTIONS],
     next_pid: Option<u64>,
 }
 
@@ -718,6 +1097,7 @@ impl ProcessTable {
     pub const fn new() -> Self {
         Self {
             records: [None; MAX_PROCESSES],
+            descriptions: [None; MAX_OPEN_FILE_DESCRIPTIONS],
             next_pid: Some(1),
         }
     }
@@ -732,7 +1112,11 @@ impl ProcessTable {
         {
             return Err(ProcessTableError::InitialProcessAlreadyExists);
         }
-        self.insert(KERNEL_PROCESS_ID, initial_console_descriptors())
+        self.insert(
+            KERNEL_PROCESS_ID,
+            initial_console_descriptors(),
+            ProcessCwd::new(),
+        )
     }
 
     /// Register a child of a currently running process.
@@ -743,7 +1127,7 @@ impl ProcessTable {
         if parent_record.state != ProcessState::Running {
             return Err(ProcessTableError::ParentExited);
         }
-        self.insert(parent, parent_record.descriptors)
+        self.insert(parent, parent_record.descriptors, parent_record.cwd)
     }
 
     /// Record an exit status without reclaiming the process identity.
@@ -753,17 +1137,26 @@ impl ProcessTable {
             .iter()
             .position(|record| record.is_some_and(|record| record.pid == pid))
             .ok_or(ProcessTableError::InvalidProcess)?;
-        let record = self.records[index]
-            .as_mut()
-            .expect("process slot was found");
-        if record.state != ProcessState::Running {
-            return Err(ProcessTableError::AlreadyExited);
-        }
-        record.state = ProcessState::Exited(status);
-        record.descriptors = [None; MAX_PROCESS_DESCRIPTORS];
+        let released = {
+            let record = self.records[index]
+                .as_mut()
+                .expect("process slot was found");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            record.state = ProcessState::Exited(status);
+            let released = record.descriptors;
+            record.descriptors = [None; MAX_PROCESS_DESCRIPTORS];
+            released
+        };
         for child in self.records.iter_mut().flatten() {
             if child.parent == pid {
                 child.parent = KERNEL_PROCESS_ID;
+            }
+        }
+        for slot in released.iter().flatten() {
+            if let ProcessDescriptor::File(description) = slot {
+                self.release_description(*description);
             }
         }
         Ok(())
@@ -864,12 +1257,7 @@ impl ProcessTable {
         self.records.iter().flatten().count()
     }
 
-    /// Resolve one live descriptor to its bounded console-stream target.
-    pub fn descriptor_stream(
-        &self,
-        pid: ProcessId,
-        descriptor: u64,
-    ) -> Option<crate::syscall::ConsoleStream> {
+    fn descriptor_entry(&self, pid: ProcessId, descriptor: u64) -> Option<ProcessDescriptor> {
         let descriptor = usize::try_from(descriptor).ok()?;
         self.record(pid)?
             .descriptors
@@ -878,7 +1266,115 @@ impl ProcessTable {
             .flatten()
     }
 
-    /// Close one descriptor without affecting duplicated descriptors to the same stream.
+    /// Resolve one live descriptor to its bounded console-stream target.
+    /// File descriptors return `None` here; use [`Self::file_description`].
+    pub fn descriptor_stream(
+        &self,
+        pid: ProcessId,
+        descriptor: u64,
+    ) -> Option<crate::syscall::ConsoleStream> {
+        match self.descriptor_entry(pid, descriptor) {
+            Some(ProcessDescriptor::Console(stream)) => Some(stream),
+            _ => None,
+        }
+    }
+
+    /// Snapshot the shared open file description behind a file descriptor.
+    pub fn file_description(&self, pid: ProcessId, descriptor: u64) -> Option<OpenFileDescription> {
+        let ProcessDescriptor::File(index) = self.descriptor_entry(pid, descriptor)? else {
+            return None;
+        };
+        self.descriptions
+            .get(index)
+            .copied()
+            .flatten()
+            .map(|record| record.description)
+    }
+
+    /// Open a validated backend node as a new file descriptor in the lowest
+    /// free slot at or above 3, with offset 0. The caller must have resolved
+    /// the node and checked its kind/permissions for `readable`/`writable`;
+    /// this layer only tracks the resulting shared description.
+    pub fn open_file(
+        &mut self,
+        pid: ProcessId,
+        backend: FileBackend,
+        node: u64,
+        readable: bool,
+        writable: bool,
+    ) -> Result<u64, ProcessTableError> {
+        if !readable && !writable {
+            return Err(ProcessTableError::InvalidFileMode);
+        }
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let fd_slot = {
+            let record = self.records[index].as_ref().expect("located record");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            record
+                .descriptors
+                .iter()
+                .enumerate()
+                .skip(3)
+                .find_map(|(slot, descriptor)| descriptor.is_none().then_some(slot))
+                .ok_or(ProcessTableError::DescriptorTableFull)?
+        };
+        let description_slot = self
+            .descriptions
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ProcessTableError::DescriptorTableFull)?;
+        self.descriptions[description_slot] = Some(OpenDescriptionRecord {
+            description: OpenFileDescription {
+                backend,
+                node,
+                offset: 0,
+                readable,
+                writable,
+            },
+            references: 1,
+        });
+        self.records[index]
+            .as_mut()
+            .expect("located record")
+            .descriptors[fd_slot] = Some(ProcessDescriptor::File(description_slot));
+        Ok(fd_slot as u64)
+    }
+
+    /// Advance the shared offset behind a file descriptor by `bytes` after a
+    /// successful partial read/write, returning the new offset. Overflow
+    /// fails without mutating the offset.
+    pub fn advance_file_offset(
+        &mut self,
+        pid: ProcessId,
+        descriptor: u64,
+        bytes: u64,
+    ) -> Result<u64, ProcessTableError> {
+        let ProcessDescriptor::File(index) = self
+            .descriptor_entry(pid, descriptor)
+            .ok_or(ProcessTableError::BadFileDescriptor)?
+        else {
+            return Err(ProcessTableError::BadFileDescriptor);
+        };
+        let record = self
+            .descriptions
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        let next = record
+            .description
+            .offset
+            .checked_add(bytes)
+            .ok_or(ProcessTableError::FileOffsetOverflow)?;
+        record.description.offset = next;
+        Ok(next)
+    }
+
+    /// Close one descriptor, dropping one reference to its stream or shared
+    /// file description without affecting other handles.
     pub fn close_descriptor(
         &mut self,
         pid: ProcessId,
@@ -886,56 +1382,93 @@ impl ProcessTable {
     ) -> Result<(), ProcessTableError> {
         let descriptor =
             usize::try_from(descriptor).map_err(|_| ProcessTableError::BadFileDescriptor)?;
-        let record = self
-            .records
-            .iter_mut()
-            .flatten()
-            .find(|record| record.pid == pid)
+        let index = self
+            .record_index(pid)
             .ok_or(ProcessTableError::InvalidProcess)?;
-        if record.state != ProcessState::Running {
-            return Err(ProcessTableError::AlreadyExited);
+        let entry = {
+            let record = self.records[index].as_mut().expect("located record");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            let entry = record
+                .descriptors
+                .get_mut(descriptor)
+                .ok_or(ProcessTableError::BadFileDescriptor)?;
+            entry.take().ok_or(ProcessTableError::BadFileDescriptor)?
+        };
+        if let ProcessDescriptor::File(description) = entry {
+            self.release_description(description);
         }
-        let entry = record
-            .descriptors
-            .get_mut(descriptor)
-            .ok_or(ProcessTableError::BadFileDescriptor)?;
-        entry.take().ok_or(ProcessTableError::BadFileDescriptor)?;
         Ok(())
     }
 
     /// Duplicate a descriptor into the lowest free slot at or above descriptor 3.
+    /// Duplicating a file descriptor shares its open description, including
+    /// the offset, exactly like spawn inheritance.
     pub fn duplicate_descriptor(
         &mut self,
         pid: ProcessId,
         descriptor: u64,
     ) -> Result<u64, ProcessTableError> {
         let source = self
-            .descriptor_stream(pid, descriptor)
+            .descriptor_entry(pid, descriptor)
             .ok_or(ProcessTableError::BadFileDescriptor)?;
-        let record = self
-            .records
-            .iter_mut()
-            .flatten()
-            .find(|record| record.pid == pid)
+        let index = self
+            .record_index(pid)
             .ok_or(ProcessTableError::InvalidProcess)?;
+        let slot = {
+            let record = self.records[index].as_ref().expect("located record");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            record
+                .descriptors
+                .iter()
+                .enumerate()
+                .skip(3)
+                .find_map(|(slot, descriptor)| descriptor.is_none().then_some(slot))
+                .ok_or(ProcessTableError::DescriptorTableFull)?
+        };
+        if let ProcessDescriptor::File(description) = source {
+            self.acquire_description(description);
+        }
+        self.records[index]
+            .as_mut()
+            .expect("located record")
+            .descriptors[slot] = Some(source);
+        Ok(slot as u64)
+    }
+
+    /// The process's normalized absolute current-directory path.
+    pub fn cwd(&self, pid: ProcessId) -> Option<&[u8]> {
+        self.record(pid).map(|record| record.cwd.as_slice())
+    }
+
+    /// Replace the process's current directory with an already-normalized
+    /// absolute path (see `ProcessCwd::set`). Spawn copies the parent's cwd;
+    /// `exec` keeps the same record, so the cwd survives it unchanged.
+    pub fn set_cwd(&mut self, pid: ProcessId, path: &[u8]) -> Result<(), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let record = self.records[index].as_mut().expect("located record");
         if record.state != ProcessState::Running {
             return Err(ProcessTableError::AlreadyExited);
         }
-        let slot = record
-            .descriptors
+        record.cwd.set(path)
+    }
+
+    fn record_index(&self, pid: ProcessId) -> Option<usize> {
+        self.records
             .iter()
-            .enumerate()
-            .skip(3)
-            .find_map(|(index, descriptor)| descriptor.is_none().then_some(index))
-            .ok_or(ProcessTableError::DescriptorTableFull)?;
-        record.descriptors[slot] = Some(source);
-        Ok(slot as u64)
+            .position(|record| record.is_some_and(|record| record.pid == pid))
     }
 
     fn insert(
         &mut self,
         parent: ProcessId,
-        descriptors: [Option<crate::syscall::ConsoleStream>; MAX_PROCESS_DESCRIPTORS],
+        descriptors: [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS],
+        cwd: ProcessCwd,
     ) -> Result<ProcessId, ProcessTableError> {
         let slot = self
             .records
@@ -945,13 +1478,48 @@ impl ProcessTable {
         let pid = self.next_pid.ok_or(ProcessTableError::ProcessIdExhausted)?;
         self.next_pid = pid.checked_add(1);
         let pid = ProcessId(pid);
+        // Acquire inherited file references only after every allocation
+        // above succeeded, so a failed spawn never inflates a count.
+        for descriptor in descriptors.iter().flatten() {
+            if let ProcessDescriptor::File(description) = descriptor {
+                self.acquire_description(*description);
+            }
+        }
         self.records[slot] = Some(ProcessRecord {
             pid,
             parent,
             state: ProcessState::Running,
             descriptors,
+            cwd,
         });
         Ok(pid)
+    }
+
+    fn acquire_description(&mut self, description: usize) {
+        if let Some(record) = self
+            .descriptions
+            .get_mut(description)
+            .and_then(Option::as_mut)
+        {
+            record.references += 1;
+        }
+    }
+
+    fn release_description(&mut self, description: usize) {
+        let Some(slot) = self
+            .descriptions
+            .get_mut(description)
+            .and_then(Option::as_mut)
+        else {
+            return;
+        };
+        slot.references = slot.references.saturating_sub(1);
+        if slot.references == 0 {
+            *self
+                .descriptions
+                .get_mut(description)
+                .expect("checked slot") = None;
+        }
     }
 
     fn record(&self, pid: ProcessId) -> Option<&ProcessRecord> {
@@ -971,9 +1539,9 @@ impl Default for ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProcessState, ProcessTable, ProcessTableError, UserRegionError, UserRegionKind,
-        UserRegionTable, WaitResult, KERNEL_PROCESS_ID, MAX_PROCESSES, MAX_PROCESS_DESCRIPTORS,
-        USER_ANONYMOUS_MAP_START,
+        FileBackend, OpenFileDescription, ProcessId, ProcessState, ProcessTable, ProcessTableError,
+        UserRegionError, UserRegionKind, UserRegionTable, WaitResult, KERNEL_PROCESS_ID,
+        MAX_PROCESSES, MAX_PROCESS_CWD_BYTES, MAX_PROCESS_DESCRIPTORS, USER_ANONYMOUS_MAP_START,
     };
 
     #[test]
@@ -1204,6 +1772,297 @@ mod tests {
         assert_eq!(
             processes.descriptor_stream(child, 1),
             Some(crate::syscall::ConsoleStream::Stdout)
+        );
+    }
+
+    #[test]
+    fn file_descriptors_share_offset_across_dup_and_spawn_inheritance() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        assert_eq!(fd, 3);
+        assert_eq!(
+            processes.file_description(parent, fd),
+            Some(OpenFileDescription {
+                backend: FileBackend::Rwfs,
+                node: 7,
+                offset: 0,
+                readable: true,
+                writable: true,
+            })
+        );
+        // Console resolution must not mistake a file descriptor for a stream.
+        assert_eq!(processes.descriptor_stream(parent, fd), None);
+
+        let duplicate = processes.duplicate_descriptor(parent, fd).unwrap();
+        assert_eq!(duplicate, 4);
+        assert_eq!(processes.advance_file_offset(parent, duplicate, 5), Ok(5));
+        assert_eq!(processes.file_description(parent, fd).unwrap().offset, 5);
+
+        let child = processes.spawn(parent).unwrap();
+        assert_eq!(processes.file_description(child, fd).unwrap().offset, 5);
+        assert_eq!(processes.advance_file_offset(child, fd, 3), Ok(8));
+        assert_eq!(processes.file_description(parent, fd).unwrap().offset, 8);
+        assert_eq!(
+            processes
+                .file_description(parent, duplicate)
+                .unwrap()
+                .offset,
+            8
+        );
+    }
+
+    #[test]
+    fn closing_one_file_handle_keeps_the_description_until_the_last_close() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let fd = processes
+            .open_file(parent, FileBackend::RamFs, 2, true, false)
+            .unwrap();
+        let duplicate = processes.duplicate_descriptor(parent, fd).unwrap();
+        processes.advance_file_offset(parent, fd, 4).unwrap();
+
+        processes.close_descriptor(parent, duplicate).unwrap();
+        assert_eq!(processes.file_description(parent, duplicate), None);
+        assert_eq!(processes.file_description(parent, fd).unwrap().offset, 4);
+
+        processes.close_descriptor(parent, fd).unwrap();
+        assert_eq!(processes.file_description(parent, fd), None);
+        assert_eq!(
+            processes.advance_file_offset(parent, fd, 1),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+
+        // Both the descriptor slot and the description slot are reusable.
+        let reopened = processes
+            .open_file(parent, FileBackend::Rwfs, 9, true, false)
+            .unwrap();
+        assert_eq!(reopened, fd);
+        assert_eq!(
+            processes.file_description(parent, reopened),
+            Some(OpenFileDescription {
+                backend: FileBackend::Rwfs,
+                node: 9,
+                offset: 0,
+                readable: true,
+                writable: false,
+            })
+        );
+    }
+
+    #[test]
+    fn exiting_process_releases_only_its_own_file_references() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let fd = processes
+            .open_file(parent, FileBackend::Rwfs, 3, true, false)
+            .unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes.exit(parent, 0).unwrap();
+        assert_eq!(processes.file_description(parent, fd), None);
+        assert!(processes.file_description(child, fd).is_some());
+        assert_eq!(processes.advance_file_offset(child, fd, 2), Ok(2));
+
+        processes.exit(child, 0).unwrap();
+        // The description slot was freed with the last reference: the parent
+        // record is a zombie, so only a fresh table check can observe reuse
+        // indirectly — a new process must not see the stale description.
+        assert_eq!(processes.file_description(child, fd), None);
+    }
+
+    #[test]
+    fn open_file_rejects_invalid_mode_and_full_tables_without_leaking() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        assert_eq!(
+            processes.open_file(parent, FileBackend::Rwfs, 1, false, false),
+            Err(ProcessTableError::InvalidFileMode)
+        );
+        // Advancing a console descriptor is not a file operation.
+        assert_eq!(
+            processes.advance_file_offset(parent, 1, 1),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+
+        let first = processes
+            .open_file(parent, FileBackend::Rwfs, 1, true, false)
+            .unwrap();
+        // Offset overflow fails without mutating the shared offset.
+        assert_eq!(
+            processes.advance_file_offset(parent, first, u64::MAX),
+            Ok(u64::MAX)
+        );
+        assert_eq!(
+            processes.advance_file_offset(parent, first, 1),
+            Err(ProcessTableError::FileOffsetOverflow)
+        );
+        assert_eq!(
+            processes.file_description(parent, first).unwrap().offset,
+            u64::MAX
+        );
+
+        // Fill descriptors 4..=7, then dup and open both report EMFILE-class
+        // exhaustion; closing one slot must make open succeed again, proving
+        // the failed attempts leaked no description slot.
+        for _ in 0..4 {
+            processes.duplicate_descriptor(parent, 1).unwrap();
+        }
+        assert_eq!(
+            processes.duplicate_descriptor(parent, 1),
+            Err(ProcessTableError::DescriptorTableFull)
+        );
+        assert_eq!(
+            processes.open_file(parent, FileBackend::Rwfs, 2, true, false),
+            Err(ProcessTableError::DescriptorTableFull)
+        );
+        processes.close_descriptor(parent, 7).unwrap();
+        assert_eq!(
+            processes.open_file(parent, FileBackend::Rwfs, 2, true, false),
+            Ok(7)
+        );
+    }
+
+    #[test]
+    fn cwd_starts_at_root_is_inherited_by_spawn_and_validates_paths() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        assert_eq!(processes.cwd(parent), Some(b"/".as_slice()));
+
+        processes.set_cwd(parent, b"/home/rustix").unwrap();
+        let child = processes.spawn(parent).unwrap();
+        assert_eq!(processes.cwd(child), Some(b"/home/rustix".as_slice()));
+
+        // Child and parent cwds diverge independently after spawn.
+        processes.set_cwd(child, b"/tmp").unwrap();
+        assert_eq!(processes.cwd(parent), Some(b"/home/rustix".as_slice()));
+        assert_eq!(processes.cwd(child), Some(b"/tmp".as_slice()));
+
+        for invalid in [
+            b"".as_slice(),
+            b"relative".as_slice(),
+            b"/a//b".as_slice(),
+            b"/a/./b".as_slice(),
+            b"/a/../b".as_slice(),
+            b"/a/".as_slice(),
+            b"/a\0b".as_slice(),
+        ] {
+            assert_eq!(
+                processes.set_cwd(parent, invalid),
+                Err(ProcessTableError::InvalidCwdPath),
+                "path {invalid:?} must be rejected"
+            );
+        }
+        let too_long = [b'a'; MAX_PROCESS_CWD_BYTES + 1];
+        assert_eq!(
+            processes.set_cwd(parent, &too_long),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+        // Rejected updates leave the previous cwd intact.
+        assert_eq!(processes.cwd(parent), Some(b"/home/rustix".as_slice()));
+        assert_eq!(processes.cwd(ProcessId(u64::MAX)), None);
+    }
+
+    #[test]
+    fn normalize_cwd_resolves_relative_absolute_and_dotdot() {
+        use super::normalize_cwd;
+        let cases: [(&[u8], &[u8], &[u8]); 8] = [
+            (b"/", b"home", b"/home"),
+            (b"/home/rustix", b"docs", b"/home/rustix/docs"),
+            (b"/home/rustix", b"../etc", b"/home/etc"),
+            (b"/home/rustix", b"../../etc", b"/etc"),
+            (b"/home", b"../../../etc", b"/etc"),
+            (b"/home", b"/var/log", b"/var/log"),
+            (b"/home", b"./x//y/", b"/home/x/y"),
+            (b"/", b"..", b"/"),
+        ];
+        for (cwd, path, expected) in cases {
+            let (buffer, len) = normalize_cwd(cwd, path).unwrap();
+            assert_eq!(
+                &buffer[..len],
+                expected,
+                "cwd={cwd:?} path={path:?} must normalize to {expected:?}"
+            );
+        }
+        assert_eq!(
+            normalize_cwd(b"relative", b"x"),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+        assert_eq!(
+            normalize_cwd(b"/", b""),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+        assert_eq!(
+            normalize_cwd(b"/", b"a\0b"),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+        // A component fits only with its leading slash inside the cap.
+        let fits = [b'a'; MAX_PROCESS_CWD_BYTES - 1];
+        assert!(normalize_cwd(b"/", &fits).is_ok());
+        let long = [b'a'; MAX_PROCESS_CWD_BYTES];
+        assert_eq!(
+            normalize_cwd(b"/", &long),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+        let mut too_long = [b'a'; MAX_PROCESS_CWD_BYTES];
+        too_long[MAX_PROCESS_CWD_BYTES - 1] = b'/';
+        assert_eq!(
+            normalize_cwd(b"/x", &too_long),
+            Err(ProcessTableError::InvalidCwdPath)
+        );
+    }
+
+    #[test]
+    fn initial_stack_layout_places_strings_then_aligned_header() {
+        use super::{layout_initial_stack, MAX_INITIAL_ARGS};
+        use crate::syscall::SyscallError;
+
+        let base = 0x7000_0000u64;
+        let top = base + 2 * crate::paging::PAGE_SIZE;
+        let layout = layout_initial_stack(
+            base,
+            top,
+            &[b"rustix-hello".as_slice(), b"from-path".as_slice()],
+            &[b"HELLO_FS=1".as_slice()],
+        )
+        .unwrap();
+        assert_eq!(layout.argc, 2);
+        assert_eq!(layout.envc, 1);
+        assert_eq!(layout.rsp % 16, 0);
+        // Strings pack downward from the top: argv[0] highest, then
+        // argv[1], then env[0] lowest, with the header below them.
+        let expected_argv0 = top - (b"rustix-hello".len() as u64 + 1);
+        let expected_argv1 = expected_argv0 - (b"from-path".len() as u64 + 1);
+        let expected_env = expected_argv1 - (b"HELLO_FS=1".len() as u64 + 1);
+        assert_eq!(layout.argv_ptrs[0], expected_argv0);
+        assert_eq!(layout.argv_ptrs[1], expected_argv1);
+        assert_eq!(layout.env_ptrs[0], expected_env);
+        // Header is [argc][argv0][argv1][NULL][env0][NULL][NULL] = 7 words.
+        assert_eq!(layout.rsp, (expected_env - 7 * 8) & !15);
+        assert!(layout.rsp >= base);
+
+        // Empty inputs still yield the four-word header.
+        let empty = layout_initial_stack(base, top, &[], &[]).unwrap();
+        assert_eq!(empty.rsp, top - 32);
+
+        // One-page stack cannot hold the max-size layout.
+        static BIG: [u8; 255] = [b'x'; 255];
+        let many: [&[u8]; MAX_INITIAL_ARGS] = core::array::from_fn(|_| &BIG[..]);
+        assert_eq!(
+            layout_initial_stack(base, base + crate::paging::PAGE_SIZE, &many, &many),
+            Err(SyscallError::TooBig)
+        );
+        // Too many entries and embedded NULs are rejected distinctly.
+        let too_many: [&[u8]; MAX_INITIAL_ARGS + 1] = core::array::from_fn(|_| b"a".as_slice());
+        assert_eq!(
+            layout_initial_stack(base, top, &too_many, &[]),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            layout_initial_stack(base, top, &[b"a\0b".as_slice()], &[]),
+            Err(SyscallError::InvalidArgument)
         );
     }
 

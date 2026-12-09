@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/crabshell", "crates/rustix-user"]
+members = [
+    "crates/crabshell",
+    "crates/rustix-user",
+    "crates/librustix",
+    "crates/rustix-hello",
+]
 resolver = "3"
 
 [package]
@@ -37,6 +42,9 @@ probe-user-page-fault = ["probe-user-process"]
 probe-user-general-protection = ["probe-user-process"]
 probe-user-divide-error = ["probe-user-process"]
 probe-user-invalid-syscall-return = ["probe-user-process"]
+# Init payload variant that reads a line from descriptor 0; only the
+# interactive fd0-smoke workflow enables this (it supplies the input).
+probe-fd0-input = ["boot-userspace"]
 probe-active-mapping = []
 probe-kernel-threads = []
 # Include full CPU register dumps in the fatal exception path. Off by default:

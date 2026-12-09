@@ -5146,9 +5146,11 @@ mod tests {
             .unwrap();
         assert_eq!(stack_region.start(), stack_base);
         assert_eq!(stack_region.length(), 2 * PAGE_SIZE);
+        // Initial SP points at the empty argv/env header (four zero words:
+        // argc, argv NULL, envp NULL, auxv NULL) below the stack top.
         assert_eq!(
             program.user_frame.into_raw().stack_pointer,
-            stack_base + 2 * PAGE_SIZE
+            stack_base + 2 * PAGE_SIZE - 32
         );
         let mut stack_bytes = [0xff; PAGE_SIZE as usize];
         for offset in [0, PAGE_SIZE] {

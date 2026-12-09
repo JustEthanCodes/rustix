@@ -88,6 +88,14 @@ storage-boot-smoke:
 process-smoke:
     python3 scripts/boot.py process-smoke
 
+# Verify ABI v1.2 open/write and spawn-by-path launch from persistent RWFS across two boots.
+sdk-fs-smoke:
+    python3 scripts/boot.py sdk-fs-smoke
+
+# Verify descriptor 0 terminal-input reads from a Ring 3 process over the serial socket.
+fd0-smoke:
+    python3 scripts/boot.py fd0-smoke
+
 # Inject a normal-boot userspace launch failure and verify report + shell fallback in QEMU.
 userspace-failure-smoke:
     python3 scripts/boot.py userspace-failure-smoke
@@ -112,12 +120,20 @@ fault-smoke:
 run: image
     python3 scripts/boot.py run
 
+# Build the standalone librustix sample application outside the kernel build.
+# RUSTFLAGS overrides the kernel-only root cargo config; LTO is disabled
+# because the prebuilt alloc bitcode carries a different code model than the
+# small-model Ring 3 link (the kernel payload build links without LTO too).
+sdk-build:
+    RUSTFLAGS="-Ccode-model=small -Crelocation-model=static -Ctarget-feature=-avx,-avx2,-avx512f -Clink-arg=-T{{justfile_directory()}}/crates/rustix-hello/linker.ld -Clink-arg=--build-id=none -Clink-arg=--strip-debug" cargo build --locked --release --target {{kernel_target}} -p rustix-hello --config 'profile.release.lto=false'
+    @ls -l target/{{kernel_target}}/release/rustix-hello
+
 # Run host-side unit tests for architecture-independent kernel and shell code.
 test:
     cargo test --locked --workspace --lib
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
-verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
+verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
 
 # Run fmt/tests/checks, then every QEMU smoke concurrently; each smoke builds in an isolated target dir.
 verify-parallel: fmt test check

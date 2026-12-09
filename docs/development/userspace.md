@@ -5,6 +5,8 @@ This guide describes the current, deliberately small userspace path. Rustix can 
 ## Components and ownership
 
 - `crates/rustix-user` is an `x86_64`-only `no_std` library. It provides typed syscall wrappers, the ABI version constant, process entry support, bounded console output and formatting helpers, panic reporting, and an optional allocator backed by Rustix anonymous mappings.
+- `crates/librustix` is the Milestone 6 SDK crate: a separate `no_std` workspace crate, independent of kernel internals, that builds on `rustix-user` and exposes the documented application-facing surface (checked `run_app` entry, stdout/stderr formatting macros, exit/spawn/exec/wait, panic reporting, and the allocator re-export). It exposes only services implemented today; see the crate documentation for the startup contract and its explicit non-goals.
+- `crates/rustix-hello` is the standalone SDK sample application. It depends only on `librustix` and is the reproducible outside-the-kernel build example (see below).
 - `crates/rustix-init/src/main.rs` contains the bundled init and the diagnostic child/fault variants built from the same source.
 - `build.rs` builds the runtime and static user ELF payloads for `x86_64-unknown-none`, then embeds the normal init image into the kernel build. These payloads are build artifacts under Cargo's output directory; they are not separate installable programs.
 - `src/elf.rs` validates and loads the supported static ELF64 format, and `src/process.rs` prepares a private process root, image, guard page, and initial stack. The syscall dispatcher and ABI contract are documented in [Process runtime and syscall ABI](../architecture/syscall-abi.md).
@@ -19,9 +21,10 @@ The implemented ABI reports version `0x0001_0001` with syscall 0. Its current bo
 - `exit` and child `wait` with optional status copy-out;
 - process-local console descriptor `close` and `dup`;
 - zeroed read/write, non-executable anonymous mappings (`mmap` and bounded multi-page `mmap_region`) and exact unmapping;
-- `spawn` from a user-provided static ELF image and non-returning `exec` replacement.
+- `spawn` from a user-provided static ELF image and non-returning `exec` replacement;
+- ABI v1.2 filesystem calls on the default RWFS root: `open` (create/truncate), `read`, file `write`, and launch by path (`spawn_path`/`exec_path`), returning `-ENOTSUP` when no persistent volume is mounted; descriptor 0 reads serial terminal input nonblocking.
 
-The ABI guide is the source of truth for register arguments, stable negative error values, limits, pointer rules, and edge-case behavior. Do not infer support from a wrapper or constant alone: consult the call's implementation and tests. In particular, there is no `read`, `open`, filesystem access, command execution service, signal model, or general file-object interface yet.
+The ABI guide is the source of truth for register arguments, stable negative error values, limits, pointer rules, and edge-case behavior. Do not infer support from a wrapper or constant alone: consult the call's implementation and tests. In particular, there is still no command execution service or signal model yet. The ABI v1.2 filesystem calls (`open`, `read`, `spawn_path`, `exec_path`) are implemented against the default RWFS root (see [Process runtime and syscall ABI](../architecture/syscall-abi.md), `just sdk-fs-smoke`, and `just fd0-smoke`); without a mounted volume the file calls return `-ENOTSUP`, and descriptor 0 reads return currently queued serial bytes (`0` if none). Persistent RWFS is the default root filesystem for ordinary paths; volatile `RamFs` remains only as an optional explicit backend through the planned shell `ramfs` command (and a clearly labelled no-volume fallback), so new applications must not assume RamFs semantics — 1 KiB file cap, loss on reboot — for default paths. Prefer the `librustix` SDK surface over raw `rustix-user` calls in new applications: it checks the ABI version at entry and maps errors to its own `Error` type, and it will grow file/process APIs only as the kernel implements them.
 
 The runtime's supported execution model is constrained:
 
@@ -34,13 +37,27 @@ The runtime's supported execution model is constrained:
 
 These constraints are not general-purpose userspace guarantees, a POSIX environment, or a complete security boundary. See [Security policy](../security.md) for the trust and isolation limits.
 
+## Standalone SDK applications
+
+The supported standalone build is the `rustix-hello` sample, driven by `just sdk-build` (mirrored by `make sdk-build`) from the repository root:
+
+```sh
+RUSTFLAGS="-Ccode-model=small -Crelocation-model=static -Ctarget-feature=-avx,-avx2,-avx512f -Clink-arg=-T$PWD/crates/rustix-hello/linker.ld -Clink-arg=--build-id=none -Clink-arg=--strip-debug" \
+  cargo build --locked --release --target x86_64-unknown-none -p rustix-hello \
+  --config 'profile.release.lto=false'
+```
+
+The artifact is `target/x86_64-unknown-none/release/rustix-hello`: a static, non-interpreted ELF64 executable with entry `_start`. Two parts of that command need explanation. `RUSTFLAGS` is set explicitly because the repository-root `.cargo/config.toml` carries kernel-only flags (kernel code model, kernel linker script) that must not apply to Ring 3 images; the environment value replaces the configured rustflags for this build. LTO is disabled because the workspace release profile enables it for the kernel, but the prebuilt `alloc` bitcode carries the kernel code model and cannot merge with a small-model user link; the kernel payload build links without LTO for the same reason. Applications outside this repository should copy the flags and `crates/rustix-hello/linker.ld` into their own project rather than inheriting this repository's root cargo config.
+
+QEMU validation exercises the same sample source through the implemented launch path: the kernel build script compiles the `rustix-hello` source against the `librustix` rlib, init spawns that payload from memory, and `just process-smoke` checks the sample's serial markers and its exit status 24. The cargo-built artifact above is verified buildable with the documented ELF shape; it is not itself copied into the QEMU image, and launching applications from a filesystem path remains future ABI v1.2 work.
+
 ## Runtime conventions
 
 Prefer the typed API in `rustix-user` over raw inline assembly. The ABI returns nonnegative success values and negative error numbers in `RAX`; wrappers expose the result through their Rust return types. A successful write may consume fewer bytes than requested, so output code that needs complete delivery must retry the unwritten suffix and handle a no-progress/error result. Do not assume console output is input, or that descriptor 0 is currently readable.
 
 The optional `UserAllocator` obtains pages from the anonymous mapping syscalls and subdivides them into bounded size classes. It is opt-in: programs that use `alloc`-based collections must provide this allocator (or another supported allocator) and must respect its size/alignment limits. Mapped allocator pages are retained until process teardown; there is no per-allocation page return. Allocation failure must be handled within the program's available policy; the kernel process boundary does not make infallible allocation safe.
 
-`run_main` is the runtime's process-entry helper. Panic reporting is best effort because the process may be unable to write, and a panic is not a recoverable process-control mechanism. Applications should check ABI discovery and syscall results explicitly and use `exit` with a deliberate status.
+`run_main` is the runtime's process-entry helper. SDK applications should define `_start` as a naked stub that captures the untouched entry `rsp` into `rdi` and calls a Rust entry function (see `crates/rustix-hello/src/main.rs` and the `librustix` crate docs), then use `run_app_with_args` to receive the kernel argv/environment layout; a plain Rust `_start` body has already moved `rsp` in its prologue and cannot locate that layout. Panic reporting is best effort because the process may be unable to write, and a panic is not a recoverable process-control mechanism. Applications should check ABI discovery and syscall results explicitly and use `exit` with a deliberate status.
 
 ## Build and validation workflow
 
@@ -59,7 +76,7 @@ just verify
 
 `just build` compiles the kernel and the build script's bundled payloads. `just smoke` exercises ordinary boot. `just process-smoke` uses a diagnostic process image to test syscall behavior, spawn/wait/exec, bounded capacity, and teardown. `just user-fault-smoke` validates selected user-fault termination paths. `just verify` runs the repository's full prescribed suite; consult the [testing guide](testing.md) for the exact checks and their limitations.
 
-There is not yet a supported standalone application packaging/install command. To add a user-program experiment, first extend the existing payload build path deliberately, document its ELF and embedding contract, and add host tests for parsing/rollback plus a QEMU lifecycle check. Avoid changing `build.rs` payload variants as if they were a stable third-party application interface. Keep diagnostic fault payloads isolated to opt-in features and ensure the normal build still embeds the intended init.
+There is a supported standalone *build* command (`just sdk-build`, above), but no packaging or installation format yet: applications are not placed on a filesystem image, and launch is still by embedded image through the bundled init. To add a user-program experiment, extend the existing payload build path deliberately, document its ELF and embedding contract, and add host tests for parsing/rollback plus a QEMU lifecycle check. Avoid changing `build.rs` payload variants as if they were a stable third-party application interface. Keep diagnostic fault payloads isolated to opt-in features and ensure the normal build still embeds the intended init.
 
 ## Extending the ABI safely
 

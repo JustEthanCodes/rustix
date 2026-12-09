@@ -1,0 +1,13 @@
+[package]
+name = "librustix"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix SDK: application-facing no_std runtime built on the versioned syscall ABI"
+
+[dependencies]
+rustix-user = { path = "../rustix-user" }
+
+[lib]
+path = "src/lib.rs"

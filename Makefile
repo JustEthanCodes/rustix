@@ -5,10 +5,10 @@ PYTHON ?= python3
 KERNEL_TARGET ?= x86_64-unknown-none
 
 .PHONY: help fmt test check clippy build debug-build debug-image debug-run image smoke uefi-smoke \
-	active-map-smoke frame-smoke process-smoke user-fault-smoke thread-smoke \
+	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke user-fault-smoke thread-smoke \
 	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
 	storage-smoke storage-write-smoke storage-rwfs-smoke storage-boot-smoke \
-	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke
+	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build
 
 help:
 	@printf '%s\n' \
@@ -21,7 +21,8 @@ help:
 		'  smoke               Run the BIOS boot smoke test' \
 		'  uefi-smoke          Run the OVMF boot smoke test' \
 		'  verify              Run the full verification sequence (mirrors `just verify`)' \
-		'  verify-parallel     Run every QEMU smoke concurrently'
+		'  verify-parallel     Run every QEMU smoke concurrently' \
+		'  sdk-build           Build the standalone librustix sample app'
 
 fmt:
 	$(CARGO) fmt --all -- --check
@@ -65,6 +66,12 @@ frame-smoke:
 process-smoke:
 	$(PYTHON) scripts/boot.py process-smoke
 
+sdk-fs-smoke:
+	$(PYTHON) scripts/boot.py sdk-fs-smoke
+
+fd0-smoke:
+	$(PYTHON) scripts/boot.py fd0-smoke
+
 user-fault-smoke:
 	$(PYTHON) scripts/boot.py user-fault-smoke
 
@@ -107,6 +114,13 @@ acpi-reboot-smoke:
 run: image
 	$(PYTHON) scripts/boot.py run
 
+# Build the standalone librustix sample application outside the kernel build.
+# Mirrors `just sdk-build`: RUSTFLAGS overrides the kernel-only root cargo
+# config, and LTO is disabled for the small-model Ring 3 link.
+sdk-build:
+	RUSTFLAGS="-Ccode-model=small -Crelocation-model=static -Ctarget-feature=-avx,-avx2,-avx512f -Clink-arg=-T$(CURDIR)/crates/rustix-hello/linker.ld -Clink-arg=--build-id=none -Clink-arg=--strip-debug" $(CARGO) build --locked --release --target $(KERNEL_TARGET) -p rustix-hello --config 'profile.release.lto=false'
+	@ls -l target/$(KERNEL_TARGET)/release/rustix-hello
+
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
 # Mirrors `just verify` exactly (fmt, test, check, then the 13 QEMU smokes).
 verify:
@@ -122,6 +136,8 @@ verify:
 	$(MAKE) input-smoke
 	$(MAKE) fault-smoke
 	$(MAKE) process-smoke
+	$(MAKE) sdk-fs-smoke
+	$(MAKE) fd0-smoke
 	$(MAKE) userspace-failure-smoke
 	$(MAKE) user-fault-smoke
 	$(MAKE) acpi-shutdown-smoke

@@ -1324,7 +1324,7 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
             (
                 ("pfs write reboot-note.txt persistent-through-cold-restart", "persistent file created: reboot-note.txt"),
                 ("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),
-                ("pfs status", "persistent RWFS: mounted, generation 2, writable"),
+                ("pfs status", "persistent RWFS: mounted, generation"),
             ),
             timeout,
         )
@@ -1335,10 +1335,28 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
             (("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),),
             timeout,
         )
-        if "persistent RWFS mounted: generation 1, writable" not in first_boot:
-            raise BuildError("the first normal boot did not mount the freshly provisioned generation")
-        if "persistent RWFS mounted: generation 2, writable" not in second_boot:
-            raise BuildError("normal boot did not remount the shell-written RWFS generation")
+
+        def mounted_generation(output: str) -> int | None:
+            marker = "persistent RWFS mounted: generation "
+            start = output.find(marker)
+            if start < 0:
+                return None
+            digits = ""
+            for char in output[start + len(marker):]:
+                if not char.isdigit():
+                    break
+                digits += char
+            return int(digits) if digits else None
+
+        # Exact generation numbers are no longer asserted: the init
+        # filesystem round also commits to this volume during normal boot
+        # now, so generations advance by more than the shell's own writes.
+        first_generation = mounted_generation(first_boot)
+        second_generation = mounted_generation(second_boot)
+        if first_generation is None or second_generation is None:
+            raise BuildError("normal boots did not report a mounted RWFS generation")
+        if second_generation <= first_generation:
+            raise BuildError("normal boot did not remount a newer RWFS generation after the shell write")
         print("Normal Crabshell pfs write/read survived a cold QEMU process restart and RWFS remount.")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
@@ -1418,6 +1436,10 @@ def process_smoke_workflow(timeout: int) -> None:
             "rustix-exec: failed exec left original image usable",
             "rustix-exec: replacement image entered ring 3 with zeroed stack",
             "rustix-init: exec replacement and old-image reclamation verified",
+            "rustix-hello: standalone SDK application entered ring 3",
+            "rustix-hello: SDK print, allocator, and ABI checks passed",
+            "rustix-init: standalone SDK sample spawned, waited, and reaped",
+            "rustix-init: SDK filesystem launch skipped (no persistent volume)",
             "init process exited with status 42 and was reaped by kernel wait",
             "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
         )
@@ -1437,11 +1459,11 @@ def process_smoke_workflow(timeout: int) -> None:
             )
         reclaimed_marker = "spawned process root reclaimed after wait: pid="
         # Three init children + five spawner rounds + the spawner itself + the
-        # exec tester; the orphan is reaped by the kernel supervisor after the
-        # runtime drains, not through a user wait.
-        if output.count(reclaimed_marker) != 10:
+        # exec tester + the standalone SDK sample; the orphan is reaped by the
+        # kernel supervisor after the runtime drains, not through a user wait.
+        if output.count(reclaimed_marker) != 11:
             raise BuildError(
-                "QEMU did not reclaim all ten waited child roots as their waits succeeded"
+                "QEMU did not reclaim all eleven waited child roots as their waits succeeded"
                 + f"\nSerial output:\n{output}"
             )
         print("QEMU Ring 3 init spawn-capacity, nested spawn, slot reuse, exec, wait/reap, and root reclamation passed.")
@@ -1463,6 +1485,185 @@ def process_smoke_workflow(timeout: int) -> None:
             f"process-root workflow failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after the Ring 3 init test.")
+
+
+def sdk_fs_smoke_workflow(timeout: int) -> None:
+    """ABI v1.2 filesystem launch: init writes the SDK sample to RWFS with
+    open/write and spawns it by path on the first boot; a second boot against
+    the same volume spawns the persisted file directly."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-sdk-fs-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+
+        # Normal-boot qemu-storage build (the compile_error! guard forbids
+        # combining it with probe-user-process); init failure still fails the
+        # boot via the missing markers and the normal-boot success line.
+        build_kernel(("qemu-storage",))
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            (
+                "rustix-init: SDK sample written to persistent storage via open/write",
+                "rustix-hello: argv1=from-path",
+                "rustix-hello: env HELLO_FS=1",
+                "rustix-init: SDK sample spawned by path with argv from persistent storage",
+                "rustix-init: SDK sample launched by executable search",
+                "rustix-hello: argv1=via-exec",
+                "rustix-init: SDK sample exec-by-path replacement verified",
+                "rustix-init: chdir/getcwd and relative open verified",
+                "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
+                "normal-boot userspace passed: init ran, exited, and was reaped before the shell",
+            ),
+            device_arguments,
+        )
+        uefi_smoke_test(
+            timeout,
+            (
+                "rustix-init: SDK sample spawned by path from existing persistent file",
+                "rustix-hello: argv1=from-path",
+                "rustix-init: SDK sample launched by executable search",
+                "rustix-init: SDK sample exec-by-path replacement verified",
+                "rustix-init: chdir/getcwd and relative open verified",
+                "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
+                "normal-boot userspace passed: init ran, exited, and was reaped before the shell",
+            ),
+            device_arguments,
+        )
+        print("QEMU SDK filesystem launch (open/write, spawn by path, cold-restart persistence) passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"SDK filesystem-launch workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"SDK filesystem-launch workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the SDK filesystem-launch test.")
+
+
+def fd0_smoke_workflow(timeout: int) -> None:
+    """Descriptor 0 terminal input: the probe-fd0-input init variant reads
+    one line from fd0 and echoes it; this workflow supplies the line over
+    the serial socket once init announces it is reading."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    try:
+        build_kernel(("probe-fd0-input",))
+        build_image()
+        qemu = require_tool("qemu-system-x86_64")
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        command = [
+            qemu,
+            "-machine",
+            "q35",
+            "-m",
+            "256M",
+            "-cdrom",
+            str(ISO_PATH),
+            "-boot",
+            "d",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-chardev",
+            f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
+            "-serial",
+            "chardev:serial0",
+            "-no-reboot",
+            "-no-shutdown",
+        ]
+        process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        connection: socket.socket | None = None
+        output = bytearray()
+        try:
+            deadline = time.monotonic() + timeout
+            while connection is None:
+                if process.poll() is not None:
+                    raise BuildError(f"QEMU exited early with status {process.returncode}")
+                try:
+                    connection = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise BuildError("timed out connecting to the QEMU serial socket")
+                    time.sleep(0.05)
+            connection.settimeout(0.1)
+
+            def wait_for(marker: str) -> None:
+                encoded = marker.encode("latin-1")
+                while encoded not in output:
+                    if process.poll() is not None:
+                        raise BuildError(
+                            f"QEMU exited while waiting for {marker!r} ({process.returncode}):\n"
+                            + output.decode("latin-1")
+                        )
+                    if time.monotonic() >= deadline:
+                        raise BuildError(
+                            f"timed out waiting for {marker!r}:\n" + output.decode("latin-1")
+                        )
+                    try:
+                        chunk = connection.recv(4096)
+                    except TimeoutError:
+                        continue
+                    if chunk:
+                        output.extend(chunk)
+
+            wait_for("rustix-init: reading terminal input on descriptor 0")
+            connection.sendall(b"hello-fd0\r")
+            wait_for("rustix-init: fd0 read: hello-fd0")
+            wait_for("normal-boot userspace passed: init ran, exited, and was reaped before the shell")
+            wait_for("root@rustix:/home/rustix# ")
+            print("QEMU descriptor-0 terminal input read passed.")
+        finally:
+            if connection is not None:
+                connection.close()
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=3)
+            serial_log = TARGET_DIR / "rustix-fd0-serial.log"
+            serial_log.write_bytes(bytes(output))
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"descriptor-0 workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"descriptor-0 workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the descriptor-0 test.")
 
 
 def userspace_failure_smoke_workflow(timeout: int) -> None:
@@ -1677,6 +1878,8 @@ VERIFY_PARALLEL_JOBS = (
     "input-smoke",
     "fault-smoke",
     "process-smoke",
+    "sdk-fs-smoke",
+    "fd0-smoke",
     "userspace-failure-smoke",
     "user-fault-smoke",
     "acpi-shutdown-smoke",
@@ -1933,6 +2136,14 @@ def main() -> int:
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
     process_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    sdk_fs_smoke = subparsers.add_parser(
+        "sdk-fs-smoke", help="verify ABI v1.2 open/write/spawn-by-path launch from persistent RWFS"
+    )
+    sdk_fs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    fd0_smoke = subparsers.add_parser(
+        "fd0-smoke", help="verify descriptor 0 terminal-input reads from a Ring 3 process"
+    )
+    fd0_smoke.add_argument("--timeout", type=int, default=30, help="QEMU time limit in seconds")
     userspace_failure_smoke = subparsers.add_parser(
         "userspace-failure-smoke",
         help="inject a normal-boot userspace launch failure and verify the shell fallback",
@@ -2009,6 +2220,14 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             process_smoke_workflow(args.timeout)
+        elif args.command == "sdk-fs-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            sdk_fs_smoke_workflow(args.timeout)
+        elif args.command == "fd0-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            fd0_smoke_workflow(args.timeout)
         elif args.command == "userspace-failure-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

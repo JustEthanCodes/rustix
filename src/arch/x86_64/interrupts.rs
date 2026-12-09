@@ -787,7 +787,16 @@ fn fallback_syscall_result(
             | SyscallRequest::MmapRegion { .. }
             | SyscallRequest::MunmapRegion { .. }
             | SyscallRequest::Close { .. }
-            | SyscallRequest::Duplicate { .. },
+            | SyscallRequest::Duplicate { .. }
+            | SyscallRequest::Open { .. }
+            | SyscallRequest::Read { .. }
+            | SyscallRequest::SpawnPath { .. }
+            | SyscallRequest::ExecPath { .. }
+            | SyscallRequest::Chdir { .. }
+            | SyscallRequest::Getcwd { .. }
+            | SyscallRequest::SpawnPathArgv { .. }
+            | SyscallRequest::ExecPathArgv { .. }
+            | SyscallRequest::Mkdir { .. },
         ) => SyscallError::NotSupported.return_value(),
         Err(error) => error.return_value(),
     }

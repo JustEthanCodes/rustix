@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_0001;
+pub const ABI_VERSION: u64 = 0x0001_0003;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -28,6 +28,26 @@ pub const SYS_MMAP_REGION: u64 = 8;
 pub const SYS_MUNMAP_REGION: u64 = 9;
 pub const SYS_SPAWN: u64 = 10;
 pub const SYS_EXEC: u64 = 11;
+pub const SYS_OPEN: u64 = 12;
+pub const SYS_READ: u64 = 13;
+pub const SYS_SPAWN_PATH: u64 = 14;
+pub const SYS_EXEC_PATH: u64 = 15;
+pub const SYS_CHDIR: u64 = 16;
+pub const SYS_GETCWD: u64 = 17;
+pub const SYS_SPAWN_PATH_ARGV: u64 = 18;
+pub const SYS_EXEC_PATH_ARGV: u64 = 19;
+pub const SYS_MKDIR: u64 = 20;
+/// Maximum argv/environment entries accepted by the argv launch syscalls.
+pub const MAX_INITIAL_ARGS: usize = 16;
+/// `open` flag: open for writing (default read-only).
+pub const OPEN_FLAG_WRITE: u64 = 1 << 0;
+/// `open` flag: create the file if missing.
+pub const OPEN_FLAG_CREATE: u64 = 1 << 1;
+/// `open` flag: truncate an existing file (requires `OPEN_FLAG_WRITE`).
+pub const OPEN_FLAG_TRUNCATE: u64 = 1 << 2;
+pub const OPEN_FLAGS_MASK: u64 = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE;
+/// Maximum path bytes (excluding NUL) accepted by the path syscalls.
+pub const MAX_PATH_BYTES: usize = 255;
 pub const USER_PAGE_SIZE: usize = 4096;
 pub const MAX_MAPPED_REGION_SIZE: usize = 1024 * 1024;
 pub const MAX_SPAWN_IMAGE_SIZE: usize = 1024 * 1024;
@@ -36,6 +56,9 @@ pub const MAX_INITIAL_STACK_PAGES: usize = 16;
 /// [`SyscallError::ArgumentListTooLong`] before any byte is written.
 /// [`write_all`] chunks down to this bound.
 pub const MAX_WRITE_BYTES: usize = 4096;
+/// Largest buffer a single v1 `SYS_READ` accepts; larger requests fail with
+/// [`SyscallError::ArgumentListTooLong`] before any byte is read.
+pub const MAX_READ_BYTES: usize = 4096;
 
 pub const STDOUT: u64 = 1;
 pub const STDERR: u64 = 2;
@@ -54,6 +77,12 @@ pub enum SyscallError {
     Overflow,
     NotSupported,
     TooManyOpenFiles,
+    NotFound,
+    IsDirectory,
+    PermissionDenied,
+    NoSpace,
+    NotDirectory,
+    AlreadyExists,
     ResultOutOfRange,
     Unknown(i64),
 }
@@ -120,6 +149,61 @@ pub fn close(file_descriptor: u64) -> Result<(), SyscallError> {
 /// Duplicate a descriptor into the lowest available descriptor slot.
 pub fn dup(file_descriptor: u64) -> Result<u64, SyscallError> {
     decode_result(syscall(SYS_DUP, [file_descriptor, 0, 0, 0, 0, 0]))
+}
+
+/// Open a file by NUL-terminated path (syscall 12, ABI v1.2).
+///
+/// Returns the new descriptor. `flags` combines `OPEN_FLAG_*` bits; invalid
+/// combinations are rejected before invoking the syscall. The kernel serves
+/// paths from the default persistent RWFS root and returns `-ENOTSUP` when
+/// no volume is mounted.
+pub fn open(path: &core::ffi::CStr, flags: u64) -> Result<u64, SyscallError> {
+    open_with(path.as_ptr() as u64, path.to_bytes().len(), flags, syscall)
+}
+
+fn open_with(
+    path_address: u64,
+    path_len: usize,
+    flags: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0
+        || path_len > MAX_PATH_BYTES
+        || flags & !OPEN_FLAGS_MASK != 0
+        || (flags & OPEN_FLAG_TRUNCATE != 0 && flags & OPEN_FLAG_WRITE == 0)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_OPEN, [path_address, flags, 0, 0, 0, 0]))
+}
+
+/// Read up to `buffer.len()` bytes from a descriptor (syscall 13, ABI v1.2).
+///
+/// A short read is valid; `0` means EOF for files. Buffers larger than
+/// `MAX_READ_BYTES` are rejected before invoking the syscall.
+pub fn read(file_descriptor: u64, buffer: &mut [u8]) -> Result<usize, SyscallError> {
+    read_with(
+        file_descriptor,
+        buffer.as_mut_ptr() as u64,
+        buffer.len(),
+        syscall,
+    )
+}
+
+fn read_with(
+    file_descriptor: u64,
+    buffer_address: u64,
+    length: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if length > MAX_READ_BYTES {
+        return Err(SyscallError::ArgumentListTooLong);
+    }
+    let result = decode_result(invoke(
+        SYS_READ,
+        [file_descriptor, buffer_address, length as u64, 0, 0, 0],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
 }
 
 /// Spawn a child process from a static ELF image with a bounded initial stack.
@@ -193,6 +277,297 @@ fn exec_with(
         Err(error) => Err(error),
         Ok(_) => Err(SyscallError::NotImplemented),
     }
+}
+
+/// Spawn a child from a static ELF file at a NUL-terminated path (syscall 14,
+/// ABI v1.2), resolved against the default RWFS root and the process cwd.
+pub fn spawn_path(path: &core::ffi::CStr, stack_pages: usize) -> Result<u64, SyscallError> {
+    spawn_path_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        stack_pages,
+        syscall,
+    )
+}
+
+fn spawn_path_with(
+    path_address: u64,
+    path_len: usize,
+    stack_pages: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    validate_path_launch(path_len, stack_pages)?;
+    decode_result(invoke(
+        SYS_SPAWN_PATH,
+        [path_address, stack_pages as u64, 0, 0, 0, 0],
+    ))
+}
+
+/// Replace the calling process's image with a static ELF file at a
+/// NUL-terminated path (syscall 15, ABI v1.2). Like [`exec`], success never
+/// returns; on failure the original image keeps running.
+pub fn exec_path(
+    path: &core::ffi::CStr,
+    stack_pages: usize,
+) -> Result<core::convert::Infallible, SyscallError> {
+    exec_path_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        stack_pages,
+        syscall,
+    )
+}
+
+fn exec_path_with(
+    path_address: u64,
+    path_len: usize,
+    stack_pages: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<core::convert::Infallible, SyscallError> {
+    validate_path_launch(path_len, stack_pages)?;
+    match decode_result(invoke(
+        SYS_EXEC_PATH,
+        [path_address, stack_pages as u64, 0, 0, 0, 0],
+    )) {
+        Err(error) => Err(error),
+        Ok(_) => Err(SyscallError::NotImplemented),
+    }
+}
+
+/// Change the process current directory (syscall 16).
+pub fn chdir(path: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match chdir_with(path.as_ptr() as u64, path.to_bytes().len(), syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn chdir_with(
+    path_address: u64,
+    path_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_CHDIR, [path_address, 0, 0, 0, 0, 0]))
+}
+
+/// Create one directory (syscall 20). The mode argument is reserved.
+pub fn mkdir(path: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match mkdir_with(path.as_ptr() as u64, path.to_bytes().len(), syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn mkdir_with(
+    path_address: u64,
+    path_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_MKDIR, [path_address, 0, 0, 0, 0, 0]))
+}
+
+/// Copy the process current directory plus NUL into `buffer` (syscall 17),
+/// returning its length excluding NUL.
+pub fn getcwd(buffer: &mut [u8]) -> Result<usize, SyscallError> {
+    getcwd_with(buffer.as_mut_ptr() as u64, buffer.len(), syscall)
+}
+
+fn getcwd_with(
+    buffer_address: u64,
+    capacity: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if capacity == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if capacity > MAX_PATH_BYTES + 1 {
+        return Err(SyscallError::ArgumentListTooLong);
+    }
+    let result = decode_result(invoke(
+        SYS_GETCWD,
+        [buffer_address, capacity as u64, 0, 0, 0, 0],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
+}
+
+/// Fill kernel-bound string buffers and a NULL-terminated pointer array for
+/// the argv launch syscalls. `ptrs` must have `MAX_INITIAL_ARGS + 1` slots.
+fn fill_string_array(
+    entries: &[&str],
+    storage: &mut [[u8; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS],
+    ptrs: &mut [*const u8; MAX_INITIAL_ARGS + 1],
+) -> Result<(), SyscallError> {
+    if entries.len() > MAX_INITIAL_ARGS {
+        return Err(SyscallError::ArgumentListTooLong);
+    }
+    for (index, entry) in entries.iter().enumerate() {
+        let bytes = entry.as_bytes();
+        if bytes.len() > MAX_PATH_BYTES || bytes.contains(&0) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        storage[index][..bytes.len()].copy_from_slice(bytes);
+        ptrs[index] = storage[index].as_ptr();
+    }
+    ptrs[entries.len()] = core::ptr::null();
+    Ok(())
+}
+
+/// String staging for argv launch calls. Statics (not stack buffers) because
+/// callers may have only one stack page; processes are single-threaded and
+/// the launch syscall is synchronous, so the buffers cannot be reentered.
+static mut ARGV_STORAGE: [[u8; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS] =
+    [[0; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS];
+static mut ENV_STORAGE: [[u8; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS] =
+    [[0; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS];
+
+/// Spawn a child from a file by path with an argv/environment initial stack
+/// (syscall 18). Strings are copied into bounded staging buffers for the call.
+pub fn spawn_path_argv(
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+) -> Result<u64, SyscallError> {
+    let mut argv_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    // SAFETY: Statics above are only touched here, synchronously, on this
+    // single-threaded process stack.
+    fill_string_array(
+        argv,
+        unsafe { &mut *core::ptr::addr_of_mut!(ARGV_STORAGE) },
+        &mut argv_ptrs,
+    )?;
+    let mut env_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    fill_string_array(
+        envp,
+        unsafe { &mut *core::ptr::addr_of_mut!(ENV_STORAGE) },
+        &mut env_ptrs,
+    )?;
+    spawn_path_argv_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        argv_ptrs.as_ptr() as u64,
+        env_ptrs.as_ptr() as u64,
+        stack_pages,
+        syscall,
+    )
+}
+
+fn spawn_path_argv_with(
+    path_address: u64,
+    path_len: usize,
+    argv_address: u64,
+    envp_address: u64,
+    stack_pages: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    validate_path_launch(path_len, stack_pages)?;
+    decode_result(invoke(
+        SYS_SPAWN_PATH_ARGV,
+        [
+            path_address,
+            stack_pages as u64,
+            0,
+            argv_address,
+            envp_address,
+            0,
+        ],
+    ))
+}
+
+/// Replace the calling process's image with a file by path with an
+/// argv/environment initial stack (syscall 19). Success never returns.
+pub fn exec_path_argv(
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+) -> Result<core::convert::Infallible, SyscallError> {
+    let mut argv_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    // SAFETY: See spawn_path_argv; statics are used synchronously.
+    fill_string_array(
+        argv,
+        unsafe { &mut *core::ptr::addr_of_mut!(ARGV_STORAGE) },
+        &mut argv_ptrs,
+    )?;
+    let mut env_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    fill_string_array(
+        envp,
+        unsafe { &mut *core::ptr::addr_of_mut!(ENV_STORAGE) },
+        &mut env_ptrs,
+    )?;
+    exec_path_argv_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        argv_ptrs.as_ptr() as u64,
+        env_ptrs.as_ptr() as u64,
+        stack_pages,
+        syscall,
+    )
+}
+
+fn exec_path_argv_with(
+    path_address: u64,
+    path_len: usize,
+    argv_address: u64,
+    envp_address: u64,
+    stack_pages: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<core::convert::Infallible, SyscallError> {
+    validate_path_launch(path_len, stack_pages)?;
+    match decode_result(invoke(
+        SYS_EXEC_PATH_ARGV,
+        [
+            path_address,
+            stack_pages as u64,
+            0,
+            argv_address,
+            envp_address,
+            0,
+        ],
+    )) {
+        Err(error) => Err(error),
+        Ok(_) => Err(SyscallError::NotImplemented),
+    }
+}
+
+/// Read the initial-stack argument layout documented in the ABI contract
+/// from the entry stack pointer captured at `_start` (before any call has
+/// pushed a return address): `(argc, argv_ptr, envp_ptr)` where `argv_ptr`
+/// points at the NULL-terminated pointer array and `envp_ptr` just past
+/// its NULL.
+///
+/// # Safety
+/// `entry_rsp` must be the stack pointer value observed as the very first
+/// action in `_start` (before any function call), pointing at the kernel
+/// layout `[argc][argv...][NULL][envp...][NULL][NULL]`. The returned
+/// pointers reference this process's own initial stack; the strings stay
+/// valid for the process lifetime unless the memory is reused.
+pub unsafe fn initial_stack_args_at(
+    entry_rsp: *const usize,
+) -> (usize, *const *const u8, *const *const u8) {
+    // SAFETY: Per the safety contract the kernel layout starts at entry_rsp.
+    unsafe {
+        let argc = entry_rsp.read();
+        let argv = entry_rsp.add(1) as *const *const u8;
+        let envp = argv.add(argc + 1);
+        (argc, argv, envp)
+    }
+}
+
+fn validate_path_launch(path_len: usize, stack_pages: usize) -> Result<(), SyscallError> {
+    if path_len == 0
+        || path_len > MAX_PATH_BYTES
+        || !(1..=MAX_INITIAL_STACK_PAGES).contains(&stack_pages)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    Ok(())
 }
 
 /// A single page returned by the anonymous mapping syscall.
@@ -598,6 +973,12 @@ fn decode_result(result: i64) -> Result<u64, SyscallError> {
         Some(10) => Err(SyscallError::Overflow),
         Some(11) => Err(SyscallError::NotSupported),
         Some(12) => Err(SyscallError::TooManyOpenFiles),
+        Some(13) => Err(SyscallError::NotFound),
+        Some(14) => Err(SyscallError::IsDirectory),
+        Some(15) => Err(SyscallError::PermissionDenied),
+        Some(16) => Err(SyscallError::NoSpace),
+        Some(17) => Err(SyscallError::NotDirectory),
+        Some(18) => Err(SyscallError::AlreadyExists),
         _ => Err(SyscallError::Unknown(result)),
     }
 }
@@ -685,10 +1066,15 @@ mod heap_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::fill_string_array;
     use super::{
-        decode_result, exec_with, spawn_with, write_all_with, write_fmt_with, SyscallError,
-        ABI_VERSION, MAX_INITIAL_STACK_PAGES, MAX_SPAWN_IMAGE_SIZE, MAX_WRITE_BYTES, SYS_EXEC,
-        SYS_SPAWN,
+        chdir_with, decode_result, exec_path_argv_with, exec_path_with, exec_with, getcwd_with,
+        mkdir_with, open_with, read_with, spawn_path_argv_with, spawn_path_with, spawn_with,
+        write_all_with, write_fmt_with, SyscallError, ABI_VERSION, MAX_INITIAL_ARGS,
+        MAX_INITIAL_STACK_PAGES, MAX_PATH_BYTES, MAX_READ_BYTES, MAX_SPAWN_IMAGE_SIZE,
+        MAX_WRITE_BYTES, OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE, OPEN_FLAG_WRITE, SYS_CHDIR,
+        SYS_EXEC, SYS_EXEC_PATH, SYS_EXEC_PATH_ARGV, SYS_GETCWD, SYS_MKDIR, SYS_OPEN, SYS_READ,
+        SYS_SPAWN, SYS_SPAWN_PATH, SYS_SPAWN_PATH_ARGV,
     };
 
     #[test]
@@ -699,7 +1085,13 @@ mod tests {
         assert_eq!(decode_result(-5), Err(SyscallError::NoChild));
         assert_eq!(decode_result(-11), Err(SyscallError::NotSupported));
         assert_eq!(decode_result(-12), Err(SyscallError::TooManyOpenFiles));
-        assert_eq!(decode_result(-13), Err(SyscallError::Unknown(-13)));
+        assert_eq!(decode_result(-13), Err(SyscallError::NotFound));
+        assert_eq!(decode_result(-14), Err(SyscallError::IsDirectory));
+        assert_eq!(decode_result(-15), Err(SyscallError::PermissionDenied));
+        assert_eq!(decode_result(-16), Err(SyscallError::NoSpace));
+        assert_eq!(decode_result(-17), Err(SyscallError::NotDirectory));
+        assert_eq!(decode_result(-18), Err(SyscallError::AlreadyExists));
+        assert_eq!(decode_result(-99), Err(SyscallError::Unknown(-99)));
         assert_eq!(
             decode_result(i64::MIN),
             Err(SyscallError::Unknown(i64::MIN))
@@ -829,6 +1221,162 @@ mod tests {
             });
             assert_eq!(result, Err(expected));
         }
+    }
+
+    #[test]
+    fn open_encodes_path_and_flags_and_rejects_invalid_combinations() {
+        let flags = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE;
+        let result = open_with(0x4000, 5, flags, |number, arguments| {
+            assert_eq!(number, SYS_OPEN);
+            assert_eq!(arguments, [0x4000, flags, 0, 0, 0, 0]);
+            3
+        });
+        assert_eq!(result, Ok(3));
+        for (path_len, flags) in [
+            (0, 0),
+            (MAX_PATH_BYTES + 1, 0),
+            (1, OPEN_FLAG_TRUNCATE),
+            (1, OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE),
+            (1, 1 << 3),
+        ] {
+            let result = open_with(0x4000, path_len, flags, |_, _| {
+                panic!("invalid open arguments must not invoke the syscall")
+            });
+            assert_eq!(result, Err(SyscallError::InvalidArgument));
+        }
+        assert_eq!(
+            open_with(0x4000, 1, 0, |_, _| -13),
+            Err(SyscallError::NotFound)
+        );
+    }
+
+    #[test]
+    fn read_encodes_arguments_and_rejects_oversized_buffers() {
+        let result = read_with(3, 0x4000, MAX_READ_BYTES, |number, arguments| {
+            assert_eq!(number, SYS_READ);
+            assert_eq!(arguments, [3, 0x4000, MAX_READ_BYTES as u64, 0, 0, 0]);
+            7
+        });
+        assert_eq!(result, Ok(7));
+        let result = read_with(3, 0x4000, MAX_READ_BYTES + 1, |_, _| {
+            panic!("oversized read must not invoke the syscall")
+        });
+        assert_eq!(result, Err(SyscallError::ArgumentListTooLong));
+        assert_eq!(
+            read_with(9, 0x4000, 1, |_, _| -2),
+            Err(SyscallError::BadFileDescriptor)
+        );
+    }
+
+    #[test]
+    fn path_launch_encodes_and_validates_path_and_stack() {
+        let result = spawn_path_with(0x4000, 4, 2, |number, arguments| {
+            assert_eq!(number, SYS_SPAWN_PATH);
+            assert_eq!(arguments, [0x4000, 2, 0, 0, 0, 0]);
+            9
+        });
+        assert_eq!(result, Ok(9));
+        let result = exec_path_with(0x4000, 4, 2, |number, arguments| {
+            assert_eq!(number, SYS_EXEC_PATH);
+            assert_eq!(arguments, [0x4000, 2, 0, 0, 0, 0]);
+            -14
+        });
+        assert_eq!(result, Err(SyscallError::IsDirectory));
+        // A nonnegative exec_path result would be a kernel contract violation.
+        assert_eq!(
+            exec_path_with(0x4000, 4, 2, |_, _| 0),
+            Err(SyscallError::NotImplemented)
+        );
+        for (path_len, stack_pages) in [
+            (0, 1),
+            (MAX_PATH_BYTES + 1, 1),
+            (1, 0),
+            (1, MAX_INITIAL_STACK_PAGES + 1),
+        ] {
+            let spawn_result = spawn_path_with(0x4000, path_len, stack_pages, |_, _| {
+                panic!("invalid spawn_path arguments must not invoke the syscall")
+            });
+            assert_eq!(spawn_result, Err(SyscallError::InvalidArgument));
+            let exec_result = exec_path_with(0x4000, path_len, stack_pages, |_, _| {
+                panic!("invalid exec_path arguments must not invoke the syscall")
+            });
+            assert_eq!(exec_result, Err(SyscallError::InvalidArgument));
+        }
+    }
+
+    #[test]
+    fn chdir_mkdir_and_getcwd_encode_and_validate() {
+        assert_eq!(
+            chdir_with(0x4000, 5, |number, arguments| {
+                assert_eq!(number, SYS_CHDIR);
+                assert_eq!(arguments, [0x4000, 0, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            chdir_with(0x4000, 0, |_, _| panic!("empty chdir must not invoke")),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            mkdir_with(0x4000, 5, |number, arguments| {
+                assert_eq!(number, SYS_MKDIR);
+                assert_eq!(arguments, [0x4000, 0, 0, 0, 0, 0]);
+                -18
+            }),
+            Err(SyscallError::AlreadyExists)
+        );
+        assert_eq!(
+            getcwd_with(0x4000, 256, |number, arguments| {
+                assert_eq!(number, SYS_GETCWD);
+                assert_eq!(arguments, [0x4000, 256, 0, 0, 0, 0]);
+                5
+            }),
+            Ok(5)
+        );
+        assert_eq!(
+            getcwd_with(0x4000, 0, |_, _| panic!(
+                "zero-capacity getcwd must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            getcwd_with(0x4000, 257, |_, _| panic!(
+                "oversized getcwd must not invoke"
+            )),
+            Err(SyscallError::ArgumentListTooLong)
+        );
+    }
+
+    #[test]
+    fn argv_launch_encodes_register_layout_and_buffers() {
+        let mut storage = [[0u8; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS];
+        let mut ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+        assert_eq!(
+            fill_string_array(&["prog", "a=b"], &mut storage, &mut ptrs),
+            Ok(())
+        );
+        assert_eq!(ptrs[2], core::ptr::null());
+        assert!(fill_string_array(&["x\0y"], &mut storage, &mut ptrs).is_err());
+
+        let result = spawn_path_argv_with(0x4000, 4, 0x5000, 0x6000, 2, |number, arguments| {
+            assert_eq!(number, SYS_SPAWN_PATH_ARGV);
+            assert_eq!(arguments, [0x4000, 2, 0, 0x5000, 0x6000, 0]);
+            11
+        });
+        assert_eq!(result, Ok(11));
+        let result = exec_path_argv_with(0x4000, 4, 0x5000, 0, 2, |number, arguments| {
+            assert_eq!(number, SYS_EXEC_PATH_ARGV);
+            assert_eq!(arguments, [0x4000, 2, 0, 0x5000, 0, 0]);
+            -15
+        });
+        assert_eq!(result, Err(SyscallError::PermissionDenied));
+        assert_eq!(
+            spawn_path_argv_with(0x4000, 0, 0, 0, 1, |_, _| panic!(
+                "empty path must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
     }
 
     #[test]

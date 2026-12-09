@@ -37,7 +37,7 @@ fn build_payload(
     rustc: &OsStr,
     root: &Path,
     out_dir: &Path,
-    runtime: &Path,
+    externs: &[(&str, &Path)],
     source: &Path,
     linker_script: &Path,
     crate_name: &str,
@@ -62,6 +62,8 @@ fn build_payload(
         .arg("--check-cfg=cfg(rustix_user_fault_gp)")
         .arg("--check-cfg=cfg(rustix_user_fault_de)")
         .arg("--check-cfg=cfg(rustix_invalid_syscall_return_probe)")
+        .arg("--check-cfg=cfg(rustix_fd0_probe)")
+        .arg("--check-cfg=cfg(rustix_hello_exec_probe)")
         .arg("--crate-type=bin")
         .arg("--target=x86_64-unknown-none")
         .arg("-Cpanic=abort")
@@ -73,11 +75,16 @@ fn build_payload(
         .arg(format!("-Clink-arg=-T{}", linker_script.display()))
         .arg("-Clink-arg=--build-id=none")
         .arg("-Clink-arg=--strip-debug")
-        .arg("--extern")
-        .arg(format!("rustix_user={}", runtime.display()))
-        .arg(source)
-        .arg("-o")
-        .arg(output);
+        // Payload rlibs (rustix-user, librustix) live beside the outputs, so
+        // transitive `--extern` dependencies resolve without search paths in
+        // the source.
+        .arg(format!("-Ldependency={}", out_dir.display()));
+    for (name, path) in externs {
+        command
+            .arg("--extern")
+            .arg(format!("{name}={}", path.display()));
+    }
+    command.arg(source).arg("-o").arg(output);
     for cfg in cfgs {
         command.arg(format!("--cfg={cfg}"));
     }
@@ -93,10 +100,20 @@ fn main() {
     let linker_script = root.join("crates/rustix-init/linker.ld");
     let runtime_source = root.join("crates/rustix-user/src/lib.rs");
     let runtime_manifest = root.join("crates/rustix-user/Cargo.toml");
+    let sdk_source = root.join("crates/librustix/src/lib.rs");
+    let sdk_manifest = root.join("crates/librustix/Cargo.toml");
+    let hello_source = root.join("crates/rustix-hello/src/main.rs");
+    let hello_manifest = root.join("crates/rustix-hello/Cargo.toml");
+    let hello_linker_script = root.join("crates/rustix-hello/linker.ld");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rerun-if-changed={}", runtime_source.display());
     println!("cargo:rerun-if-changed={}", runtime_manifest.display());
+    println!("cargo:rerun-if-changed={}", sdk_source.display());
+    println!("cargo:rerun-if-changed={}", sdk_manifest.display());
+    println!("cargo:rerun-if-changed={}", hello_source.display());
+    println!("cargo:rerun-if-changed={}", hello_manifest.display());
+    println!("cargo:rerun-if-changed={}", hello_linker_script.display());
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     // The fault-probe feature selection below branches on these env vars;
@@ -108,6 +125,7 @@ fn main() {
         "CARGO_FEATURE_PROBE_USER_GENERAL_PROTECTION",
         "CARGO_FEATURE_PROBE_USER_DIVIDE_ERROR",
         "CARGO_FEATURE_PROBE_USER_INVALID_SYSCALL_RETURN",
+        "CARGO_FEATURE_PROBE_FD0_INPUT",
     ] {
         println!("cargo:rerun-if-env-changed={feature_env}");
     }
@@ -146,6 +164,33 @@ fn main() {
         "failed to build rustix-user runtime"
     );
 
+    // The Milestone 6 SDK rlib layers on rustix-user the same way standalone
+    // applications consume it through Cargo; the sample payload below links
+    // it through `--extern librustix`.
+    let sdk_edition = manifest_edition(&sdk_manifest);
+    let sdk = out_dir.join("liblibrustix.rlib");
+    let sdk_status = Command::new(&rustc)
+        .current_dir(&root)
+        .arg("--crate-name")
+        .arg("librustix")
+        .arg(format!("--edition={sdk_edition}"))
+        .arg("--crate-type=rlib")
+        .arg("--target=x86_64-unknown-none")
+        .arg("-Cpanic=abort")
+        .arg("-Copt-level=2")
+        .arg("-Cdebuginfo=0")
+        .arg("-Ccode-model=small")
+        .arg("-Crelocation-model=static")
+        .arg("-Ctarget-feature=-avx,-avx2,-avx512f")
+        .arg("--extern")
+        .arg(format!("rustix_user={}", runtime.display()))
+        .arg(&sdk_source)
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .status()
+        .expect("failed to invoke rustc for the librustix SDK");
+    assert!(sdk_status.success(), "failed to build librustix SDK");
+
     // Payload build order respects embedded-image dependencies: the exec
     // tester embeds the exec target, the spawner embeds the plain child, and
     // init embeds the child, spawner, and exec tester.
@@ -153,7 +198,7 @@ fn main() {
         &rustc,
         &root,
         &out_dir,
-        &runtime,
+        &[("rustix_user", &runtime)],
         &source,
         &linker_script,
         "rustix_child",
@@ -165,7 +210,7 @@ fn main() {
         &rustc,
         &root,
         &out_dir,
-        &runtime,
+        &[("rustix_user", &runtime)],
         &source,
         &linker_script,
         "rustix_exec_target",
@@ -177,7 +222,7 @@ fn main() {
         &rustc,
         &root,
         &out_dir,
-        &runtime,
+        &[("rustix_user", &runtime)],
         &source,
         &linker_script,
         "rustix_exec",
@@ -189,7 +234,7 @@ fn main() {
         &rustc,
         &root,
         &out_dir,
-        &runtime,
+        &[("rustix_user", &runtime)],
         &source,
         &linker_script,
         "rustix_spawner",
@@ -230,11 +275,46 @@ fn main() {
         init_cfgs.push("rustix_fault_probe");
         init_cfgs.push(mode);
     }
+    if env::var_os("CARGO_FEATURE_PROBE_FD0_INPUT").is_some() {
+        init_cfgs.push("rustix_fd0_probe");
+    }
+    // Standalone SDK sample (Milestone 6 groundwork): built from the
+    // `rustix-hello` crate source against the librustix rlib above, using the
+    // crate's own linker script. The same source builds outside the kernel
+    // with `just sdk-build`; init embeds this artifact and spawns it through
+    // the normal spawn-from-memory launch path in the process smoke.
+    let hello_edition = manifest_edition(&hello_manifest);
     build_payload(
         &rustc,
         &root,
         &out_dir,
-        &runtime,
+        &[("rustix_user", &runtime), ("librustix", &sdk)],
+        &hello_source,
+        &hello_linker_script,
+        "rustix_hello",
+        &out_dir.join("rustix-hello.elf"),
+        &[],
+        &hello_edition,
+    );
+    // Execer variant of the same hello source: replaces itself with the
+    // installed /usr/bin/rustix-hello via exec_path_argv (sdk-fs smoke).
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime), ("librustix", &sdk)],
+        &hello_source,
+        &hello_linker_script,
+        "rustix_hello_exec",
+        &out_dir.join("rustix-hello-exec.elf"),
+        &["rustix_hello_exec_probe"],
+        &hello_edition,
+    );
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime)],
         &source,
         &linker_script,
         "rustix_init",

@@ -67,6 +67,19 @@ pub enum CheckpointError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RwfsNode(usize);
 
+impl RwfsNode {
+    /// Backend-local inode index, for kernel-side descriptor bookkeeping.
+    pub const fn index(self) -> usize {
+        self.0
+    }
+
+    /// Rebuild a node handle from its inode index. The caller must have
+    /// obtained the index from this filesystem's own nodes.
+    pub const fn from_index(index: usize) -> Self {
+        Self(index)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RwfsNodeKind {
     Directory,
@@ -687,6 +700,111 @@ impl<D: WritableBlockDevice> Rwfs<D> {
             })
             .map(|(index, _)| RwfsNode(index))
             .ok_or(CheckpointError::NotFound)
+    }
+
+    /// Resolve `path` against a normalized absolute current-directory path.
+    ///
+    /// Absolute paths ignore `cwd_path`; relative paths start there. Empty
+    /// components and `.` are skipped, `..` moves to the parent (root's
+    /// parent is itself), and every named component requires execute access
+    /// on its directory through [`Self::lookup`]. A trailing slash demands
+    /// a directory. This is the kernel-side path policy for the ABI v1.2
+    /// filesystem calls; permission failures surface as `PermissionDenied`.
+    pub fn resolve_path(
+        &self,
+        cwd_path: &str,
+        path: &str,
+        credentials: Credentials,
+    ) -> Result<RwfsNode, CheckpointError> {
+        self.ensure_fresh()?;
+        if path.is_empty() {
+            return Err(CheckpointError::InvalidName);
+        }
+        if cwd_path.is_empty() || !cwd_path.starts_with('/') {
+            return Err(CheckpointError::InvalidName);
+        }
+        let mut current = if path.starts_with('/') {
+            self.root_node()
+        } else {
+            self.resolve_absolute(cwd_path, credentials)?
+        };
+        for component in path.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+            if component == ".." {
+                self.require_access(current.0, credentials, Access::Execute)?;
+                current = self.parent_node(current)?;
+                continue;
+            }
+            current = self.lookup(current, component, credentials)?;
+        }
+        if path.ends_with('/') && self.inode(current)?.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        Ok(current)
+    }
+
+    /// Split `path` into its resolved parent directory and final component,
+    /// for create/truncate-style operations where the final name may not
+    /// exist yet. The returned name borrows from `path`.
+    pub fn resolve_parent<'a>(
+        &self,
+        cwd_path: &str,
+        path: &'a str,
+        credentials: Credentials,
+    ) -> Result<(RwfsNode, &'a str), CheckpointError> {
+        if path.is_empty() || path.ends_with('/') {
+            return Err(CheckpointError::InvalidName);
+        }
+        let (name, parent_path) = match path.rfind('/') {
+            Some(index) => (&path[index + 1..], &path[..index]),
+            None => (path, ""),
+        };
+        if name.is_empty() || name == "." || name == ".." {
+            return Err(CheckpointError::InvalidName);
+        }
+        validate_component(name)?;
+        let parent = if parent_path.is_empty() {
+            // No slash (relative to cwd) or a leading slash (`/name`).
+            if path.starts_with('/') {
+                self.root_node()
+            } else {
+                self.resolve_path(cwd_path, ".", credentials)?
+            }
+        } else if parent_path == "/" {
+            self.root_node()
+        } else {
+            self.resolve_path(cwd_path, parent_path, credentials)?
+        };
+        if self.inode(parent)?.kind()? != RwfsNodeKind::Directory {
+            return Err(CheckpointError::NotDirectory);
+        }
+        Ok((parent, name))
+    }
+
+    fn resolve_absolute(
+        &self,
+        cwd_path: &str,
+        credentials: Credentials,
+    ) -> Result<RwfsNode, CheckpointError> {
+        let mut current = self.root_node();
+        for component in cwd_path.split('/') {
+            if component.is_empty() || component == "." {
+                continue;
+            }
+            if component == ".." {
+                self.require_access(current.0, credentials, Access::Execute)?;
+                current = self.parent_node(current)?;
+                continue;
+            }
+            current = self.lookup(current, component, credentials)?;
+        }
+        Ok(current)
+    }
+
+    fn parent_node(&self, node: RwfsNode) -> Result<RwfsNode, CheckpointError> {
+        Ok(RwfsNode(usize::from(self.inode(node)?.parent)))
     }
 
     pub fn metadata(&self, node: RwfsNode) -> Result<RwfsNodeMetadata, CheckpointError> {
@@ -1908,6 +2026,128 @@ mod tests {
             .unwrap();
         assert_eq!(&contents[..read], b"new credential data");
         assert_eq!(filesystem.generation(), 4);
+    }
+
+    #[test]
+    fn resolve_path_handles_absolute_relative_dot_and_errors() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let alice = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root_node = filesystem.root_node();
+        let etc = filesystem
+            .create_directory(root_node, "etc", root, 0o022)
+            .unwrap();
+        let shadow = filesystem
+            .create_file(etc, "shadow", root, 0o077, b"")
+            .unwrap();
+        let home = filesystem
+            .create_directory(root_node, "home", root, 0o022)
+            .unwrap();
+        let note = filesystem
+            .create_file(home, "note", root, 0o022, b"")
+            .unwrap();
+        let private = filesystem
+            .create_directory(root_node, "private", root, 0o077)
+            .unwrap();
+        let hidden = filesystem
+            .create_file(private, "hidden", root, 0o077, b"")
+            .unwrap();
+
+        assert_eq!(filesystem.resolve_path("/", "/", root), Ok(root_node));
+        assert_eq!(
+            filesystem.resolve_path("/", "/etc/shadow", root),
+            Ok(shadow)
+        );
+        assert_eq!(filesystem.resolve_path("/home", "note", root), Ok(note));
+        assert_eq!(
+            filesystem.resolve_path("/home", "../etc/./shadow", root),
+            Ok(shadow)
+        );
+        assert_eq!(
+            filesystem.resolve_path("/home", "/etc/../home/note", root),
+            Ok(note)
+        );
+        assert_eq!(filesystem.resolve_path("/", "..", root), Ok(root_node));
+        assert_eq!(filesystem.resolve_path("/", "/etc/", root), Ok(etc));
+        assert_eq!(
+            filesystem.resolve_path("/", "/etc/shadow/", root),
+            Err(CheckpointError::NotDirectory)
+        );
+        assert_eq!(
+            filesystem.resolve_path("/", "/etc/shadow/child", root),
+            Err(CheckpointError::NotDirectory)
+        );
+        assert_eq!(
+            filesystem.resolve_path("/", "/missing", root),
+            Err(CheckpointError::NotFound)
+        );
+        assert_eq!(
+            filesystem.resolve_path("/", "", root),
+            Err(CheckpointError::InvalidName)
+        );
+        assert_eq!(
+            filesystem.resolve_path("relative", "shadow", root),
+            Err(CheckpointError::InvalidName)
+        );
+        // Execute permission on traversed directories is enforced.
+        assert_eq!(
+            filesystem.resolve_path("/", "/private/hidden", alice),
+            Err(CheckpointError::PermissionDenied)
+        );
+        assert_eq!(
+            filesystem.resolve_path("/", "/private/hidden", root),
+            Ok(hidden)
+        );
+    }
+
+    #[test]
+    fn resolve_parent_splits_final_component_for_creates() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root_node = filesystem.root_node();
+        let etc = filesystem
+            .create_directory(root_node, "etc", root, 0o022)
+            .unwrap();
+        let home = filesystem
+            .create_directory(root_node, "home", root, 0o022)
+            .unwrap();
+
+        assert_eq!(
+            filesystem.resolve_parent("/", "/etc/shadow", root),
+            Ok((etc, "shadow"))
+        );
+        assert_eq!(
+            filesystem.resolve_parent("/", "/newfile", root),
+            Ok((root_node, "newfile"))
+        );
+        assert_eq!(
+            filesystem.resolve_parent("/home", "newfile", root),
+            Ok((home, "newfile"))
+        );
+        assert_eq!(
+            filesystem.resolve_parent("/home", "../etc/shadow", root),
+            Ok((etc, "shadow"))
+        );
+        for invalid in ["", "/", "/etc/", ".", "..", "/etc/.", "/etc/.."] {
+            assert_eq!(
+                filesystem.resolve_parent("/", invalid, root),
+                Err(CheckpointError::InvalidName),
+                "path {invalid:?} must be rejected"
+            );
+        }
+        assert_eq!(
+            filesystem.resolve_parent("/", "/missing/file", root),
+            Err(CheckpointError::NotFound)
+        );
     }
 
     #[test]

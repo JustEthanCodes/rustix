@@ -1,0 +1,23 @@
+[package]
+name = "rustix-hello"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Standalone librustix sample application for Rustix"
+
+[[bin]]
+name = "rustix-hello"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustix_hello_exec_probe)'] }
+
+# Build profile comes from the workspace root (panic=abort for both dev and
+# release), matching the kernel payload convention. The kernel payload build
+# in `build.rs` compiles this same source with rustc directly at opt-level 2;
+# the ELF entry/layout contract, not the optimization level, is what both
+# builds must agree on.
