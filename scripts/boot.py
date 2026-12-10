@@ -23,6 +23,7 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parents[1]
 # RUSTIX_TARGET_DIR isolates boot artifacts (ISO, serial logs, disk images,
@@ -1707,7 +1708,7 @@ def verify_parallel(max_jobs: int) -> int:
     ensure_limine()
 
     pending = list(VERIFY_PARALLEL_JOBS)
-    running: dict[str, tuple[subprocess.Popen[bytes], Path, object]] = {}
+    running: dict[str, tuple[subprocess.Popen[bytes], Path, BinaryIO]] = {}
     failures: list[str] = []
 
     def launch(name: str) -> None:
