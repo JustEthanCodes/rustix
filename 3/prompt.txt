@@ -1,0 +1,5 @@
+use the slop-review skill
+
+---
+
+fix all

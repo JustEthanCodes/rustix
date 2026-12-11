@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f332371b798b9701b15ce4a2a",
+  "agent_id": "ses_d9af07f2dffeotdXzGsiiHk3nD",
+  "subagent_type": "general",
+  "task_description": "Slop audit: provenance",
+  "token_usage": {
+    "input_tokens": 196929,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1498988,
+    "output_tokens": 8495,
+    "api_call_count": 23
+  },
+  "started_at": "2026-12-11T12:24:04.538Z",
+  "completed_at": "2026-12-11T12:28:52.080933318Z"
+}

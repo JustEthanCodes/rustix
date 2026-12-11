@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f701c7098a0dfb11d01679467",
+  "agent_id": "ses_d9af07e9cffekmeebArz3FOnq7",
+  "subagent_type": "general",
+  "task_description": "Slop audit: structure/bloat",
+  "token_usage": {
+    "input_tokens": 98905,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 443132,
+    "output_tokens": 8102,
+    "api_call_count": 11
+  },
+  "started_at": "2026-12-11T12:24:04.702Z",
+  "completed_at": "2026-12-11T12:28:35.407857172Z"
+}

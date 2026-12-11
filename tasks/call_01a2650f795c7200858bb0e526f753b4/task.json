@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f795c7200858bb0e526f753b4",
+  "agent_id": "ses_d9af07e91ffeDFXbEyZrZ1jUrS",
+  "subagent_type": "general",
+  "task_description": "Slop audit: tests",
+  "token_usage": {
+    "input_tokens": 188061,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2637252,
+    "output_tokens": 10426,
+    "api_call_count": 38
+  },
+  "started_at": "2026-12-11T12:24:04.716Z",
+  "completed_at": "2026-12-11T12:29:56.416161979Z"
+}

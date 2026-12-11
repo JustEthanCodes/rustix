@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f683974ac86d75373e36f3e1d",
+  "agent_id": "ses_d9af07e9effef1u6cWWvsz7Jle",
+  "subagent_type": "general",
+  "task_description": "Slop audit: naming",
+  "token_usage": {
+    "input_tokens": 222219,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 3910084,
+    "output_tokens": 13445,
+    "api_call_count": 37
+  },
+  "started_at": "2026-12-11T12:24:04.702Z",
+  "completed_at": "2026-12-11T12:30:05.766825978Z"
+}

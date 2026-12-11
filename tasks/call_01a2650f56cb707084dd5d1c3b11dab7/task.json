@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f56cb707084dd5d1c3b11dab7",
+  "agent_id": "ses_d9af07ef6ffek5gsWoMngzycCF",
+  "subagent_type": "general",
+  "task_description": "Slop audit: dead code",
+  "token_usage": {
+    "input_tokens": 119849,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 829224,
+    "output_tokens": 11211,
+    "api_call_count": 18
+  },
+  "started_at": "2026-12-11T12:24:04.611Z",
+  "completed_at": "2026-12-11T12:30:26.647751201Z"
+}

@@ -3,7 +3,7 @@
   "checkpoint_id": "01M9JN31YTJWVWNNCH5X9XA296",
   "strategy": "manual-commit",
   "branch": "dev",
-  "checkpoints_count": 7,
+  "checkpoints_count": 18,
   "files_touched": [
     ".gitignore",
     "AGENTS.md",
@@ -11,6 +11,7 @@
     "Cargo.toml",
     "Makefile",
     "build.rs",
+    "crates/crabshell/README.md",
     "crates/crabshell/src/lib.rs",
     "crates/librustix/src/lib.rs",
     "crates/rustix-cat/Cargo.toml",
@@ -66,6 +67,7 @@
     "docs/architecture/crabshell.md",
     "docs/architecture/storage.md",
     "docs/architecture/syscall-abi.md",
+    "docs/development/testing.md",
     "docs/development/userspace.md",
     "docs/index.md",
     "docs/roadmap/README.md",
@@ -74,11 +76,13 @@
     "scripts/boot.py",
     "src/accounts.rs",
     "src/arch/x86_64/interrupts.rs",
+    "src/crypto.rs",
     "src/elf.rs",
     "src/kernel_threads.rs",
     "src/lib.rs",
     "src/main.rs",
     "src/paging.rs",
+    "src/permissions.rs",
     "src/process.rs",
     "src/rwfs.rs",
     "src/shell.rs",
@@ -106,24 +110,38 @@
       "compact_transcript": "/2/transcript.jsonl",
       "content_hash": "/2/content_hash.txt",
       "prompt": "/2/prompt.txt"
+    },
+    {
+      "metadata": "/3/metadata.json",
+      "transcript": "/3/full.jsonl",
+      "compact_transcript": "/3/transcript.jsonl",
+      "content_hash": "/3/content_hash.txt",
+      "prompt": "/3/prompt.txt"
     }
   ],
   "token_usage": {
-    "input_tokens": 331110,
+    "input_tokens": 742699,
     "cache_creation_tokens": 0,
-    "cache_read_tokens": 1471232,
-    "output_tokens": 20783,
-    "api_call_count": 51
+    "cache_read_tokens": 54000132,
+    "output_tokens": 190593,
+    "api_call_count": 296,
+    "subagent_tokens": {
+      "input_tokens": 1978526,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 37593716,
+      "output_tokens": 141958,
+      "api_call_count": 418
+    }
   },
   "redaction": {
-    "replacements": 97,
+    "replacements": 573,
     "layers": {
-      "betterleaks": 0,
+      "betterleaks": 122,
       "connection_string": 0,
       "credential_key": 0,
       "credential_value": 0,
       "credentialed_uri": 0,
-      "entropy": 6,
+      "entropy": 368,
       "key_context": 91,
       "provider_token": 0,
       "shell_stdin": 0

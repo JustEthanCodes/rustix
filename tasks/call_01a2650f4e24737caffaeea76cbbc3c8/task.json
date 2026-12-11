@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f4e24737caffaeea76cbbc3c8",
+  "agent_id": "ses_d9af07ef9ffedYrgffJhBGbb71",
+  "subagent_type": "general",
+  "task_description": "Slop audit: API design",
+  "token_usage": {
+    "input_tokens": 241297,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2799360,
+    "output_tokens": 10656,
+    "api_call_count": 32
+  },
+  "started_at": "2026-12-11T12:24:04.611Z",
+  "completed_at": "2026-12-11T12:30:03.06609609Z"
+}

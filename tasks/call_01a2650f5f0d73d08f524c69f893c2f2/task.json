@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f5f0d73d08f524c69f893c2f2",
+  "agent_id": "ses_d9af07e9fffeU26R1XdVI1o6hi",
+  "subagent_type": "general",
+  "task_description": "Slop audit: over-defensive",
+  "token_usage": {
+    "input_tokens": 143118,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2066004,
+    "output_tokens": 10948,
+    "api_call_count": 25
+  },
+  "started_at": "2026-12-11T12:24:04.702Z",
+  "completed_at": "2026-12-11T12:30:01.28695441Z"
+}

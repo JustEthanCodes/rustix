@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2650f3e21754da2536a541cb1900f",
+  "agent_id": "ses_d9af07f28ffevbVrn1qVTENMzv",
+  "subagent_type": "general",
+  "task_description": "Slop audit: comments/docs",
+  "token_usage": {
+    "input_tokens": 260136,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5766044,
+    "output_tokens": 12551,
+    "api_call_count": 51
+  },
+  "started_at": "2026-12-11T12:24:04.538Z",
+  "completed_at": "2026-12-11T12:30:40.021205672Z"
+}
