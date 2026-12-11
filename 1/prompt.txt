@@ -1,0 +1,9 @@
+remove all the zone indentifiers from .agents/skills
+
+---
+
+no in this repo, rustix. .agents/skills/replay/SKILL.md:Zone.Identifier
+
+---
+
+how do i stop them appearing when i copy
