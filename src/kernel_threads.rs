@@ -743,6 +743,30 @@ pub(crate) unsafe fn wait_for_process_exit(runtime_pointer: *mut ()) -> bool {
     unsafe { block_current_on_queue(runtime_pointer.cast(), queue) }
 }
 
+/// Park the current process thread until its tick deadline expires
+/// (the `sleep` syscall). The caller must already have switched to the
+/// kernel root, mirroring `wait_for_process_exit`; the timer path wakes
+/// the sleeper via `wake_expired` even when every other task is blocked,
+/// because the idle loop enables interrupts while halted.
+///
+/// # Safety
+/// `runtime_pointer` must point to the live, pinned process-task runtime
+/// that owns the currently running cooperative thread. The call may
+/// context-switch.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+pub(crate) unsafe fn sleep_current_for_ticks(runtime_pointer: *mut (), ticks: u64) -> bool {
+    if runtime_pointer.is_null() {
+        return false;
+    }
+    if ticks == 0 {
+        return true;
+    }
+    // SAFETY: The pointer is installed by the prepared process-task runtime
+    // and remains live until all process tasks exit; this call is made only
+    // from the currently running cooperative thread.
+    unsafe { block_current(runtime_pointer.cast(), Some(ticks)) }
+}
+
 /// Wake all process waiters after a process exit has been recorded.
 ///
 /// # Safety

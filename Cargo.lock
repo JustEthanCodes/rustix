@@ -57,7 +57,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rustix-base64"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-cat"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-chmod"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-cksum"
 version = "0.1.0"
 dependencies = [
  "librustix",
@@ -71,7 +92,63 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-date"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-du"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-echo"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-editt"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-env"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-false"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-find"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-grep"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-head"
 version = "0.1.0"
 dependencies = [
  "librustix",
@@ -85,12 +162,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-id"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-kernel"
-version = "0.1.0-m5b"
+version = "0.1.0-m6b"
 dependencies = [
  "crabshell",
  "rand_chacha",
  "rand_core",
+]
+
+[[package]]
+name = "rustix-kill"
+version = "0.1.0"
+dependencies = [
+ "librustix",
 ]
 
 [[package]]
@@ -122,6 +213,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-printenv"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-ps"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-pwd"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-reboot"
 version = "0.1.0"
 dependencies = [
@@ -143,6 +255,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-sha256sum"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-shell"
 version = "0.1.0"
 dependencies = [
@@ -158,7 +277,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-sleep"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-stat"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-sudo"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-tail"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-test"
 version = "0.1.0"
 dependencies = [
  "librustix",
@@ -172,11 +319,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-true"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-uname"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-user"
 version = "0.1.0"
 
 [[package]]
 name = "rustix-userctl"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-wc"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-whoami"
 version = "0.1.0"
 dependencies = [
  "librustix",

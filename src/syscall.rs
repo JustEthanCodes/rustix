@@ -14,9 +14,11 @@ pub const ABI_MAJOR: u16 = 1;
 /// (21–22); minor 5 adds account management and sudo (23–26); minor 6 adds
 /// unlink/rmdir/list_directory/stat/seek (27–31); minor 7 adds root-only
 /// power_control (32); minor 8 adds pipe/kill/try_wait (33–35); minor 9
-/// adds account_info (36). Earlier
-/// callers keep working because no meaning changed.
-pub const ABI_MINOR: u16 = 9;
+/// adds account_info (36); minor 10 adds rename/chmod/getpid/get_credentials/
+/// metadata/clock_time/list_processes/sleep/list_directory_from (37–45) for
+/// the expanded command-utility set. Earlier callers keep working because
+/// no meaning changed.
+pub const ABI_MINOR: u16 = 10;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -83,6 +85,17 @@ pub mod number {
     pub const KILL: u64 = 34;
     pub const TRY_WAIT: u64 = 35;
     pub const ACCOUNT_INFO: u64 = 36;
+    // ABI v1.10 additions for the command-utility set. Unassigned future
+    // numbers return `-ENOSYS` and must never be repurposed.
+    pub const RENAME: u64 = 37;
+    pub const CHMOD: u64 = 38;
+    pub const GETPID: u64 = 39;
+    pub const GET_CREDENTIALS: u64 = 40;
+    pub const METADATA: u64 = 41;
+    pub const CLOCK_TIME: u64 = 42;
+    pub const LIST_PROCESSES: u64 = 43;
+    pub const SLEEP: u64 = 44;
+    pub const LIST_DIRECTORY_FROM: u64 = 45;
 }
 
 /// Bytes per `list_directory` record: name[32], kind u8, reserved[7], size u64 LE.
@@ -104,6 +117,36 @@ pub const POWER_REBOOT: u64 = 1;
 pub const SIGINT: u64 = 2;
 pub const SIGKILL: u64 = 9;
 pub const SIGTERM: u64 = 15;
+/// Bytes written by `get_credentials`: uid u32 LE, primary gid u32 LE.
+pub const CREDENTIALS_RESULT_BYTES: usize = 8;
+/// Bytes written by `metadata`: size u64 LE, mode u16 LE, kind u8
+/// (0 = file, 1 = directory), reserved[5], owner uid u32 LE, owner gid
+/// u32 LE, reserved[6]. (The v1.6 `stat` 16-byte result is unchanged.)
+pub const METADATA_RESULT_BYTES: usize = 32;
+/// `metadata` kind byte for a regular file.
+pub const METADATA_KIND_FILE: u8 = 0;
+/// `metadata` kind byte for a directory.
+pub const METADATA_KIND_DIRECTORY: u8 = 1;
+/// Bytes per `list_processes` record: pid u64 LE, parent pid u64 LE,
+/// state u8 (0 = running, 1 = exited), reserved[7].
+pub const PROCESS_RECORD_BYTES: usize = 24;
+/// Maximum `list_processes` result capacity (one record per process slot).
+pub const MAX_PROCESS_LIST_BYTES: u64 =
+    (crate::process::MAX_PROCESSES * PROCESS_RECORD_BYTES) as u64;
+/// `list_processes` state byte: the process is running.
+pub const PROCESS_STATE_RUNNING: u8 = 0;
+/// `list_processes` state byte: the process exited and awaits reaping.
+pub const PROCESS_STATE_EXITED: u8 = 1;
+/// `clock_time` kind: monotonic nanoseconds since the PIT tick origin
+/// (nominal 100 Hz ticks; see `time::elapsed_nanos_for_ticks`).
+pub const CLOCK_MONOTONIC: u64 = 0;
+/// `clock_time` kind: CMOS RTC wall-clock Unix seconds (UTC assumed).
+pub const CLOCK_WALL: u64 = 1;
+/// Maximum one `sleep` request may park the caller (24 hours).
+pub const MAX_SLEEP_NANOS: u64 = 86_400_000_000_000;
+/// Maximum `chmod` mode bits accepted at decode (rwx + sticky + the
+/// unsupported setuid/setgid bits, which `FileMode` then rejects).
+pub const MAX_CHMOD_MODE: u64 = 0o7777;
 
 /// Stable v1 error numbers. Syscall returns encode these as negative `i64`s.
 #[repr(i64)]
@@ -435,6 +478,38 @@ pub enum SyscallRequest {
         username_address: u64,
         result_address: u64,
         capacity: usize,
+    },
+    Rename {
+        old_path_address: u64,
+        new_path_address: u64,
+    },
+    Chmod {
+        path_address: u64,
+        mode: u64,
+    },
+    Getpid,
+    GetCredentials {
+        result_address: u64,
+    },
+    Metadata {
+        path_address: u64,
+        result_address: u64,
+    },
+    ClockTime {
+        kind: u64,
+    },
+    ListProcesses {
+        user_buffer: u64,
+        capacity: usize,
+    },
+    Sleep {
+        nanos: u64,
+    },
+    ListDirectoryFrom {
+        path_address: u64,
+        user_buffer: u64,
+        capacity: usize,
+        offset_records: u64,
     },
 }
 
@@ -995,6 +1070,89 @@ pub const fn decode_syscall(
                 capacity: arguments.rdx as usize,
             })
         }
+        number::RENAME => {
+            if arguments.rdi == 0 || arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Rename {
+                old_path_address: arguments.rdi,
+                new_path_address: arguments.rsi,
+            })
+        }
+        number::CHMOD => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rsi > MAX_CHMOD_MODE {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Chmod {
+                path_address: arguments.rdi,
+                mode: arguments.rsi,
+            })
+        }
+        number::GETPID => Ok(SyscallRequest::Getpid),
+        number::GET_CREDENTIALS => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::GetCredentials {
+                result_address: arguments.rdi,
+            })
+        }
+        number::METADATA => {
+            if arguments.rdi == 0 || arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Metadata {
+                path_address: arguments.rdi,
+                result_address: arguments.rsi,
+            })
+        }
+        number::CLOCK_TIME => {
+            if arguments.rdi > CLOCK_WALL {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::ClockTime {
+                kind: arguments.rdi,
+            })
+        }
+        number::LIST_PROCESSES => {
+            if arguments.rdi == 0 || arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rdx > MAX_PROCESS_LIST_BYTES
+                || !(arguments.rdx as usize).is_multiple_of(PROCESS_RECORD_BYTES)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::ListProcesses {
+                user_buffer: arguments.rdi,
+                capacity: arguments.rdx as usize,
+            })
+        }
+        number::SLEEP => {
+            if arguments.rdi > MAX_SLEEP_NANOS {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::Sleep {
+                nanos: arguments.rdi,
+            })
+        }
+        number::LIST_DIRECTORY_FROM => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rdx > MAX_DIRECTORY_BUFFER_BYTES {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::ListDirectoryFrom {
+                path_address: arguments.rdi,
+                user_buffer: arguments.rsi,
+                capacity: arguments.rdx as usize,
+                offset_records: arguments.r10,
+            })
+        }
         _ => Err(SyscallError::NoSys),
     }
 }
@@ -1139,7 +1297,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_0009);
+        assert_eq!(ABI_VERSION, 0x0001_000a);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -1177,6 +1335,15 @@ mod tests {
         assert_eq!(number::KILL, 34);
         assert_eq!(number::TRY_WAIT, 35);
         assert_eq!(number::ACCOUNT_INFO, 36);
+        assert_eq!(number::RENAME, 37);
+        assert_eq!(number::CHMOD, 38);
+        assert_eq!(number::GETPID, 39);
+        assert_eq!(number::GET_CREDENTIALS, 40);
+        assert_eq!(number::METADATA, 41);
+        assert_eq!(number::CLOCK_TIME, 42);
+        assert_eq!(number::LIST_PROCESSES, 43);
+        assert_eq!(number::SLEEP, 44);
+        assert_eq!(number::LIST_DIRECTORY_FROM, 45);
         assert_eq!(
             decode_syscall(number::ABI_VERSION, EMPTY_ARGUMENTS),
             Ok(SyscallRequest::AbiVersion)
@@ -2156,8 +2323,198 @@ mod tests {
             Err(SyscallError::TooBig)
         );
         assert_eq!(
-            decode_syscall(number::ACCOUNT_INFO + 1, EMPTY_ARGUMENTS),
+            decode_syscall(number::LIST_DIRECTORY_FROM + 1, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
+        );
+    }
+
+    #[test]
+    fn v110_utility_calls_decode_with_bounds() {
+        use super::{
+            CLOCK_WALL, MAX_CHMOD_MODE, MAX_DIRECTORY_BUFFER_BYTES, MAX_PROCESS_LIST_BYTES,
+            MAX_SLEEP_NANOS, PROCESS_RECORD_BYTES,
+        };
+        let path_args = SyscallArguments {
+            rdi: 0x4000,
+            rsi: 0x5000,
+            ..EMPTY_ARGUMENTS
+        };
+        assert_eq!(
+            decode_syscall(number::RENAME, path_args),
+            Ok(SyscallRequest::Rename {
+                old_path_address: 0x4000,
+                new_path_address: 0x5000,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::RENAME,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::CHMOD,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: MAX_CHMOD_MODE,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Chmod {
+                path_address: 0x4000,
+                mode: MAX_CHMOD_MODE,
+            })
+        );
+        for mode in [MAX_CHMOD_MODE + 1, u64::MAX] {
+            assert_eq!(
+                decode_syscall(
+                    number::CHMOD,
+                    SyscallArguments {
+                        rdi: 0x4000,
+                        rsi: mode,
+                        ..EMPTY_ARGUMENTS
+                    }
+                ),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            decode_syscall(number::GETPID, EMPTY_ARGUMENTS),
+            Ok(SyscallRequest::Getpid)
+        );
+        assert_eq!(
+            decode_syscall(number::GET_CREDENTIALS, EMPTY_ARGUMENTS),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::GET_CREDENTIALS,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::GetCredentials {
+                result_address: 0x4000
+            })
+        );
+        assert_eq!(
+            decode_syscall(number::METADATA, path_args),
+            Ok(SyscallRequest::Metadata {
+                path_address: 0x4000,
+                result_address: 0x5000,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::CLOCK_TIME,
+                SyscallArguments {
+                    rdi: CLOCK_WALL,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::ClockTime { kind: CLOCK_WALL })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::CLOCK_TIME,
+                SyscallArguments {
+                    rdi: CLOCK_WALL + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::LIST_PROCESSES,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rdx: MAX_PROCESS_LIST_BYTES,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::ListProcesses {
+                user_buffer: 0x4000,
+                capacity: MAX_PROCESS_LIST_BYTES as usize,
+            })
+        );
+        // Capacities must be a whole number of 24-byte records.
+        for capacity in [
+            0,
+            1,
+            PROCESS_RECORD_BYTES as u64 - 1,
+            MAX_PROCESS_LIST_BYTES + 24,
+        ] {
+            assert_eq!(
+                decode_syscall(
+                    number::LIST_PROCESSES,
+                    SyscallArguments {
+                        rdi: 0x4000,
+                        rdx: capacity,
+                        ..EMPTY_ARGUMENTS
+                    }
+                ),
+                Err(SyscallError::InvalidArgument),
+                "capacity {capacity} must be rejected"
+            );
+        }
+        assert_eq!(
+            decode_syscall(
+                number::SLEEP,
+                SyscallArguments {
+                    rdi: MAX_SLEEP_NANOS,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Sleep {
+                nanos: MAX_SLEEP_NANOS
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SLEEP,
+                SyscallArguments {
+                    rdi: MAX_SLEEP_NANOS + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::LIST_DIRECTORY_FROM,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: MAX_DIRECTORY_BUFFER_BYTES,
+                    r10: 41,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::ListDirectoryFrom {
+                path_address: 0x4000,
+                user_buffer: 0x5000,
+                capacity: MAX_DIRECTORY_BUFFER_BYTES as usize,
+                offset_records: 41,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::LIST_DIRECTORY_FROM,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: MAX_DIRECTORY_BUFFER_BYTES + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::TooBig)
         );
     }
 
@@ -2237,9 +2594,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–36 are assigned ABI v1.2–v1.9 numbers; 37 is unassigned.
+        // 12–45 are assigned ABI v1.2–v1.10 numbers; 46 is unassigned.
         assert_eq!(
-            decode_syscall(37, EMPTY_ARGUMENTS),
+            decode_syscall(46, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

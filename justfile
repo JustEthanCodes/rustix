@@ -141,8 +141,10 @@ sdk-build:
     @ls -l target/{{kernel_target}}/release/rustix-hello
 
 # Run host-side unit tests for architecture-independent kernel and shell code.
+# RUST_MIN_STACK: several paging tests construct the ~80 KiB process-root
+# owner set; the default libtest thread stack overflows them in debug builds.
 test:
-    cargo test --locked --workspace --lib
+    RUST_MIN_STACK=67108864 cargo test --locked --workspace --lib
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
 verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke

@@ -1880,7 +1880,13 @@ pub const MAX_PROCESS_PRIVATE_TABLES: usize = MAX_CANDIDATE_PAGE_TABLE_PAGES - 1
 /// which embeds every diagnostic/SDK/login/shell/utility payload) plus its
 /// stack and several anonymous regions fits with headroom; embedding growth
 /// pushed init past each previous cap (64, then 128) in QEMU.
-pub const MAX_PROCESS_MAPPINGS: usize = 256;
+/// Per-root mapping-record capacity. Raised from 256 alongside
+/// `MAX_ELF_LOAD_PAGES` (192 -> 512) so the grown init image (which
+/// embeds every command utility) still fits its root's mapping table
+/// with room for stack and anonymous regions. Each record is 24 bytes
+/// and six roots share the table, so this cap also bounds the owner
+/// struct that lives on kernel stacks.
+pub const MAX_PROCESS_MAPPINGS: usize = 512;
 /// Copy helpers are bounded to one page of kernel scratch storage per call.
 pub const MAX_PROCESS_USER_COPY_BYTES: usize = PAGE_SIZE as usize;
 
@@ -2023,12 +2029,44 @@ pub fn zero_user_frame<U: UserFrameMemory>(
     Ok(())
 }
 
+/// One private user leaf in a process root. The virtual address is
+/// page-aligned by construction, so the writable/executable bits pack
+/// into its low 12 bits: the record stays 16 bytes (the `Frame` niche
+/// makes the `Option` free), which keeps `MAX_PROCESS_MAPPINGS` × six
+/// roots a modest kernel-stack resident.
 struct ProcessMapping {
-    virtual_address: u64,
+    packed_address: u64,
     frame: Frame,
-    writable: bool,
-    executable: bool,
 }
+
+impl ProcessMapping {
+    const WRITABLE_BIT: u64 = 1 << 0;
+    const EXECUTABLE_BIT: u64 = 1 << 1;
+
+    fn new(virtual_address: u64, frame: Frame, writable: bool, executable: bool) -> Self {
+        debug_assert_eq!(virtual_address & (PAGE_SIZE - 1), 0);
+        Self {
+            packed_address: (virtual_address & !(PAGE_SIZE - 1))
+                | (u64::from(writable) * Self::WRITABLE_BIT)
+                | (u64::from(executable) * Self::EXECUTABLE_BIT),
+            frame,
+        }
+    }
+
+    const fn virtual_address(&self) -> u64 {
+        self.packed_address & !(PAGE_SIZE - 1)
+    }
+
+    const fn writable(&self) -> bool {
+        self.packed_address & Self::WRITABLE_BIT != 0
+    }
+
+    const fn executable(&self) -> bool {
+        self.packed_address & Self::EXECUTABLE_BIT != 0
+    }
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<ProcessMapping>()];
 
 struct ProcessRoot<P: Copy> {
     frame: Frame,
@@ -2247,7 +2285,7 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
             .mappings
             .iter()
             .flatten()
-            .any(|entry| entry.virtual_address == mapping.virtual_start)
+            .any(|entry| entry.virtual_address() == mapping.virtual_start)
         {
             fail!(
                 ProcessPageMapError::Candidate(CandidateMapErrorKind::MappingAlreadyPresent),
@@ -2476,12 +2514,12 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
         for allocated in 0..new_table_count {
             root.tables[available_slots[allocated]] = staged[allocated].take();
         }
-        root.mappings[mapping_slot] = Some(ProcessMapping {
-            virtual_address: mapping.virtual_start,
+        root.mappings[mapping_slot] = Some(ProcessMapping::new(
+            mapping.virtual_start,
             frame,
-            writable: mapping.permissions.writable,
-            executable: mapping.permissions.executable,
-        });
+            mapping.permissions.writable,
+            mapping.permissions.executable,
+        ));
         Ok(())
     }
 
@@ -2518,7 +2556,7 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
             .position(|mapping| {
                 mapping
                     .as_ref()
-                    .is_some_and(|mapping| mapping.virtual_address == virtual_address)
+                    .is_some_and(|mapping| mapping.virtual_address() == virtual_address)
             })
             .ok_or(ProcessPageUnmapError::NotMapped)?;
         let indexes = page_table_indexes(virtual_address, self.config.levels);
@@ -2667,7 +2705,7 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
                 .mappings
                 .iter()
                 .flatten()
-                .find(|mapping| mapping.virtual_address == page_address)
+                .find(|mapping| mapping.virtual_address() == page_address)
                 .expect("preflight validated every user page");
             if let Err(error) = user_memory.copy_from_frame(
                 &mapping.frame,
@@ -2740,7 +2778,7 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
                 .mappings
                 .iter()
                 .flatten()
-                .find(|mapping| mapping.virtual_address == page_address)
+                .find(|mapping| mapping.virtual_address() == page_address)
                 .expect("preflight validated every user page");
             if let Err(error) = user_memory.copy_to_frame(
                 &mapping.frame,
@@ -2858,10 +2896,8 @@ impl<'share, 'kernel, 'memory, M: CandidatePageTableMemory>
                 };
                 if let Err(error) = allocator.deallocate(mapping.frame) {
                     root.mappings[mapping_slot] = Some(ProcessMapping {
-                        virtual_address: mapping.virtual_address,
+                        packed_address: mapping.packed_address,
                         frame: error.frame,
-                        writable: mapping.writable,
-                        executable: mapping.executable,
                     });
                     return Err(ProcessRootDestroyError::Frame(error.error));
                 }
@@ -2956,9 +2992,9 @@ fn validate_user_entry_mappings<P: Copy>(
         .mappings
         .iter()
         .flatten()
-        .find(|mapping| mapping.virtual_address == instruction_page)
+        .find(|mapping| mapping.virtual_address() == instruction_page)
         .ok_or(ProcessUserEntryError::EntryUnmapped)?;
-    if !entry_mapping.executable || entry_mapping.writable {
+    if !entry_mapping.executable() || entry_mapping.writable() {
         return Err(ProcessUserEntryError::EntryPermissionDenied);
     }
 
@@ -2974,9 +3010,9 @@ fn validate_user_entry_mappings<P: Copy>(
         .mappings
         .iter()
         .flatten()
-        .find(|mapping| mapping.virtual_address == stack_page)
+        .find(|mapping| mapping.virtual_address() == stack_page)
         .ok_or(ProcessUserEntryError::StackUnmapped)?;
-    if !stack_mapping.writable || stack_mapping.executable {
+    if !stack_mapping.writable() || stack_mapping.executable() {
         return Err(ProcessUserEntryError::StackPermissionDenied);
     }
     Ok(())
@@ -3012,11 +3048,11 @@ fn validate_process_user_range<P: Copy>(
             .mappings
             .iter()
             .flatten()
-            .find(|mapping| mapping.virtual_address == page_address)
+            .find(|mapping| mapping.virtual_address() == page_address)
         else {
             return Err(ProcessUserRangeError::Unmapped);
         };
-        if require_writable && !mapping.writable {
+        if require_writable && !mapping.writable() {
             return Err(ProcessUserRangeError::PermissionDenied);
         }
         if page_address == last_page {
@@ -4947,14 +4983,28 @@ mod tests {
         }
     }
 
-    #[allow(clippy::drop_non_drop)]
+    // The exhaustion phases construct several `ProcessAddressSpaceRoots`
+    // owners (each ~80 KiB at the 512-mapping cap); under the host test
+    // harness's default thread stack the unoptimized frame overflows, so
+    // the body runs on an explicitly large stack.
     #[test]
     fn process_mapping_and_table_metadata_exhaustion_return_ownership_unchanged() {
+        extern crate std;
+        std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(process_mapping_exhaustion_inner)
+            .expect("spawn exhaustion test thread")
+            .join()
+            .expect("exhaustion test thread panicked");
+    }
+
+    #[allow(clippy::drop_non_drop)]
+    fn process_mapping_exhaustion_inner() {
         let config = four_level_walk_config();
-        // 512 frames: the mapping-capacity phase needs MAX_PROCESS_MAPPINGS
-        // (256) leaf frames plus clone/table overhead on top of the kernel
+        // 1536 frames: the mapping-capacity phase needs MAX_PROCESS_MAPPINGS
+        // (512) leaf frames plus clone/table overhead on top of the kernel
         // hierarchy clone held across all phases.
-        let mut allocator = candidate_allocator(512);
+        let mut allocator = candidate_allocator(1536);
         let initial_free_frames = allocator.free_frames();
         let mut kernel_memory = CandidateTestMemory::new();
         let mut kernel =

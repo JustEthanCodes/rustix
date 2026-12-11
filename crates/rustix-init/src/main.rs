@@ -224,6 +224,231 @@ const SUDO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-sudo.
     not(rustix_exec_target_probe),
     not(rustix_pipe_probe)
 ))]
+const EDITT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-editt.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const HEAD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-head.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const TAIL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-tail.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const WC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-wc.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const GREP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-grep.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const FIND_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-find.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const DU_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-du.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const STAT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-stat.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const CHMOD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-chmod.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const CKSUM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-cksum.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const SHA256SUM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-sha256sum.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const BASE64_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-base64.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const ENV_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-env.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const PRINTENV_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-printenv.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const WHOAMI_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-whoami.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const ID_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-id.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const DATE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-date.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const UNAME_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-uname.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const PS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-ps.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const KILL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-kill.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const TEST_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-test.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const SLEEP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-sleep.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const TRUE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-true.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const FALSE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-false.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const PWD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-pwd.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
 const PIPE_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-pipe-probe.elf"));
 /// Path the filesystem-launch round writes the SDK sample to on RWFS.
 const SDK_FS_PATH_BYTES: &[u8] = b"/usr/bin/rustix-hello\0";
@@ -1365,26 +1590,8 @@ fn init_main() -> i32 {
                 // userspace shell finds them through PATH (the shell's
                 // ls/cat/cp/mv/mkdir/touch/rm/rmdir are external commands,
                 // not builtins, since Milestone 6b utilities).
-                {
-                    let utilities: [(&[u8], &[u8]); 12] = [
-                        (b"/usr/bin/cat\0", CAT_IMAGE),
-                        (b"/usr/bin/ls\0", LS_IMAGE),
-                        (b"/usr/bin/mkdir\0", MKDIR_IMAGE),
-                        (b"/usr/bin/touch\0", TOUCH_IMAGE),
-                        (b"/usr/bin/cp\0", CP_IMAGE),
-                        (b"/usr/bin/mv\0", MV_IMAGE),
-                        (b"/usr/bin/rm\0", RM_IMAGE),
-                        (b"/usr/bin/rmdir\0", RMDIR_IMAGE),
-                        (b"/usr/bin/echo\0", ECHO_IMAGE),
-                        (b"/usr/bin/shutdown\0", SHUTDOWN_IMAGE),
-                        (b"/usr/bin/reboot\0", REBOOT_IMAGE),
-                        (b"/usr/bin/sudo\0", SUDO_IMAGE),
-                    ];
-                    for (path, image) in utilities {
-                        if !install_embedded(path, image) {
-                            exit(252);
-                        }
-                    }
+                if !install_utilities() {
+                    exit(252);
                 }
                 // Pipe + signal round. Neither half may spin-wait for the
                 // other process: user tasks only switch cooperatively (a
@@ -1495,6 +1702,96 @@ fn init_main() -> i32 {
                         Ok(waited) if waited == sleeper_pid && status == 143 => {}
                         _ => exit(262),
                     }
+                    // Kill-utility round: spawn the sleep utility (it
+                    // parks in the sleep syscall), then run the kill
+                    // utility against it. The parent blocks in wait for
+                    // the killer first, so neither side spins.
+                    {
+                        let sleep_path = match core::ffi::CStr::from_bytes_with_nul(
+                            b"/usr/bin/sleep\0",
+                        ) {
+                            Ok(path) => path,
+                            Err(_) => exit(264),
+                        };
+                        let sleeper_pid = match rustix_user::spawn_path_argv(
+                            sleep_path,
+                            &["sleep", "60"],
+                            &[],
+                            2,
+                        ) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(264),
+                        };
+                        let mut pid_digits = [0u8; 20];
+                        let mut pid_len = 0usize;
+                        let mut value = sleeper_pid;
+                        loop {
+                            pid_digits[pid_len] = b'0' + (value % 10) as u8;
+                            pid_len += 1;
+                            value /= 10;
+                            if value == 0 {
+                                break;
+                            }
+                        }
+                        pid_digits[..pid_len].reverse();
+                        let pid_text = match core::str::from_utf8(&pid_digits[..pid_len]) {
+                            Ok(text) => text,
+                            Err(_) => exit(264),
+                        };
+                        let kill_path = match core::ffi::CStr::from_bytes_with_nul(
+                            b"/usr/bin/kill\0",
+                        ) {
+                            Ok(path) => path,
+                            Err(_) => exit(265),
+                        };
+                        let killer_pid = match rustix_user::spawn_path_argv(
+                            kill_path,
+                            &["kill", pid_text],
+                            &[],
+                            2,
+                        ) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(265),
+                        };
+                        let mut killer_status = i32::MIN;
+                        match rustix_user::wait(killer_pid, Some(&mut killer_status)) {
+                            Ok(waited) => {
+                                let _ = rustix_user::write_fmt(
+                                    rustix_user::STDOUT,
+                                    format_args!(
+                                        "rustix-init: kill round killer waited={waited} status={killer_status} sleeper={sleeper_pid}\n"
+                                    ),
+                                );
+                                if waited != killer_pid || killer_status != 0 {
+                                    exit(266);
+                                }
+                            }
+                            Err(_) => exit(266),
+                        }
+                        let mut sleeper_status = i32::MIN;
+                        match rustix_user::wait(sleeper_pid, Some(&mut sleeper_status)) {
+                            Ok(waited) => {
+                                let _ = rustix_user::write_fmt(
+                                    rustix_user::STDOUT,
+                                    format_args!(
+                                        "rustix-init: kill round sleeper waited={waited} status={sleeper_status}\n"
+                                    ),
+                                );
+                                if waited != sleeper_pid || sleeper_status != 143 {
+                                    exit(267);
+                                }
+                            }
+                            Err(_) => exit(267),
+                        }
+                        if rustix_user::write_all(
+                            rustix_user::STDOUT,
+                            b"rustix-init: kill utility terminated sleeper\n",
+                        )
+                        .is_err()
+                        {
+                            exit(268);
+                        }
+                    }
                     if rustix_user::close(read_fd).is_err() {
                         exit(263);
                     }
@@ -1581,6 +1878,74 @@ fn init_main() -> i32 {
 
         42
     }
+}
+
+/// Install every command utility into `/usr/bin` (byte-compare skip in
+/// `install_embedded`). `#[inline(never)]`: the 38-entry table lives in
+/// this frame, not in `init_main`'s — the boot init stack is a handful of
+/// pages and the table alone pushed it into the guard page.
+#[cfg(all(
+    not(rustix_fault_probe),
+    not(rustix_child_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+#[inline(never)]
+fn install_utilities() -> bool {
+    let utilities: [(&[u8], &[u8]); 38] = [
+        (b"/usr/bin/cat\0", CAT_IMAGE),
+        (b"/usr/bin/ls\0", LS_IMAGE),
+        (b"/usr/bin/mkdir\0", MKDIR_IMAGE),
+        (b"/usr/bin/touch\0", TOUCH_IMAGE),
+        (b"/usr/bin/cp\0", CP_IMAGE),
+        (b"/usr/bin/mv\0", MV_IMAGE),
+        (b"/usr/bin/rm\0", RM_IMAGE),
+        (b"/usr/bin/rmdir\0", RMDIR_IMAGE),
+        (b"/usr/bin/echo\0", ECHO_IMAGE),
+        (b"/usr/bin/shutdown\0", SHUTDOWN_IMAGE),
+        (b"/usr/bin/reboot\0", REBOOT_IMAGE),
+        (b"/usr/bin/sudo\0", SUDO_IMAGE),
+        (b"/usr/bin/editt\0", EDITT_IMAGE),
+        (b"/usr/bin/head\0", HEAD_IMAGE),
+        (b"/usr/bin/tail\0", TAIL_IMAGE),
+        (b"/usr/bin/wc\0", WC_IMAGE),
+        (b"/usr/bin/grep\0", GREP_IMAGE),
+        (b"/usr/bin/find\0", FIND_IMAGE),
+        (b"/usr/bin/du\0", DU_IMAGE),
+        (b"/usr/bin/stat\0", STAT_IMAGE),
+        (b"/usr/bin/chmod\0", CHMOD_IMAGE),
+        (b"/usr/bin/cksum\0", CKSUM_IMAGE),
+        (b"/usr/bin/sha256sum\0", SHA256SUM_IMAGE),
+        (b"/usr/bin/base64\0", BASE64_IMAGE),
+        (b"/usr/bin/env\0", ENV_IMAGE),
+        (b"/usr/bin/printenv\0", PRINTENV_IMAGE),
+        (b"/usr/bin/whoami\0", WHOAMI_IMAGE),
+        (b"/usr/bin/id\0", ID_IMAGE),
+        (b"/usr/bin/date\0", DATE_IMAGE),
+        (b"/usr/bin/uname\0", UNAME_IMAGE),
+        (b"/usr/bin/ps\0", PS_IMAGE),
+        (b"/usr/bin/kill\0", KILL_IMAGE),
+        (b"/usr/bin/test\0", TEST_IMAGE),
+        (b"/usr/bin/sleep\0", SLEEP_IMAGE),
+        (b"/usr/bin/true\0", TRUE_IMAGE),
+        (b"/usr/bin/false\0", FALSE_IMAGE),
+        (b"/usr/bin/pwd\0", PWD_IMAGE),
+        (b"/usr/bin/[\0", TEST_IMAGE),
+    ];
+    for (path, image) in utilities {
+        if !install_embedded(path, image) {
+            let _ = rustix_user::write_all(
+                rustix_user::STDOUT,
+                b"rustix-init: utility install failed: ",
+            );
+            let _ = rustix_user::write_all(rustix_user::STDOUT, &path[..path.len() - 1]);
+            let _ = rustix_user::write_all(rustix_user::STDOUT, b"\n");
+            exit(252);
+        }
+    }
+    true
 }
 
 /// Install one embedded payload at a NUL-terminated path, reporting success

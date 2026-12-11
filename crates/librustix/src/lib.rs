@@ -12,6 +12,11 @@
 //!   macros) with complete-write semantics;
 //! - process exit, spawn-from-memory, `exec`, and child `wait`
 //!   ([`process`]);
+//! - identity, rename/chmod, sleep, and process listing ([`process`]),
+//!   full file metadata and tree walking ([`io`]), wall/monotonic clocks
+//!   and civil-calendar conversion ([`time`]), small pure helpers for the
+//!   command utilities ([`parse`], [`hash`]), and large anonymous-region
+//!   buffers ([`mem`]);
 //! - the opt-in mmap-backed global allocator ([`UserAllocator`]).
 //!
 //! ## Startup contract for applications
@@ -125,6 +130,11 @@ fn path_buffer(path: &str) -> Result<([u8; rustix_user::MAX_PATH_BYTES + 1], usi
     let mut buffer = [0u8; rustix_user::MAX_PATH_BYTES + 1];
     buffer[..bytes.len()].copy_from_slice(bytes);
     Ok((buffer, bytes.len()))
+}
+
+/// View a NUL-terminated slice produced by [`path_buffer`] as a `CStr`.
+fn cstr(bytes: &[u8]) -> Result<&core::ffi::CStr, Error> {
+    core::ffi::CStr::from_bytes_with_nul(bytes).map_err(|_| Error::InvalidArgument)
 }
 
 impl From<rustix_user::SyscallError> for Error {
@@ -513,6 +523,31 @@ pub mod io {
         rustix_user::rmdir(c_path(&buffer[..len + 1])?).map_err(Error::from)
     }
 
+    /// Full metadata from [`metadata`] (syscall 41, ABI 1.10): everything
+    /// [`stat`] reports plus the persisted mode and owner identity.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct Metadata {
+        pub size: u64,
+        pub mode: u16,
+        pub is_directory: bool,
+        pub owner_uid: u32,
+        pub owner_gid: u32,
+    }
+
+    /// Fetch full metadata for a path (syscall 41).
+    pub fn metadata(path: &str) -> Result<Metadata, Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        let mut raw = rustix_user::FileMetadataFull::default();
+        rustix_user::metadata(super::cstr(&buffer[..len + 1])?, &mut raw)?;
+        Ok(Metadata {
+            size: raw.size,
+            mode: raw.mode,
+            is_directory: raw.is_directory,
+            owner_uid: raw.owner_uid,
+            owner_gid: raw.owner_gid,
+        })
+    }
+
     /// Stat a path (syscall 30).
     pub fn stat(path: &str) -> Result<FileMetadata, Error> {
         let (buffer, len) = super::path_buffer(path)?;
@@ -534,12 +569,187 @@ pub mod io {
         buffer: &'a mut [u8],
         entries: &mut [DirectoryEntry<'a>],
     ) -> Result<(usize, bool), Error> {
+        list_directory_from(path, buffer, entries, 0)
+    }
+
+    /// List a directory starting at record `offset_records` (syscall 45,
+    /// ABI 1.10), paging past the first bufferful: same return contract
+    /// as [`list_directory`], with `truncated` reporting whether the
+    /// returned page filled `entries`/`buffer` completely.
+    pub fn list_directory_from<'a>(
+        path: &str,
+        buffer: &'a mut [u8],
+        entries: &mut [DirectoryEntry<'a>],
+        offset_records: u64,
+    ) -> Result<(usize, bool), Error> {
         let (path_buffer, path_len) = super::path_buffer(path)?;
-        let count = rustix_user::list_directory(c_path(&path_buffer[..path_len + 1])?, buffer)?;
+        let count = rustix_user::list_directory_from(
+            c_path(&path_buffer[..path_len + 1])?,
+            buffer,
+            offset_records,
+        )?;
         parse_directory_records(
             &buffer[..count * rustix_user::DIRECTORY_RECORD_BYTES],
             entries,
         )
+    }
+
+    /// Maximum directory depth [`walk_tree`] descends.
+    pub const WALK_MAX_DEPTH: usize = 16;
+
+    /// One owned directory entry copied out of a listing page.
+    struct WalkEntry {
+        name: [u8; 32],
+        name_len: usize,
+        is_directory: bool,
+        size: u64,
+    }
+
+    #[derive(Clone, Copy)]
+    struct WalkFrame {
+        path: [u8; 256],
+        len: usize,
+        next_record: u64,
+    }
+
+    /// Depth-first walk of the tree at `root` (inclusive): `visit` runs
+    /// for the root first, then for every entry below it in directory
+    /// order, with `(path, is_directory, size)`. Directories are entered
+    /// between their parent's entry visit and the parent's next sibling.
+    ///
+    /// Bounded: at most [`WALK_MAX_DEPTH`] nested directories (deeper
+    /// trees fail with [`Error::TooBig`]), paths fit the 255-byte kernel
+    /// path limit, and each directory is paged through the caller buffer
+    /// one record at a time (re-listing after each descent, which the
+    /// cooperative runtime keeps consistent). The first visitor error
+    /// stops the walk and is returned. `buffer` is caller scratch of at
+    /// least one 48-byte record.
+    pub fn walk_tree(
+        root: &str,
+        buffer: &mut [u8],
+        visit: &mut dyn FnMut(&str, bool, u64) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        if buffer.len() < rustix_user::DIRECTORY_RECORD_BYTES {
+            return Err(Error::InvalidArgument);
+        }
+        let root_metadata = stat(root)?;
+        visit(root, root_metadata.is_directory, root_metadata.size)?;
+        if !root_metadata.is_directory {
+            return Ok(());
+        }
+        let mut stack = [WalkFrame {
+            path: [0; 256],
+            len: 0,
+            next_record: 0,
+        }; WALK_MAX_DEPTH];
+        let mut depth = 0usize;
+        push_walk_frame(&mut stack, &mut depth, root)?;
+        let mut child_path = [0u8; 256];
+        while depth > 0 {
+            let parent_len = stack[depth - 1].len;
+            let parent = core::str::from_utf8(&stack[depth - 1].path[..parent_len])
+                .map_err(|_| Error::InvalidArgument)?;
+            let offset = stack[depth - 1].next_record;
+            // The helper returns owned copies, so its `entries`/`buffer`
+            // borrows end at the call: descending and re-listing can then
+            // reuse both scratch buffers.
+            enum Next {
+                Pop,
+                Entry(WalkEntry),
+            }
+            let next = match next_walk_entry(parent, buffer, offset)? {
+                None => Next::Pop,
+                Some(entry) => Next::Entry(entry),
+            };
+            match next {
+                Next::Pop => {
+                    depth -= 1;
+                }
+                Next::Entry(entry) => {
+                    let name = entry.name;
+                    let name_len = entry.name_len;
+                    let is_directory = entry.is_directory;
+                    let size = entry.size;
+                    stack[depth - 1].next_record += 1;
+                    let parent = core::str::from_utf8(&stack[depth - 1].path[..parent_len])
+                        .map_err(|_| Error::InvalidArgument)?;
+                    let child_name = core::str::from_utf8(&name[..name_len])
+                        .map_err(|_| Error::InvalidArgument)?;
+                    let child =
+                        join_path_into(parent, child_name, &mut child_path).ok_or(Error::TooBig)?;
+                    visit(child, is_directory, size)?;
+                    if is_directory {
+                        // Copy the child path into its own frame before the
+                        // next listing overwrites the shared scratch buffer.
+                        let child_len = child.len();
+                        let mut frame_path = [0u8; 256];
+                        frame_path[..child_len].copy_from_slice(child.as_bytes());
+                        push_walk_frame_bytes(&mut stack, &mut depth, &frame_path, child_len)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// List one page at `offset` and copy out its first entry, or `None`
+    /// when the directory is exhausted at that offset. The parsed-entry
+    /// scratch lives only for the call, so the returned name bytes are
+    /// fully owned.
+    fn next_walk_entry(
+        parent: &str,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> Result<Option<WalkEntry>, Error> {
+        let mut entries = [DirectoryEntry {
+            name: "",
+            is_directory: false,
+            size: 0,
+        }; 16];
+        let (count, _truncated) = list_directory_from(parent, buffer, &mut entries, offset)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        let entry = entries[0];
+        let mut name = [0u8; 32];
+        name[..entry.name.len()].copy_from_slice(entry.name.as_bytes());
+        Ok(Some(WalkEntry {
+            name,
+            name_len: entry.name.len(),
+            is_directory: entry.is_directory,
+            size: entry.size,
+        }))
+    }
+
+    fn push_walk_frame(
+        stack: &mut [WalkFrame; WALK_MAX_DEPTH],
+        depth: &mut usize,
+        path: &str,
+    ) -> Result<(), Error> {
+        if path.len() > 256 {
+            return Err(Error::TooBig);
+        }
+        let mut frame_path = [0u8; 256];
+        frame_path[..path.len()].copy_from_slice(path.as_bytes());
+        push_walk_frame_bytes(stack, depth, &frame_path, path.len())
+    }
+
+    fn push_walk_frame_bytes(
+        stack: &mut [WalkFrame; WALK_MAX_DEPTH],
+        depth: &mut usize,
+        path: &[u8; 256],
+        len: usize,
+    ) -> Result<(), Error> {
+        if *depth >= WALK_MAX_DEPTH {
+            return Err(Error::TooBig);
+        }
+        stack[*depth] = WalkFrame {
+            path: *path,
+            len,
+            next_record: 0,
+        };
+        *depth += 1;
+        Ok(())
     }
 
     fn parse_directory_records<'a>(
@@ -1194,6 +1404,107 @@ pub mod process {
         })
     }
 
+    /// This process's kernel-assigned PID (syscall 39, ABI 1.10).
+    pub fn getpid() -> Result<ProcessId, Error> {
+        rustix_user::getpid().map(ProcessId).map_err(Error::from)
+    }
+
+    /// The calling process's uid and primary gid (syscall 40, ABI 1.10).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct CurrentCredentials {
+        pub uid: u32,
+        pub primary_gid: u32,
+    }
+
+    /// Read the calling process's recorded credentials.
+    pub fn current_credentials() -> Result<CurrentCredentials, Error> {
+        let mut raw = rustix_user::CurrentCredentials::default();
+        rustix_user::get_credentials(&mut raw)?;
+        Ok(CurrentCredentials {
+            uid: raw.uid,
+            primary_gid: raw.primary_gid,
+        })
+    }
+
+    /// Rename `old_path` to `new_path` (syscall 37, ABI 1.10).
+    /// Non-replacing: an existing destination fails with
+    /// [`Error::AlreadyExists`]; renaming onto itself is a no-op.
+    pub fn rename(old_path: &str, new_path: &str) -> Result<(), Error> {
+        let (old_buffer, old_len) = super::path_buffer(old_path)?;
+        let (new_buffer, new_len) = super::path_buffer(new_path)?;
+        rustix_user::rename(
+            super::cstr(&old_buffer[..old_len + 1])?,
+            super::cstr(&new_buffer[..new_len + 1])?,
+        )
+        .map_err(Error::from)
+    }
+
+    /// Change `path`'s mode bits (syscall 38, ABI 1.10). RWFS supports
+    /// rwx plus the sticky bit (directories only); setuid/setgid bits
+    /// are rejected by the kernel.
+    pub fn chmod(path: &str, mode: u16) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        rustix_user::chmod(super::cstr(&buffer[..len + 1])?, u64::from(mode)).map_err(Error::from)
+    }
+
+    /// Park the calling process for `nanos` (syscall 44, ABI 1.10),
+    /// rounded up to whole PIT ticks by the kernel.
+    pub fn sleep_nanos(nanos: u64) -> Result<(), Error> {
+        rustix_user::sleep(nanos).map_err(Error::from)
+    }
+
+    /// Maximum `list_processes` buffer size (four records).
+    pub use rustix_user::MAX_PROCESS_LIST_BYTES;
+
+    /// One process record from [`list_processes`] (syscall 43, ABI 1.10).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ProcessInfo {
+        pub pid: ProcessId,
+        pub parent: ProcessId,
+        pub exited: bool,
+    }
+
+    /// Snapshot live processes into caller storage. Returns
+    /// `(count, truncated)`: records written into `out`, and whether the
+    /// kernel had more records than `buffer`/`out` could hold.
+    pub fn list_processes(
+        buffer: &mut [u8],
+        out: &mut [ProcessInfo],
+    ) -> Result<(usize, bool), Error> {
+        let count = rustix_user::list_processes(buffer)?;
+        parse_process_records(&buffer[..count * rustix_user::PROCESS_RECORD_BYTES], out)
+    }
+
+    fn parse_process_records(
+        bytes: &[u8],
+        out: &mut [ProcessInfo],
+    ) -> Result<(usize, bool), Error> {
+        if !bytes
+            .len()
+            .is_multiple_of(rustix_user::PROCESS_RECORD_BYTES)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let mut count = 0usize;
+        for record in bytes.as_chunks::<{ rustix_user::PROCESS_RECORD_BYTES }>().0 {
+            if count >= out.len() {
+                return Ok((count, true));
+            }
+            let exited = match record[16] {
+                rustix_user::PROCESS_STATE_RUNNING => false,
+                rustix_user::PROCESS_STATE_EXITED => true,
+                _ => return Err(Error::InvalidArgument),
+            };
+            out[count] = ProcessInfo {
+                pid: ProcessId(u64::from_le_bytes(record[0..8].try_into().unwrap())),
+                parent: ProcessId(u64::from_le_bytes(record[8..16].try_into().unwrap())),
+                exited,
+            };
+            count += 1;
+        }
+        Ok((count, false))
+    }
+
     /// Power off through the validated ACPI S5 transition (syscall 32,
     /// root only). The kernel flushes writable mounts first; on success
     /// the machine powers off and this call never returns.
@@ -1292,6 +1603,602 @@ pub mod process {
             assert_eq!(args.env("MISSING"), None);
             assert_eq!(args.envp().len(), 2);
         }
+
+        #[test]
+        fn process_records_parse_pid_parent_and_state() {
+            use super::{parse_process_records, ProcessId, ProcessInfo};
+            let mut records = [0u8; 48];
+            records[0..8].copy_from_slice(&7u64.to_le_bytes());
+            records[8..16].copy_from_slice(&3u64.to_le_bytes());
+            records[16] = rustix_user::PROCESS_STATE_RUNNING;
+            records[24..32].copy_from_slice(&9u64.to_le_bytes());
+            records[24 + 8..24 + 16].copy_from_slice(&7u64.to_le_bytes());
+            records[24 + 16] = rustix_user::PROCESS_STATE_EXITED;
+            let mut out = [ProcessInfo {
+                pid: ProcessId(0),
+                parent: ProcessId(0),
+                exited: false,
+            }; 4];
+            let (count, truncated) = parse_process_records(&records, &mut out).unwrap();
+            assert_eq!(count, 2);
+            assert!(!truncated);
+            assert_eq!(
+                out[0],
+                ProcessInfo {
+                    pid: ProcessId(7),
+                    parent: ProcessId(3),
+                    exited: false,
+                }
+            );
+            assert_eq!(
+                out[1],
+                ProcessInfo {
+                    pid: ProcessId(9),
+                    parent: ProcessId(7),
+                    exited: true,
+                }
+            );
+            assert!(parse_process_records(&records[..47], &mut out).is_err());
+            let mut bad = records;
+            bad[16] = 9;
+            assert!(parse_process_records(&bad, &mut out).is_err());
+            let (count, truncated) = parse_process_records(&records, &mut out[..1]).unwrap();
+            assert_eq!((count, truncated), (1, true));
+        }
+    }
+}
+
+/// Clock reads (syscall 42, ABI 1.10) and pure civil-calendar conversion
+/// for formatting wall-clock timestamps in UTC.
+pub mod time {
+    use super::Error;
+
+    /// Broken-down UTC date/time from [`civil_from_unix`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DateTime {
+        pub year: i64,
+        pub month: u32,
+        pub day: u32,
+        pub hour: u32,
+        pub minute: u32,
+        pub second: u32,
+    }
+
+    /// Monotonic nanoseconds since the kernel tick origin. Ticks advance
+    /// only while the kernel schedules (cooperative parks), so this clock
+    /// measures scheduled time, not spinning-user time.
+    pub fn monotonic_nanos() -> Result<u64, Error> {
+        rustix_user::monotonic_nanos().map_err(Error::from)
+    }
+
+    /// Wall-clock Unix seconds from the CMOS RTC (UTC assumed; the RTC is
+    /// sampled fresh per call).
+    pub fn wall_unix_seconds() -> Result<u64, Error> {
+        rustix_user::wall_unix_seconds().map_err(Error::from)
+    }
+
+    /// Convert Unix seconds to a broken-down UTC date/time (proleptic
+    /// Gregorian calendar, Howard Hinnant's civil-from-days algorithm).
+    /// Pure and allocation-free; valid for any `u64` second count whose
+    /// year fits `i64` (every realistic RTC reading).
+    pub fn civil_from_unix(unix_seconds: u64) -> DateTime {
+        let days = (unix_seconds / 86_400) as i64;
+        let secs_of_day = unix_seconds % 86_400;
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let mut year = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        if month <= 2 {
+            year += 1;
+        }
+        DateTime {
+            year,
+            month: month as u32,
+            day: day as u32,
+            hour: (secs_of_day / 3_600) as u32,
+            minute: ((secs_of_day % 3_600) / 60) as u32,
+            second: (secs_of_day % 60) as u32,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::civil_from_unix;
+
+        #[test]
+        fn civil_conversion_matches_known_timestamps() {
+            let epoch = civil_from_unix(0);
+            assert_eq!(
+                epoch,
+                super::DateTime {
+                    year: 1970,
+                    month: 1,
+                    day: 1,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                }
+            );
+            let y2k = civil_from_unix(946_684_800);
+            assert_eq!((y2k.year, y2k.month, y2k.day), (2000, 1, 1));
+            // 2024-02-29 23:59:59 UTC (leap day), then the rollover.
+            let leap = civil_from_unix(1_709_251_199);
+            assert_eq!(
+                (
+                    leap.year,
+                    leap.month,
+                    leap.day,
+                    leap.hour,
+                    leap.minute,
+                    leap.second
+                ),
+                (2024, 2, 29, 23, 59, 59)
+            );
+            let march = civil_from_unix(1_709_251_200);
+            assert_eq!(
+                (march.year, march.month, march.day, march.hour),
+                (2024, 3, 1, 0)
+            );
+        }
+    }
+}
+
+/// Small allocation-free parsers shared by the command utilities.
+pub mod parse {
+    /// Parse an unsigned integer in `radix` (2..=36). Rejects empty input,
+    /// signs, whitespace, prefixes (`0x`), and overflow.
+    pub fn parse_u64_radix(text: &str, radix: u32) -> Option<u64> {
+        if !(2..=36).contains(&radix) || text.is_empty() {
+            return None;
+        }
+        let mut value: u64 = 0;
+        for digit in text.bytes() {
+            let digit = char::from(digit).to_digit(radix)? as u64;
+            value = value.checked_mul(radix as u64)?.checked_add(digit)?;
+        }
+        Some(value)
+    }
+
+    /// Parse a decimal unsigned integer.
+    pub fn parse_decimal(text: &str) -> Option<u64> {
+        parse_u64_radix(text, 10)
+    }
+
+    /// Parse an octal unsigned integer (the `chmod` operand form).
+    pub fn parse_octal(text: &str) -> Option<u64> {
+        parse_u64_radix(text, 8)
+    }
+
+    /// Parse a decimal-seconds duration (`"3"`, `"1.5"`) into nanoseconds.
+    /// At most nine fractional digits (nanosecond resolution); overflow
+    /// and malformed forms return `None`. The 24-hour kernel cap is the
+    /// caller's (or kernel's) rejection, not applied here.
+    pub fn parse_duration_nanos(text: &str) -> Option<u64> {
+        let (whole_text, fraction_text) = match text.split_once('.') {
+            Some((whole, fraction)) => (whole, Some(fraction)),
+            None => (text, None),
+        };
+        let seconds = parse_decimal(whole_text)?;
+        let mut nanos = seconds.checked_mul(1_000_000_000)?;
+        if let Some(fraction) = fraction_text {
+            if fraction.is_empty() || fraction.len() > 9 {
+                return None;
+            }
+            let mut scale = 100_000_000u64;
+            for digit in fraction.bytes() {
+                if !digit.is_ascii_digit() {
+                    return None;
+                }
+                nanos = nanos.checked_add(u64::from(digit - b'0') * scale)?;
+                scale /= 10;
+            }
+        }
+        Some(nanos)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{parse_decimal, parse_duration_nanos, parse_octal, parse_u64_radix};
+
+        #[test]
+        fn radix_parsing_accepts_digits_and_rejects_junk() {
+            assert_eq!(parse_decimal("0"), Some(0));
+            assert_eq!(parse_decimal("12345"), Some(12345));
+            assert_eq!(parse_octal("755"), Some(0o755));
+            assert_eq!(parse_octal("1777"), Some(0o1777));
+            assert_eq!(parse_u64_radix("ff", 16), Some(255));
+            assert_eq!(parse_decimal(""), None);
+            assert_eq!(parse_decimal("-1"), None);
+            assert_eq!(parse_decimal("+1"), None);
+            assert_eq!(parse_decimal(" 1"), None);
+            assert_eq!(parse_decimal("1 "), None);
+            assert_eq!(parse_decimal("0x10"), None);
+            assert_eq!(parse_decimal("12a3"), None);
+            assert_eq!(parse_octal("8"), None);
+            assert_eq!(parse_decimal("18446744073709551615"), Some(u64::MAX));
+            assert_eq!(parse_decimal("18446744073709551616"), None);
+        }
+
+        #[test]
+        fn duration_parsing_handles_fractions_and_bounds() {
+            assert_eq!(parse_duration_nanos("0"), Some(0));
+            assert_eq!(parse_duration_nanos("3"), Some(3_000_000_000));
+            assert_eq!(parse_duration_nanos("1.5"), Some(1_500_000_000));
+            assert_eq!(parse_duration_nanos("0.25"), Some(250_000_000));
+            assert_eq!(parse_duration_nanos("0.000000001"), Some(1));
+            assert_eq!(parse_duration_nanos("1."), None);
+            assert_eq!(parse_duration_nanos(".5"), None);
+            assert_eq!(parse_duration_nanos("1.5.2"), None);
+            assert_eq!(parse_duration_nanos("1.0000000001"), None);
+            assert_eq!(parse_duration_nanos("abc"), None);
+            assert_eq!(parse_duration_nanos("18446744074"), None);
+        }
+    }
+}
+
+/// Pure hash/checksum primitives for the command utilities: SHA-256
+/// (FIPS 180-4) and the two CRC-32 forms (`cksum` uses the POSIX
+/// MSB-first variant with a length suffix; [`crc32_ieee`] is the usual
+/// reflected zlib CRC). Bitwise implementations keep the SDK free of
+/// large tables; inputs here are bounded files.
+pub mod hash {
+    const SHA256_K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    /// Incremental SHA-256 hasher.
+    #[derive(Clone)]
+    pub struct Sha256 {
+        state: [u32; 8],
+        buffer: [u8; 64],
+        buffer_len: usize,
+        total_len: u64,
+    }
+
+    impl Sha256 {
+        /// Create a hasher fed with no input yet.
+        pub fn new() -> Self {
+            Self {
+                state: [
+                    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
+                    0x1f83d9ab, 0x5be0cd19,
+                ],
+                buffer: [0; 64],
+                buffer_len: 0,
+                total_len: 0,
+            }
+        }
+
+        /// Feed one chunk of input.
+        pub fn update(&mut self, mut data: &[u8]) {
+            self.total_len = self.total_len.wrapping_add(data.len() as u64);
+            if self.buffer_len > 0 {
+                let take = (64 - self.buffer_len).min(data.len());
+                self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+                self.buffer_len += take;
+                data = &data[take..];
+                if self.buffer_len == 64 {
+                    let block = self.buffer;
+                    self.compress(&block);
+                    self.buffer_len = 0;
+                }
+            }
+            while data.len() >= 64 {
+                let (block, rest) = data.split_at(64);
+                let mut block_array = [0u8; 64];
+                block_array.copy_from_slice(block);
+                self.compress(&block_array);
+                data = rest;
+            }
+            if !data.is_empty() {
+                self.buffer[..data.len()].copy_from_slice(data);
+                self.buffer_len = data.len();
+            }
+        }
+
+        /// Finish and return the 32-byte digest.
+        pub fn finish(mut self) -> [u8; 32] {
+            let bit_len = self.total_len.wrapping_mul(8);
+            self.update(&[0x80]);
+            while self.buffer_len != 56 {
+                self.update(&[0]);
+                // `update` grows total_len; the loop keys on buffer_len
+                // only, and the appended length below uses the snapshot.
+            }
+            // Append the length without feeding it through `update`
+            // (which would count it as message bytes).
+            self.buffer[56..64].copy_from_slice(&bit_len.to_be_bytes());
+            let block = self.buffer;
+            self.compress(&block);
+            let mut digest = [0u8; 32];
+            for (index, word) in self.state.iter().enumerate() {
+                digest[index * 4..index * 4 + 4].copy_from_slice(&word.to_be_bytes());
+            }
+            digest
+        }
+
+        fn compress(&mut self, block: &[u8; 64]) {
+            let mut w = [0u32; 64];
+            for index in 0..16 {
+                w[index] = u32::from_be_bytes([
+                    block[index * 4],
+                    block[index * 4 + 1],
+                    block[index * 4 + 2],
+                    block[index * 4 + 3],
+                ]);
+            }
+            for index in 16..64 {
+                let s0 = w[index - 15].rotate_right(7)
+                    ^ w[index - 15].rotate_right(18)
+                    ^ (w[index - 15] >> 3);
+                let s1 = w[index - 2].rotate_right(17)
+                    ^ w[index - 2].rotate_right(19)
+                    ^ (w[index - 2] >> 10);
+                w[index] = w[index - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[index - 7])
+                    .wrapping_add(s1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h) = (
+                self.state[0],
+                self.state[1],
+                self.state[2],
+                self.state[3],
+                self.state[4],
+                self.state[5],
+                self.state[6],
+                self.state[7],
+            );
+            for index in 0..64 {
+                let big_s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = h
+                    .wrapping_add(big_s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(SHA256_K[index])
+                    .wrapping_add(w[index]);
+                let big_s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = big_s0.wrapping_add(maj);
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            self.state[0] = self.state[0].wrapping_add(a);
+            self.state[1] = self.state[1].wrapping_add(b);
+            self.state[2] = self.state[2].wrapping_add(c);
+            self.state[3] = self.state[3].wrapping_add(d);
+            self.state[4] = self.state[4].wrapping_add(e);
+            self.state[5] = self.state[5].wrapping_add(f);
+            self.state[6] = self.state[6].wrapping_add(g);
+            self.state[7] = self.state[7].wrapping_add(h);
+        }
+    }
+
+    impl Default for Sha256 {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    /// One-shot SHA-256 of a complete buffer.
+    pub fn sha256(data: &[u8]) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        hasher.finish()
+    }
+
+    fn crc32_step_reflected(crc: u32, byte: u8) -> u32 {
+        let mut value = crc ^ u32::from(byte);
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                (value >> 1) ^ 0xedb8_8320
+            } else {
+                value >> 1
+            };
+        }
+        value
+    }
+
+    /// Standard reflected CRC-32 (zlib form) of a complete buffer.
+    pub fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in data {
+            crc = crc32_step_reflected(crc, *byte);
+        }
+        !crc
+    }
+
+    fn crc32_step_forward(crc: u32, byte: u8) -> u32 {
+        let mut value = crc ^ (u32::from(byte) << 24);
+        for _ in 0..8 {
+            value = if value & 0x8000_0000 != 0 {
+                (value << 1) ^ 0x04c1_1db7
+            } else {
+                value << 1
+            };
+        }
+        value
+    }
+
+    /// Incremental POSIX `cksum` CRC: MSB-first CRC-32 (initial 0), with
+    /// the byte length fed in little-endian minimal form at [`Self::finish`]
+    /// and the result inverted, matching coreutils `cksum`.
+    #[derive(Clone, Default)]
+    pub struct Cksum {
+        crc: u32,
+        len: u64,
+    }
+
+    impl Cksum {
+        /// Create a hasher fed with no input yet.
+        pub fn new() -> Self {
+            Self::default()
+        }
+
+        /// Feed one chunk of input.
+        pub fn update(&mut self, data: &[u8]) {
+            for byte in data {
+                self.crc = crc32_step_forward(self.crc, *byte);
+            }
+            self.len = self.len.wrapping_add(data.len() as u64);
+        }
+
+        /// Finish with the length suffix applied and the result inverted.
+        pub fn finish(mut self) -> u32 {
+            let mut len = self.len;
+            while len > 0 {
+                self.crc = crc32_step_forward(self.crc, (len & 0xff) as u8);
+                len >>= 8;
+            }
+            !self.crc
+        }
+    }
+
+    /// One-shot POSIX `cksum` CRC of a complete buffer.
+    pub fn cksum(data: &[u8]) -> u32 {
+        let mut hasher = Cksum::new();
+        hasher.update(data);
+        hasher.finish()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{cksum, crc32_ieee, sha256, Sha256};
+
+        fn hex(bytes: &[u8]) -> [u8; 64] {
+            const DIGITS: &[u8; 16] = b"0123456789abcdef";
+            let mut out = [0u8; 64];
+            for (index, byte) in bytes.iter().enumerate() {
+                out[index * 2] = DIGITS[(byte >> 4) as usize];
+                out[index * 2 + 1] = DIGITS[(byte & 0xf) as usize];
+            }
+            out
+        }
+
+        #[test]
+        fn sha256_matches_fips_180_4_vectors() {
+            assert_eq!(
+                &hex(&sha256(b"")),
+                b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            );
+            assert_eq!(
+                &hex(&sha256(b"abc")),
+                b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            );
+            assert_eq!(
+                &hex(&sha256(
+                    b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+                )),
+                b"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+            );
+        }
+
+        #[test]
+        fn sha256_streaming_matches_one_shot_across_block_boundaries() {
+            let data = [b'a'; 1000];
+            let expected = sha256(&data);
+            let mut hasher = Sha256::new();
+            for chunk in data.chunks(7) {
+                hasher.update(chunk);
+            }
+            assert_eq!(hasher.finish(), expected);
+            // Padding-boundary lengths (55/56/64 bytes) agree one-shot vs
+            // streamed, covering the two-block padding path.
+            for len in [55usize, 56, 57, 63, 64, 65, 119, 120] {
+                let data: alloc::vec::Vec<u8> = (0..len).map(|i| i as u8).collect();
+                let mut hasher = Sha256::new();
+                hasher.update(&data[..len / 2]);
+                hasher.update(&data[len / 2..]);
+                assert_eq!(hasher.finish(), sha256(&data), "len {len}");
+            }
+        }
+
+        extern crate alloc;
+
+        #[test]
+        fn crc_variants_match_known_answers() {
+            // zlib CRC-32 check value for "123456789".
+            assert_eq!(crc32_ieee(b"123456789"), 0xcbf4_3926);
+            assert_eq!(crc32_ieee(b""), 0);
+            // POSIX cksum: empty input inverts the initial 0.
+            assert_eq!(cksum(b""), 0xffff_ffff);
+            // coreutils `cksum` of "hello\n" (verified against the tool).
+            assert_eq!(cksum(b"hello\n"), 3_015_617_425);
+        }
+    }
+}
+
+/// Large anonymous regions for buffers that exceed the size-class
+/// allocator's 2048-byte block cap (editor buffers, file staging).
+pub mod mem {
+    use super::Error;
+
+    /// A zero-filled RW/NX anonymous region (up to the kernel's 1 MiB
+    /// bound). Unmaps on drop; process exit reclaims regardless.
+    pub struct Region {
+        pages: Option<rustix_user::MappedPages>,
+    }
+
+    impl Region {
+        /// Allocate a zero-filled region holding at least `requested`
+        /// bytes (rounded up to whole pages by the kernel).
+        pub fn allocate(requested: usize) -> Result<Self, Error> {
+            rustix_user::mmap_region(requested)
+                .map(|pages| Self { pages: Some(pages) })
+                .map_err(Error::from)
+        }
+
+        /// The mapped byte length (page-rounded).
+        pub fn len(&self) -> usize {
+            self.pages.as_ref().map_or(0, |pages| pages.length())
+        }
+
+        /// Whether the region holds zero bytes (never after `allocate`).
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Mutable view of the whole region. Rustix processes are
+        /// single-threaded and the mapping is exclusively owned, so the
+        /// slice cannot alias.
+        pub fn as_mut_slice(&mut self) -> &mut [u8] {
+            match &mut self.pages {
+                Some(pages) => {
+                    // SAFETY: `pages` is a live kernel mapping of exactly
+                    // `pages.length()` writable bytes owned by this Region.
+                    unsafe { core::slice::from_raw_parts_mut(pages.as_mut_ptr(), pages.length()) }
+                }
+                None => &mut [],
+            }
+        }
+    }
+
+    impl Drop for Region {
+        fn drop(&mut self) {
+            if let Some(pages) = self.pages.take() {
+                let _ = rustix_user::munmap_region(pages);
+            }
+        }
     }
 }
 
@@ -1302,7 +2209,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_0009);
+        assert_eq!(ABI_VERSION, 0x0001_000a);
     }
 
     #[test]

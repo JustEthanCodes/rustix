@@ -468,6 +468,12 @@ fn print_help() {
         "  Utilities in /usr/bin: ls cat cp mv mkdir touch rm rmdir echo sudo shutdown reboot userctl"
     );
     let _ = librustix::println!(
+        "  More tools: editt head tail wc grep find du stat chmod cksum sha256sum base64"
+    );
+    let _ = librustix::println!(
+        "  env printenv whoami id date uname ps kill test sleep true false pwd"
+    );
+    let _ = librustix::println!(
         "  Ordinary paths are persistent RWFS; the write/append built-ins take text."
     );
     let _ = librustix::println!(

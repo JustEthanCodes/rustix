@@ -15,7 +15,12 @@ pub const MAX_ELF_LOAD_SEGMENTS: usize = 16;
 /// command utilities) kept growing (87, then 99, then ~151 pages at step 8); per-root
 /// mapping capacity is 256, so a max-size image plus its stack and anonymous
 /// regions is the tight bound to watch as more payloads are embedded.
-pub const MAX_ELF_LOAD_PAGES: usize = 192;
+/// Maximum total load pages across all segments (512 pages = 2 MiB of
+/// mapped image). Raised from 192 when the command-utility set outgrew
+/// the embedded init image (~151 pages at the 12-utility stage, 179 by
+/// Milestone 6b completion); the bound still rejects runaway images
+/// before any frame is allocated.
+pub const MAX_ELF_LOAD_PAGES: usize = 512;
 pub const PAGE_SIZE: u64 = 4096;
 
 const ET_EXEC: u16 = 2;
@@ -1051,7 +1056,7 @@ mod tests {
             Elf64Image::parse(&valid_elf(), 47),
             Err(ElfError::InvalidAddressWidth)
         );
-        assert_eq!(MAX_ELF_LOAD_PAGES, 192);
+        assert_eq!(MAX_ELF_LOAD_PAGES, 512);
         let mut bytes = valid_elf();
         set_load_segment(
             &mut bytes,
@@ -1060,7 +1065,7 @@ mod tests {
             0x2000,
             0x4000_1000,
             128,
-            193 * 4096,
+            (MAX_ELF_LOAD_PAGES as u64 + 1) * 4096,
             0x1000,
         );
         assert_eq!(Elf64Image::parse(&bytes, 48), Err(ElfError::ImageTooLarge));

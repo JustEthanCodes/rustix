@@ -19,12 +19,37 @@ members = [
     "crates/rustix-shutdown",
     "crates/rustix-reboot",
     "crates/rustix-sudo",
+    "crates/rustix-editt",
+    "crates/rustix-head",
+    "crates/rustix-tail",
+    "crates/rustix-wc",
+    "crates/rustix-grep",
+    "crates/rustix-find",
+    "crates/rustix-du",
+    "crates/rustix-stat",
+    "crates/rustix-chmod",
+    "crates/rustix-cksum",
+    "crates/rustix-sha256sum",
+    "crates/rustix-base64",
+    "crates/rustix-env",
+    "crates/rustix-printenv",
+    "crates/rustix-whoami",
+    "crates/rustix-id",
+    "crates/rustix-date",
+    "crates/rustix-uname",
+    "crates/rustix-ps",
+    "crates/rustix-kill",
+    "crates/rustix-test",
+    "crates/rustix-sleep",
+    "crates/rustix-true",
+    "crates/rustix-false",
+    "crates/rustix-pwd",
 ]
 resolver = "3"
 
 [package]
 name = "rustix-kernel"
-version = "0.1.0-m5b"
+version = "0.1.0-m6b"
 edition = "2024"
 build = "build.rs"
 publish = false

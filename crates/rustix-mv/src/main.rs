@@ -1,11 +1,12 @@
 #![no_std]
 #![no_main]
 
-//! `mv` utility (Milestone 6b): move one file by streaming copy + unlink
-//! (the kernel has no rename syscall yet). Semantics mirror the former shell
-//! builtin: a directory destination joins the source basename, and an
-//! existing target is never overwritten. Installed as `/usr/bin/mv`; exit
-//! status is 0 on success, 1 on failure, 2 on usage errors.
+//! `mv` utility (Milestone 6b, rename-based since ABI 1.10): move one
+//! file or directory with the kernel `rename` syscall. Semantics: a
+//! directory destination joins the source basename, and an existing
+//! target is never overwritten (the kernel rename is non-replacing).
+//! Installed as `/usr/bin/mv`; exit status is 0 on success, 1 on
+//! failure, 2 on usage errors.
 
 use core::panic::PanicInfo;
 
@@ -17,7 +18,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
         let _ = librustix::eprintln!("mv: usage: mv SOURCE DEST");
         return 2;
     }
-    match move_file(operands[0], operands[1]) {
+    match move_entry(operands[0], operands[1]) {
         Ok(()) => 0,
         Err(error) => {
             let _ = librustix::eprintln!("mv: {}: {error}", operands[0]);
@@ -26,21 +27,17 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     }
 }
 
-/// Copy `source` to `destination` (directory destinations join the source
-/// basename), refusing an existing target, then unlink the source. The
-/// identical-path case is refused before truncating anything; aliasing
-/// spellings (`./x` vs `x`) are not detected.
-fn move_file(source: &str, destination: &str) -> Result<(), librustix::Error> {
+/// Rename `source` to `destination` (directory destinations join the
+/// source basename). The identical-path spelling is refused before the
+/// syscall; aliasing spellings (`./x` vs `x`) resolve inside the kernel
+/// rename, which treats a rename onto itself as a no-op.
+fn move_entry(source: &str, destination: &str) -> Result<(), librustix::Error> {
     if source == destination {
         return Err(librustix::Error::InvalidArgument);
     }
-    let source_stat = librustix::io::stat(source)?;
-    if source_stat.is_directory {
-        return Err(librustix::Error::IsDirectory);
-    }
-    // Compute the effective destination here because the source unlink
-    // after a successful copy must target the original source path, and
-    // a directory destination resolves to the joined path first.
+    // The source must exist; its kind does not matter (files and
+    // directories both rename, subject to the kernel's cycle check).
+    let _ = librustix::io::stat(source)?;
     let mut joined = [0u8; 512];
     let effective: &str = match librustix::io::stat(destination) {
         Ok(stat) if stat.is_directory => {
@@ -52,16 +49,7 @@ fn move_file(source: &str, destination: &str) -> Result<(), librustix::Error> {
     if effective == source {
         return Err(librustix::Error::InvalidArgument);
     }
-    // `copy_file` streams in bounded chunks internally (the userspace
-    // shell launches externals with 4 pages).
-    librustix::io::copy_file(
-        source,
-        effective,
-        librustix::io::CopyOptions {
-            refuse_existing: true,
-        },
-    )?;
-    librustix::io::unlink(source)
+    librustix::process::rename(source, effective)
 }
 
 #[panic_handler]

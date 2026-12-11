@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_0009;
+pub const ABI_VERSION: u64 = 0x0001_000a;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -53,6 +53,33 @@ pub const SYS_PIPE: u64 = 33;
 pub const SYS_KILL: u64 = 34;
 pub const SYS_TRY_WAIT: u64 = 35;
 pub const SYS_ACCOUNT_INFO: u64 = 36;
+pub const SYS_RENAME: u64 = 37;
+pub const SYS_CHMOD: u64 = 38;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_GET_CREDENTIALS: u64 = 40;
+pub const SYS_METADATA: u64 = 41;
+pub const SYS_CLOCK_TIME: u64 = 42;
+pub const SYS_LIST_PROCESSES: u64 = 43;
+pub const SYS_SLEEP: u64 = 44;
+pub const SYS_LIST_DIRECTORY_FROM: u64 = 45;
+/// Bytes per `list_processes` record (pid, parent, state, padding).
+pub const PROCESS_RECORD_BYTES: usize = 24;
+/// `list_processes` state byte values.
+pub const PROCESS_STATE_RUNNING: u8 = 0;
+pub const PROCESS_STATE_EXITED: u8 = 1;
+/// Maximum `list_processes` buffer (four process slots × 24 bytes).
+pub const MAX_PROCESS_LIST_BYTES: usize = 96;
+/// Bytes written by `get_credentials` and by `metadata` respectively.
+pub const CREDENTIALS_RESULT_BYTES: usize = 8;
+pub const METADATA_RESULT_BYTES: usize = 32;
+/// `clock_time` kinds.
+pub const CLOCK_MONOTONIC: u64 = 0;
+pub const CLOCK_WALL: u64 = 1;
+/// Maximum `sleep` duration accepted by the kernel (24 hours).
+pub const MAX_SLEEP_NANOS: u64 = 86_400_000_000_000;
+/// Maximum raw `chmod` mode accepted at decode (rwx + sticky + setid bits;
+/// the kernel's `FileMode` rejects the setid bits).
+pub const MAX_CHMOD_MODE: u64 = 0o7777;
 /// Bytes per `list_directory` record.
 pub const DIRECTORY_RECORD_BYTES: usize = 48;
 /// Maximum `list_directory` buffer capacity.
@@ -1303,6 +1330,265 @@ fn account_info_with(
     ))
 }
 
+/// Rename `old_path` to `new_path` (syscall 37, ABI 1.10). Non-replacing:
+/// an existing destination fails with [`SyscallError::AlreadyExists`].
+pub fn rename(old_path: &core::ffi::CStr, new_path: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match rename_with(
+        old_path.as_ptr() as u64,
+        old_path.to_bytes().len(),
+        new_path.as_ptr() as u64,
+        new_path.to_bytes().len(),
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn rename_with(
+    old_address: u64,
+    old_len: usize,
+    new_address: u64,
+    new_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if old_len == 0 || old_len > MAX_PATH_BYTES || new_len == 0 || new_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_RENAME, [old_address, new_address, 0, 0, 0, 0]))
+}
+
+/// Change a path's mode bits (syscall 38, ABI 1.10).
+pub fn chmod(path: &core::ffi::CStr, mode: u64) -> Result<(), SyscallError> {
+    match chmod_with(path.as_ptr() as u64, path.to_bytes().len(), mode, syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn chmod_with(
+    path_address: u64,
+    path_len: usize,
+    mode: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES || mode > MAX_CHMOD_MODE {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_CHMOD, [path_address, mode, 0, 0, 0, 0]))
+}
+
+/// The calling process's kernel-assigned PID (syscall 39, ABI 1.10 is a
+/// plain number; this wrapper keeps the raw form). Zero is never returned
+/// for a user process.
+pub fn getpid() -> Result<u64, SyscallError> {
+    decode_result(syscall(SYS_GETPID, [0; 6]))
+}
+
+/// The calling process's uid/primary gid (syscall 40, ABI 1.10), 8 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CurrentCredentials {
+    pub uid: u32,
+    pub primary_gid: u32,
+}
+
+const _: [(); 8] = [(); core::mem::size_of::<CurrentCredentials>()];
+
+/// Read `get_credentials` into `result`.
+pub fn get_credentials(result: &mut CurrentCredentials) -> Result<(), SyscallError> {
+    match get_credentials_with(result as *mut CurrentCredentials as u64, syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn get_credentials_with(
+    result_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if result_address == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_GET_CREDENTIALS, [result_address, 0, 0, 0, 0, 0]))
+}
+
+/// Full metadata written by `metadata` (syscall 41, ABI 1.10), decoded
+/// from the 32-byte wire result by [`FileMetadataFull::from_wire`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileMetadataFull {
+    pub size: u64,
+    pub mode: u16,
+    pub is_directory: bool,
+    pub owner_uid: u32,
+    pub owner_gid: u32,
+}
+
+impl FileMetadataFull {
+    fn from_wire(bytes: &[u8; METADATA_RESULT_BYTES]) -> Result<Self, SyscallError> {
+        let size = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        let mode = u16::from_le_bytes(bytes[8..10].try_into().unwrap());
+        let is_directory = match bytes[10] {
+            0 => false,
+            1 => true,
+            _ => return Err(SyscallError::ResultOutOfRange),
+        };
+        let owner_uid = u32::from_le_bytes(bytes[16..20].try_into().unwrap());
+        let owner_gid = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        Ok(Self {
+            size,
+            mode,
+            is_directory,
+            owner_uid,
+            owner_gid,
+        })
+    }
+}
+
+/// Stat a path into full metadata (syscall 41).
+pub fn metadata(path: &core::ffi::CStr, result: &mut FileMetadataFull) -> Result<(), SyscallError> {
+    let mut wire = [0u8; METADATA_RESULT_BYTES];
+    metadata_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        wire.as_mut_ptr() as u64,
+        syscall,
+    )?;
+    *result = FileMetadataFull::from_wire(&wire)?;
+    Ok(())
+}
+
+fn metadata_with(
+    path_address: u64,
+    path_len: usize,
+    result_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES || result_address == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(
+        SYS_METADATA,
+        [path_address, result_address, 0, 0, 0, 0],
+    ))
+}
+
+/// Read one clock (syscall 42, ABI 1.10): `kind` is [`CLOCK_MONOTONIC`]
+/// (nanoseconds since the tick origin) or [`CLOCK_WALL`] (Unix seconds).
+pub fn clock_time(kind: u64) -> Result<u64, SyscallError> {
+    clock_time_with(kind, syscall)
+}
+
+fn clock_time_with(
+    kind: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if kind > CLOCK_WALL {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_CLOCK_TIME, [kind, 0, 0, 0, 0, 0]))
+}
+
+/// Monotonic nanoseconds since the kernel tick origin (nominal PIT rate;
+/// ticks only advance while the kernel schedules, which is exactly when
+/// cooperative processes are parked).
+pub fn monotonic_nanos() -> Result<u64, SyscallError> {
+    clock_time(CLOCK_MONOTONIC)
+}
+
+/// Wall-clock Unix seconds from the CMOS RTC (UTC assumed).
+pub fn wall_unix_seconds() -> Result<u64, SyscallError> {
+    clock_time(CLOCK_WALL)
+}
+
+/// Snapshot live processes into fixed 24-byte records (syscall 43, ABI
+/// 1.10), returning the record count written. `buffer.len()` must be a
+/// nonzero whole number of records up to [`MAX_PROCESS_LIST_BYTES`].
+pub fn list_processes(buffer: &mut [u8]) -> Result<usize, SyscallError> {
+    list_processes_with(buffer.as_mut_ptr() as u64, buffer.len(), syscall)
+}
+
+fn list_processes_with(
+    buffer_address: u64,
+    capacity: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if capacity == 0
+        || capacity > MAX_PROCESS_LIST_BYTES
+        || !capacity.is_multiple_of(PROCESS_RECORD_BYTES)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let result = decode_result(invoke(
+        SYS_LIST_PROCESSES,
+        [buffer_address, 0, capacity as u64, 0, 0, 0],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
+}
+
+/// Park the calling process for `nanos` (syscall 44, ABI 1.10). The
+/// kernel rounds up to whole PIT ticks; pending signals deliver at the
+/// following syscall entry.
+pub fn sleep(nanos: u64) -> Result<(), SyscallError> {
+    match sleep_with(nanos, syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn sleep_with(nanos: u64, invoke: impl FnOnce(u64, [u64; 6]) -> i64) -> Result<u64, SyscallError> {
+    if nanos > MAX_SLEEP_NANOS {
+        return Err(SyscallError::TooBig);
+    }
+    decode_result(invoke(SYS_SLEEP, [nanos, 0, 0, 0, 0, 0]))
+}
+
+/// List a directory starting at record `offset_records` (syscall 45, ABI
+/// 1.10): like [`list_directory`] but skips that many complete records,
+/// enabling paging through directories larger than one buffer.
+pub fn list_directory_from(
+    path: &core::ffi::CStr,
+    buffer: &mut [u8],
+    offset_records: u64,
+) -> Result<usize, SyscallError> {
+    list_directory_from_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        buffer.as_mut_ptr() as u64,
+        buffer.len(),
+        offset_records,
+        syscall,
+    )
+}
+
+fn list_directory_from_with(
+    path_address: u64,
+    path_len: usize,
+    buffer_address: u64,
+    capacity: usize,
+    offset_records: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES || capacity == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if capacity > MAX_DIRECTORY_BUFFER_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    let result = decode_result(invoke(
+        SYS_LIST_DIRECTORY_FROM,
+        [
+            path_address,
+            buffer_address,
+            capacity as u64,
+            offset_records,
+            0,
+            0,
+        ],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
+}
+
 /// Exit the current process. The kernel ABI does not return from a successful exit.
 pub fn exit(status: i32) -> ! {
     let _ = syscall(SYS_EXIT, [status as u32 as u64, 0, 0, 0, 0, 0]);
@@ -2215,6 +2501,130 @@ mod tests {
         assert_eq!(
             write_fmt_with(format_args!("failure"), |_| Err(SyscallError::Fault)),
             Err(SyscallError::Fault)
+        );
+    }
+
+    #[test]
+    fn v110_utility_wrappers_encode_arguments_and_bounds() {
+        use super::{
+            chmod_with, clock_time_with, get_credentials_with, list_directory_from_with,
+            list_processes_with, metadata_with, rename_with, sleep_with, FileMetadataFull,
+            CLOCK_WALL, MAX_CHMOD_MODE, MAX_PROCESS_LIST_BYTES, MAX_SLEEP_NANOS,
+            PROCESS_RECORD_BYTES, SYS_CHMOD, SYS_CLOCK_TIME, SYS_GET_CREDENTIALS,
+            SYS_LIST_DIRECTORY_FROM, SYS_LIST_PROCESSES, SYS_METADATA, SYS_RENAME, SYS_SLEEP,
+        };
+        assert_eq!(
+            rename_with(0x4000, 3, 0x5000, 4, |number, args| {
+                assert_eq!(number, SYS_RENAME);
+                assert_eq!(args, [0x4000, 0x5000, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            rename_with(0x4000, 0, 0x5000, 4, |_, _| 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            chmod_with(0x4000, 3, MAX_CHMOD_MODE, |number, args| {
+                assert_eq!(number, SYS_CHMOD);
+                assert_eq!(args[1], MAX_CHMOD_MODE);
+                -15
+            }),
+            Err(SyscallError::PermissionDenied)
+        );
+        assert_eq!(
+            chmod_with(0x4000, 3, MAX_CHMOD_MODE + 1, |_, _| 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            get_credentials_with(0x4000, |number, args| {
+                assert_eq!(number, SYS_GET_CREDENTIALS);
+                assert_eq!(args[0], 0x4000);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            get_credentials_with(0, |_, _| 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            metadata_with(0x4000, 3, 0x5000, |number, args| {
+                assert_eq!(number, SYS_METADATA);
+                assert_eq!(args, [0x4000, 0x5000, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            clock_time_with(CLOCK_WALL, |number, args| {
+                assert_eq!(number, SYS_CLOCK_TIME);
+                assert_eq!(args[0], CLOCK_WALL);
+                1_709_251_199
+            }),
+            Ok(1_709_251_199)
+        );
+        assert_eq!(
+            clock_time_with(CLOCK_WALL + 1, |_, _| 0),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            list_processes_with(0x4000, MAX_PROCESS_LIST_BYTES, |number, args| {
+                assert_eq!(number, SYS_LIST_PROCESSES);
+                assert_eq!(args[2], MAX_PROCESS_LIST_BYTES as u64);
+                2
+            }),
+            Ok(2)
+        );
+        for capacity in [0, 1, PROCESS_RECORD_BYTES - 1, MAX_PROCESS_LIST_BYTES + 24] {
+            assert_eq!(
+                list_processes_with(0x4000, capacity, |_, _| 0),
+                Err(SyscallError::InvalidArgument),
+                "capacity {capacity} must be rejected"
+            );
+        }
+        assert_eq!(
+            sleep_with(MAX_SLEEP_NANOS, |number, args| {
+                assert_eq!(number, SYS_SLEEP);
+                assert_eq!(args[0], MAX_SLEEP_NANOS);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            sleep_with(MAX_SLEEP_NANOS + 1, |_, _| 0),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            list_directory_from_with(0x4000, 3, 0x5000, 48, 7, |number, args| {
+                assert_eq!(number, SYS_LIST_DIRECTORY_FROM);
+                assert_eq!(args, [0x4000, 0x5000, 48, 7, 0, 0]);
+                1
+            }),
+            Ok(1)
+        );
+        // The metadata wire layout decodes size/mode/kind/owner fields.
+        let mut wire = [0u8; 32];
+        wire[..8].copy_from_slice(&12345u64.to_le_bytes());
+        wire[8..10].copy_from_slice(&0o640u16.to_le_bytes());
+        wire[10] = 1;
+        wire[16..20].copy_from_slice(&1000u32.to_le_bytes());
+        wire[20..24].copy_from_slice(&1000u32.to_le_bytes());
+        assert_eq!(
+            FileMetadataFull::from_wire(&wire),
+            Ok(FileMetadataFull {
+                size: 12345,
+                mode: 0o640,
+                is_directory: true,
+                owner_uid: 1000,
+                owner_gid: 1000,
+            })
+        );
+        wire[10] = 9;
+        assert_eq!(
+            FileMetadataFull::from_wire(&wire),
+            Err(SyscallError::ResultOutOfRange)
         );
     }
 }

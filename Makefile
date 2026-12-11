@@ -28,7 +28,7 @@ fmt:
 	$(CARGO) fmt --all -- --check
 
 test:
-	$(CARGO) test --locked --workspace --lib
+	RUST_MIN_STACK=67108864 $(CARGO) test --locked --workspace --lib
 
 check:
 	$(CARGO) check --locked --target $(KERNEL_TARGET)

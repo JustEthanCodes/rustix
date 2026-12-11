@@ -1,0 +1,14 @@
+[package]
+name = "rustix-false"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix false utility: exit with status 1"
+
+[[bin]]
+name = "rustix-false"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }

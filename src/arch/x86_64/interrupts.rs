@@ -812,7 +812,16 @@ fn fallback_syscall_result(
             | SyscallRequest::Pipe
             | SyscallRequest::Kill { .. }
             | SyscallRequest::TryWait { .. }
-            | SyscallRequest::AccountInfo { .. },
+            | SyscallRequest::AccountInfo { .. }
+            | SyscallRequest::Rename { .. }
+            | SyscallRequest::Chmod { .. }
+            | SyscallRequest::Getpid
+            | SyscallRequest::GetCredentials { .. }
+            | SyscallRequest::Metadata { .. }
+            | SyscallRequest::ClockTime { .. }
+            | SyscallRequest::ListProcesses { .. }
+            | SyscallRequest::Sleep { .. }
+            | SyscallRequest::ListDirectoryFrom { .. },
         ) => SyscallError::NotSupported.return_value(),
         Err(error) => error.return_value(),
     }

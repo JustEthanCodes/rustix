@@ -178,7 +178,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shell_linker_script.display());
     // Command utilities (Milestone 6b): each is a standalone librustix app
     // built by the payload loop below and installed by init into /usr/bin.
-    const UTILITY_CRATES: [(&str, &str); 12] = [
+    const UTILITY_CRATES: [(&str, &str); 37] = [
         ("rustix_cat", "rustix-cat"),
         ("rustix_ls", "rustix-ls"),
         ("rustix_mkdir", "rustix-mkdir"),
@@ -191,6 +191,31 @@ fn main() {
         ("rustix_shutdown", "rustix-shutdown"),
         ("rustix_reboot", "rustix-reboot"),
         ("rustix_sudo", "rustix-sudo"),
+        ("rustix_editt", "rustix-editt"),
+        ("rustix_head", "rustix-head"),
+        ("rustix_tail", "rustix-tail"),
+        ("rustix_wc", "rustix-wc"),
+        ("rustix_grep", "rustix-grep"),
+        ("rustix_find", "rustix-find"),
+        ("rustix_du", "rustix-du"),
+        ("rustix_stat", "rustix-stat"),
+        ("rustix_chmod", "rustix-chmod"),
+        ("rustix_cksum", "rustix-cksum"),
+        ("rustix_sha256sum", "rustix-sha256sum"),
+        ("rustix_base64", "rustix-base64"),
+        ("rustix_env", "rustix-env"),
+        ("rustix_printenv", "rustix-printenv"),
+        ("rustix_whoami", "rustix-whoami"),
+        ("rustix_id", "rustix-id"),
+        ("rustix_date", "rustix-date"),
+        ("rustix_uname", "rustix-uname"),
+        ("rustix_ps", "rustix-ps"),
+        ("rustix_kill", "rustix-kill"),
+        ("rustix_test", "rustix-test"),
+        ("rustix_sleep", "rustix-sleep"),
+        ("rustix_true", "rustix-true"),
+        ("rustix_false", "rustix-false"),
+        ("rustix_pwd", "rustix-pwd"),
     ];
     for (_, dir) in UTILITY_CRATES {
         for file in ["src/main.rs", "Cargo.toml", "linker.ld"] {
@@ -461,9 +486,11 @@ fn main() {
         &[],
         &login_edition,
     );
-    // Command utilities: standalone librustix apps (cat/ls/mkdir/touch/cp/
-    // mv/rm/rmdir/echo/shutdown/reboot/sudo) that init installs into
-    // /usr/bin for PATH launch.
+    // Command utilities: standalone librustix apps (the Milestone 6b set
+    // plus the ABI 1.10 utility set: editt/head/tail/wc/grep/find/du/stat/
+    // chmod/cksum/sha256sum/base64/env/printenv/whoami/id/date/uname/ps/
+    // kill/test/sleep/true/false/pwd) that init installs into /usr/bin
+    // for PATH launch.
     for (crate_name, dir) in UTILITY_CRATES {
         let manifest = root.join("crates").join(dir).join("Cargo.toml");
         let edition = manifest_edition(&manifest);

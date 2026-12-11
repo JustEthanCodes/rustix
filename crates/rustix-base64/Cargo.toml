@@ -1,0 +1,14 @@
+[package]
+name = "rustix-base64"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix base64 utility: encode or decode base64"
+
+[[bin]]
+name = "rustix-base64"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }

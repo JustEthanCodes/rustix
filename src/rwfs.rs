@@ -11,7 +11,11 @@ use crate::permissions::{
 };
 
 pub const RWFS_SECTOR_SIZE: usize = 512;
-pub const RWFS_MAX_INODES: usize = 64;
+/// Inode-table capacity. The encoded length derives from the stored
+/// `inode_count` (never from this cap) and the 64-sector metadata bank
+/// holds 128 records, so volumes formatted with a smaller cap mount
+/// unchanged; the cap only bounds how far `inode_count` may grow.
+pub const RWFS_MAX_INODES: usize = 128;
 const FS_METADATA_MAGIC: &[u8; 8] = b"RWMETA01";
 const FS_METADATA_VERSION: u16 = 2;
 const FS_METADATA_VERSION_INITIAL: u16 = 1;
@@ -26,7 +30,8 @@ pub const RWFS_METADATA_B_LBA: u64 = RWFS_METADATA_A_LBA + RWFS_METADATA_BANK_SE
 pub const RWFS_DATA_START_LBA: u64 = RWFS_METADATA_B_LBA + RWFS_METADATA_BANK_SECTORS;
 pub const RWFS_METADATA_MAX_BYTES: usize = RWFS_METADATA_BANK_SECTORS as usize * RWFS_SECTOR_SIZE;
 /// Exact encoded snapshot size: header plus one record per inode. Commit
-/// paths buffer only this much (5152 B), not the whole 32 KiB bank.
+/// paths buffer only this much (10272 B at the 128-inode cap), not the
+/// whole 32 KiB bank.
 const ENCODED_METADATA_MAX_BYTES: usize =
     FS_METADATA_HEADER_BYTES + RWFS_MAX_INODES * FS_INODE_RECORD_BYTES;
 
@@ -66,6 +71,10 @@ pub enum CheckpointError {
     RenameCycle,
     InodeTableFull,
     InvalidMode,
+    /// `append_file_data` fast path unavailable: the file's extent does
+    /// not end at the allocation frontier, so the caller must fall back
+    /// to whole-file replacement. Never a user-visible outcome.
+    ExtentNotContiguous,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1012,6 +1021,142 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         Ok(node)
     }
 
+    /// Append `data` at the current end of a regular file, extending its
+    /// existing extent in place when that extent still ends at the
+    /// allocation frontier (`next_free_lba`). This is the fast path for
+    /// sequential streaming writes (installers, `cp`, editor saves): the
+    /// prior bytes are not rewritten, so growth costs only the new
+    /// sectors instead of a fresh whole-file allocation per write.
+    ///
+    /// When another allocation has taken the sectors after this file's
+    /// extent, returns [`CheckpointError::ExtentNotContiguous`] without
+    /// changing anything; the caller falls back to [`Self::replace_file`].
+    /// Crash behavior matches replacement: new sectors are written and
+    /// flushed before the metadata commit publishes the new size, and a
+    /// rewritten partial tail sector keeps its existing prefix bytes
+    /// intact, so the pre-commit snapshot still reads the old content.
+    pub fn append_file_data(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+        data: &[u8],
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        let inode = *self.inode(node)?;
+        if inode.kind()? != RwfsNodeKind::File {
+            return Err(CheckpointError::IsDirectory);
+        }
+        self.require_access(node.0, credentials, Access::Write)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let old_size = inode.size;
+        let new_size = old_size
+            .checked_add(data.len() as u64)
+            .ok_or(CheckpointError::NoSpace)?;
+        let new_sectors = new_size
+            .checked_add(RWFS_SECTOR_SIZE as u64 - 1)
+            .ok_or(CheckpointError::NoSpace)?
+            / RWFS_SECTOR_SIZE as u64;
+        let new_sectors_u32 = u32::try_from(new_sectors).map_err(|_| CheckpointError::NoSpace)?;
+        let old_sectors = u64::from(inode.data_sectors);
+        let mut candidate = self.metadata;
+        // Extent start for the tail: the existing extent, or the
+        // allocation frontier for an empty file.
+        let extent_start = if old_sectors == 0 {
+            candidate.next_free_lba
+        } else {
+            let end = u64::from(inode.data_lba)
+                .checked_add(old_sectors)
+                .ok_or(CheckpointError::NoSpace)?;
+            if end != candidate.next_free_lba {
+                return Err(CheckpointError::ExtentNotContiguous);
+            }
+            u64::from(inode.data_lba)
+        };
+        let additional = new_sectors - old_sectors;
+        let frontier_end = candidate
+            .next_free_lba
+            .checked_add(additional)
+            .ok_or(CheckpointError::NoSpace)?;
+        if frontier_end > self.device.geometry().block_count() {
+            return Err(CheckpointError::NoSpace);
+        }
+        if old_sectors == 0 {
+            candidate.inodes[node.0].data_lba = extent_start;
+        }
+        candidate.inodes[node.0].size = new_size;
+        candidate.inodes[node.0].data_sectors = new_sectors_u32;
+        candidate.next_free_lba = frontier_end;
+
+        // Encode (and thereby validate) before touching the device,
+        // mirroring `commit_candidate`.
+        let mut encoded = [0; ENCODED_METADATA_MAX_BYTES];
+        let metadata_len = encode_fs_metadata(&candidate, &mut encoded)?;
+
+        // Write every sector from the one holding the old end onward:
+        // the partial tail sector merges old prefix bytes with new data,
+        // later sectors are pure new data (zero-padded).
+        let first_sector = (old_size / RWFS_SECTOR_SIZE as u64) as usize;
+        let mut sector_index = first_sector;
+        while sector_index < new_sectors as usize {
+            let sector_start = sector_index as u64 * RWFS_SECTOR_SIZE as u64;
+            let mut sector = [0u8; RWFS_SECTOR_SIZE];
+            if sector_start < old_size {
+                // Partial tail sector: preserve bytes below old_size.
+                read_blocks_checked(
+                    &mut self.device,
+                    extent_start + sector_index as u64,
+                    &mut sector,
+                )
+                .map_err(|error| {
+                    self.stale = true;
+                    CheckpointError::BlockIo(error)
+                })?;
+                let keep = (old_size - sector_start) as usize;
+                sector[keep..].fill(0);
+            }
+            let at = if sector_start < old_size {
+                (old_size - sector_start) as usize
+            } else {
+                0
+            };
+            let data_offset = (sector_start + at as u64).saturating_sub(old_size) as usize;
+            let data_take = data
+                .len()
+                .saturating_sub(data_offset)
+                .min(RWFS_SECTOR_SIZE - at);
+            if data_take > 0 {
+                sector[at..at + data_take]
+                    .copy_from_slice(&data[data_offset..data_offset + data_take]);
+            }
+            if let Err(error) = write_blocks_checked(
+                &mut self.device,
+                extent_start + sector_index as u64,
+                &sector,
+            ) {
+                self.stale = true;
+                return Err(CheckpointError::BlockIo(error));
+            }
+            sector_index += 1;
+        }
+        if let Err(error) = self.device.flush() {
+            self.stale = true;
+            return Err(CheckpointError::BlockIo(error));
+        }
+        match commit_checkpoint(&mut self.device, self.checkpoint, &encoded[..metadata_len]) {
+            Ok(checkpoint) => {
+                self.checkpoint = checkpoint;
+                self.metadata = candidate;
+                Ok(())
+            }
+            Err(error) => {
+                self.stale = true;
+                Err(error)
+            }
+        }
+    }
+
     pub fn replace_file(
         &mut self,
         node: RwfsNode,
@@ -1826,6 +1971,57 @@ mod tests {
     }
 
     #[test]
+    fn inode_table_grows_past_the_former_64_cap_and_old_shapes_still_decode() {
+        // A snapshot encoded with inode_count == 64 (the former cap) has
+        // exactly the old byte length and must decode under the 128 cap:
+        // the format derives its length from the stored count.
+        let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
+        for index in 1..64 {
+            let mut inode = RwfsInode::EMPTY;
+            inode.kind = 1;
+            inode.parent = 0;
+            inode.mode = 0o755;
+            inode.name[0] = b'd';
+            inode.name[1] = b'0' + (index / 10) as u8;
+            inode.name[2] = b'0' + (index % 10) as u8;
+            inode.name_len = 3;
+            metadata.inodes[index] = inode;
+        }
+        metadata.inode_count = 64;
+        let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+        let length = encode_fs_metadata(&metadata, &mut encoded).unwrap();
+        assert_eq!(
+            length,
+            FS_METADATA_HEADER_BYTES + 64 * FS_INODE_RECORD_BYTES
+        );
+        let decoded = decode_fs_metadata(&encoded[..length], TEST_DISK_SECTORS as u64).unwrap();
+        assert_eq!(decoded.inode_count, 64);
+
+        // A live volume grows past 64 inodes (directories consume no data
+        // sectors, so the small test disk suffices).
+        let root_credentials = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root = filesystem.root_node();
+        for index in 0..70usize {
+            let mut name = [0u8; 3];
+            name[0] = b'd';
+            name[1] = b'0' + (index / 10) as u8;
+            name[2] = b'0' + (index % 10) as u8;
+            let name = core::str::from_utf8(&name).unwrap();
+            filesystem
+                .create_directory(root, name, root_credentials, 0o022)
+                .unwrap();
+        }
+        assert_eq!(
+            filesystem.lookup(root, "d69", root_credentials).is_ok(),
+            true
+        );
+    }
+
+    #[test]
     fn metadata_v2_accepts_v1_images_but_v1_rejects_tombstones() {
         let mut metadata = RwfsMetadata::empty(TEST_DISK_SECTORS as u64);
         let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
@@ -2372,6 +2568,114 @@ mod tests {
             filesystem.rename(protected_file, public, "moved", bob),
             Err(CheckpointError::PermissionDenied)
         );
+    }
+
+    #[test]
+    fn append_extends_the_frontier_extent_and_reports_noncontiguous_otherwise() {
+        let root = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let bob = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root_node = filesystem.root_node();
+        // World-writable scratch directory so bob can create files.
+        let scratch = filesystem
+            .create_directory(root_node, "tmp", root, 0)
+            .unwrap();
+        let mut read_back = |filesystem: &mut Rwfs<MemoryDisk>| {
+            let node = filesystem.lookup(scratch, "data", root).unwrap();
+            let mut contents = [0u8; 600];
+            let read = filesystem.read_file(node, root, 0, &mut contents).unwrap();
+            contents[..read].to_vec()
+        };
+        // Empty file: first append allocates at the frontier.
+        let node = filesystem
+            .create_file(scratch, "data", bob, 0, b"")
+            .unwrap();
+        filesystem.append_file_data(node, bob, b"abc").unwrap();
+        assert_eq!(read_back(&mut filesystem), b"abc");
+        // Partial-sector append merges into the tail sector.
+        filesystem.append_file_data(node, bob, b"defgh").unwrap();
+        assert_eq!(read_back(&mut filesystem), b"abcdefgh");
+        // Permission: another user cannot append (file tightened to 0600).
+        filesystem
+            .set_mode(node, bob, FileMode::new(0o600).unwrap())
+            .unwrap();
+        let mallory = Credentials {
+            uid: 1001,
+            primary_gid: 1001,
+        };
+        assert_eq!(
+            filesystem.append_file_data(node, mallory, b"x"),
+            Err(CheckpointError::PermissionDenied)
+        );
+        // Directories cannot be appended to.
+        assert_eq!(
+            filesystem.append_file_data(root_node, bob, b"x"),
+            Err(CheckpointError::IsDirectory)
+        );
+        // Once another file allocates past this extent, appends report
+        // non-contiguous (the caller falls back to whole replacement)
+        // and the file is unchanged.
+        let _other = filesystem
+            .create_file(scratch, "other", bob, 0, b"z")
+            .unwrap();
+        assert_eq!(
+            filesystem.append_file_data(node, bob, b"!"),
+            Err(CheckpointError::ExtentNotContiguous)
+        );
+        assert_eq!(read_back(&mut filesystem), b"abcdefgh");
+        // The frontier file itself still appends in place.
+        let other_node = filesystem.lookup(scratch, "other", root).unwrap();
+        filesystem.append_file_data(other_node, bob, b"w").unwrap();
+        let mut contents = [0u8; 8];
+        let read = filesystem
+            .read_file(other_node, root, 0, &mut contents)
+            .unwrap();
+        assert_eq!(&contents[..read], b"zw");
+        // Everything survives a remount.
+        let mut recovered = mount_rwfs(filesystem.into_device()).unwrap();
+        let scratch = recovered.lookup(root_node, "tmp", root).unwrap();
+        let node = recovered.lookup(scratch, "data", root).unwrap();
+        let mut contents = [0u8; 600];
+        let read = recovered.read_file(node, root, 0, &mut contents).unwrap();
+        assert_eq!(read, 8);
+        assert_eq!(&contents[..read], b"abcdefgh");
+    }
+
+    #[test]
+    fn append_crosses_sector_boundaries_and_persists() {
+        let bob = Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let mut filesystem = format_rwfs(empty_disk()).unwrap();
+        let root_node = filesystem.root_node();
+        let node = filesystem
+            .create_file(root_node, "data", bob, 0, &[b'x'; 510])
+            .unwrap();
+        // Cross the 512-byte sector boundary with the appended tail.
+        filesystem.append_file_data(node, bob, b"YZ").unwrap();
+        let mut contents = [0u8; 600];
+        let read = filesystem.read_file(node, bob, 0, &mut contents).unwrap();
+        assert_eq!(read, 512);
+        assert_eq!(&contents[510..512], b"YZ");
+        // The rewritten tail sector merges with the preserved prefix.
+        filesystem.append_file_data(node, bob, b"34").unwrap();
+        let read = filesystem.read_file(node, bob, 0, &mut contents).unwrap();
+        assert_eq!(read, 514);
+        assert_eq!(&contents[510..514], b"YZ34");
+        assert!(contents[..510].iter().all(|byte| *byte == b'x'));
+        // Remount persistence of the boundary-crossed content.
+        let mut recovered = mount_rwfs(filesystem.into_device()).unwrap();
+        let node = recovered.lookup(root_node, "data", bob).unwrap();
+        let read = recovered.read_file(node, bob, 0, &mut contents).unwrap();
+        assert_eq!(read, 514);
+        assert_eq!(&contents[510..514], b"YZ34");
     }
 
     #[test]

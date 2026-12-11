@@ -1173,6 +1173,15 @@ fn validate_cwd_path(path: &[u8]) -> Result<(), ProcessTableError> {
     }
 }
 
+/// One live process record as reported by [`ProcessTable::snapshot`]
+/// (the `list_processes` syscall surface).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProcessSnapshot {
+    pub pid: ProcessId,
+    pub parent: ProcessId,
+    pub state: ProcessState,
+}
+
 /// Root credentials assigned to the kernel-created initial process until
 /// login/`sudo` dispatch reassigns a verified identity. Re-export of the
 /// single definition in `permissions`.
@@ -1386,6 +1395,26 @@ impl ProcessTable {
 
     pub fn state(&self, pid: ProcessId) -> Option<ProcessState> {
         self.record(pid).map(|record| record.state)
+    }
+
+    /// Snapshot every live record (running and exited-but-unreaped) into
+    /// `out` in slot order, returning the count written. Kernel `ps`
+    /// support: the table is fixed-capacity, so a caller buffer with fewer
+    /// than `MAX_PROCESSES` slots sees only the written prefix.
+    pub fn snapshot(&self, out: &mut [ProcessSnapshot]) -> usize {
+        let mut count = 0usize;
+        for record in self.records.iter().flatten() {
+            if count >= out.len() {
+                break;
+            }
+            out[count] = ProcessSnapshot {
+                pid: record.pid,
+                parent: record.parent,
+                state: record.state,
+            };
+            count += 1;
+        }
+        count
     }
 
     pub fn live_records(&self) -> usize {
@@ -2568,6 +2597,45 @@ mod tests {
         processes.try_wait(parent, child.as_u64()).unwrap();
         assert_eq!(processes.credentials(child), None);
         assert_eq!(processes.credentials(ProcessId(u64::MAX)), None);
+    }
+
+    #[test]
+    fn snapshot_reports_running_and_exited_records_in_slot_order() {
+        use super::{ProcessSnapshot, ProcessState};
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let child = processes.spawn(parent).unwrap();
+        let grandchild = processes.spawn(child).unwrap();
+        processes.exit(grandchild, 7).unwrap();
+        // The exited grandchild is reparented to the kernel supervisor.
+        let mut out = [ProcessSnapshot {
+            pid: ProcessId(0),
+            parent: ProcessId(0),
+            state: ProcessState::Running,
+        }; super::MAX_PROCESSES];
+        assert_eq!(processes.snapshot(&mut out), 3);
+        assert_eq!(
+            out[0],
+            ProcessSnapshot {
+                pid: parent,
+                parent: super::KERNEL_PROCESS_ID,
+                state: ProcessState::Running,
+            }
+        );
+        assert_eq!(out[1].pid, child);
+        assert_eq!(out[1].parent, parent);
+        assert_eq!(out[1].state, ProcessState::Running);
+        assert_eq!(out[2].pid, grandchild);
+        // Exiting reparents the grandchild's own children, not the
+        // grandchild: its parent stays the (running) child until reaped.
+        assert_eq!(out[2].parent, child);
+        assert_eq!(out[2].state, ProcessState::Exited(7));
+        // A short buffer sees only the written prefix.
+        assert_eq!(processes.snapshot(&mut out[..1]), 1);
+        assert_eq!(processes.snapshot(&mut []), 0);
+        // Reaped records disappear from later snapshots.
+        processes.reap_exited(child, grandchild).unwrap();
+        assert_eq!(processes.snapshot(&mut out), 2);
     }
 
     #[test]
