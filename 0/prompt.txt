@@ -1,0 +1,5 @@
+add a bunch more command line tools that are essential to an os. make any extentions needed to the sdk to do so. create a version of `nano` for rustix called `editt`(with the extra t)
+
+---
+
+can you finish up please
