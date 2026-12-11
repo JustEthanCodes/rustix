@@ -11,8 +11,11 @@ pub const MAX_LINE_LENGTH: usize = 256;
 
 /// Parsed shell operations. The command borrows its path and text from the input
 /// line, so parsing needs no allocator and the caller controls all I/O.
+/// Subcommands of the explicit volatile-RAM namespace (`ramfs ...`).
+/// Ordinary paths default to persistent storage when a volume is mounted;
+/// this namespace reaches the retained RamFs backend on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PersistentCommand<'a> {
+pub enum RamfsCommand<'a> {
     Status,
     Ls,
     Cat(&'a str),
@@ -28,7 +31,7 @@ pub enum Command<'a> {
     Clear,
     Pwd,
     Meminfo,
-    Pfs(PersistentCommand<'a>),
+    Ramfs(RamfsCommand<'a>),
     Ls(Option<&'a str>),
     Cd(&'a str),
     Mkdir(&'a str),
@@ -63,6 +66,121 @@ pub enum ParseError {
     MissingText,
     TooManyArguments,
     UnterminatedQuote,
+    /// A single word exceeded the bounded word buffer in [`split_words`].
+    WordTooLong,
+}
+
+/// Maximum words [`split_words`] returns.
+pub const MAX_WORDS: usize = 16;
+/// Maximum bytes in one word returned by [`split_words`].
+pub const MAX_WORD_BYTES: usize = 64;
+
+/// Split a command line into words for external program launch, honoring
+/// quoting: single quotes group literally (no escapes inside), double
+/// quotes group with backslash escaping the next byte, and a backslash
+/// outside quotes escapes the next byte (including whitespace and quote
+/// characters). Adjacent quoted/unquoted segments concatenate into one
+/// word (`a"b c"d` is one word, `ab cd`). Words are copied into the
+/// caller-provided storage (quote and escape bytes removed); the returned
+/// slices borrow from it. An unterminated quote, more than [`MAX_WORDS`]
+/// words, or a word longer than [`MAX_WORD_BYTES`] is an error.
+pub fn split_words<'a>(
+    line: &str,
+    storage: &'a mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
+) -> Result<([&'a str; MAX_WORDS], usize), ParseError> {
+    fn push_byte(
+        storage: &mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
+        slot: usize,
+        len: &mut usize,
+        byte: u8,
+    ) -> Result<(), ParseError> {
+        if *len >= MAX_WORD_BYTES {
+            return Err(ParseError::WordTooLong);
+        }
+        storage[slot][*len] = byte;
+        *len += 1;
+        Ok(())
+    }
+
+    let bytes = line.as_bytes();
+    // Word lengths are recorded during the scan; the returned slices are
+    // materialized only afterwards, once no mutable borrow of storage is
+    // outstanding.
+    let mut word_lens = [0usize; MAX_WORDS];
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        while index < bytes.len() && (bytes[index] == b' ' || bytes[index] == b'\t') {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if count >= MAX_WORDS {
+            return Err(ParseError::TooManyArguments);
+        }
+        let mut len = 0usize;
+        while index < bytes.len() {
+            match bytes[index] {
+                b' ' | b'\t' => break,
+                b'\'' => {
+                    index += 1;
+                    loop {
+                        if index >= bytes.len() {
+                            return Err(ParseError::UnterminatedQuote);
+                        }
+                        if bytes[index] == b'\'' {
+                            index += 1;
+                            break;
+                        }
+                        push_byte(storage, count, &mut len, bytes[index])?;
+                        index += 1;
+                    }
+                }
+                b'"' => {
+                    index += 1;
+                    loop {
+                        if index >= bytes.len() {
+                            return Err(ParseError::UnterminatedQuote);
+                        }
+                        match bytes[index] {
+                            b'"' => {
+                                index += 1;
+                                break;
+                            }
+                            b'\\' if index + 1 < bytes.len() => {
+                                index += 1;
+                                push_byte(storage, count, &mut len, bytes[index])?;
+                                index += 1;
+                            }
+                            byte => {
+                                push_byte(storage, count, &mut len, byte)?;
+                                index += 1;
+                            }
+                        }
+                    }
+                }
+                b'\\' if index + 1 < bytes.len() => {
+                    index += 1;
+                    push_byte(storage, count, &mut len, bytes[index])?;
+                    index += 1;
+                }
+                byte => {
+                    push_byte(storage, count, &mut len, byte)?;
+                    index += 1;
+                }
+            }
+        }
+        word_lens[count] = len;
+        count += 1;
+    }
+    let mut words: [&str; MAX_WORDS] = [""; MAX_WORDS];
+    for (index, word) in words.iter_mut().enumerate().take(count) {
+        // The output borrows storage bytes copied from a valid UTF-8 input
+        // with only ASCII quote/escape bytes dropped, so it stays valid.
+        *word = core::str::from_utf8(&storage[index][..word_lens[index]]).unwrap_or("");
+    }
+    Ok((words, count))
 }
 
 /// Parse one command line. An empty or whitespace-only line returns `Ok(None)`.
@@ -94,7 +212,7 @@ pub fn parse(line: &str) -> Result<Option<Command<'_>>, ParseError> {
             no_arguments(rest)?;
             Command::Meminfo
         }
-        "pfs" => Command::Pfs(parse_persistent_command(rest)?),
+        "ramfs" => Command::Ramfs(parse_ramfs_command(rest)?),
         "ls" => Command::Ls(optional_path(rest)?),
         "cd" => Command::Cd(one_path(rest)?),
         "mkdir" => Command::Mkdir(one_path(rest)?),
@@ -130,25 +248,25 @@ pub fn parse(line: &str) -> Result<Option<Command<'_>>, ParseError> {
     Ok(Some(command))
 }
 
-fn parse_persistent_command(input: &str) -> Result<PersistentCommand<'_>, ParseError> {
+fn parse_ramfs_command(input: &str) -> Result<RamfsCommand<'_>, ParseError> {
     let (operation, rest) = take_word(input).ok_or(ParseError::MissingArgument)?;
     match operation {
         "status" | "info" => {
             no_arguments(rest)?;
-            Ok(PersistentCommand::Status)
+            Ok(RamfsCommand::Status)
         }
         "ls" => {
             no_arguments(rest)?;
-            Ok(PersistentCommand::Ls)
+            Ok(RamfsCommand::Ls)
         }
-        "cat" => Ok(PersistentCommand::Cat(one_path(rest)?)),
+        "cat" => Ok(RamfsCommand::Cat(one_path(rest)?)),
         "write" => {
             let (name, contents) = path_and_text(rest)?;
-            Ok(PersistentCommand::Write { name, contents })
+            Ok(RamfsCommand::Write { name, contents })
         }
-        "mkdir" => Ok(PersistentCommand::Mkdir(one_path(rest)?)),
-        "rm" => Ok(PersistentCommand::Rm(one_path(rest)?)),
-        "rmdir" => Ok(PersistentCommand::Rmdir(one_path(rest)?)),
+        "mkdir" => Ok(RamfsCommand::Mkdir(one_path(rest)?)),
+        "rm" => Ok(RamfsCommand::Rm(one_path(rest)?)),
+        "rmdir" => Ok(RamfsCommand::Rmdir(one_path(rest)?)),
         _ => Err(ParseError::UnknownCommand),
     }
 }
@@ -217,7 +335,7 @@ fn path_and_text(rest: &str) -> Result<(&str, &str), ParseError> {
 mod tests {
     use core::assert_eq;
 
-    use super::{parse, Command, ParseError, PersistentCommand};
+    use super::{parse, Command, ParseError, RamfsCommand};
 
     #[test]
     fn blank_lines_are_ignored() {
@@ -229,24 +347,26 @@ mod tests {
         assert_eq!(parse("pwd"), Ok(Some(Command::Pwd)));
         assert_eq!(parse("meminfo"), Ok(Some(Command::Meminfo)));
         assert_eq!(
-            parse("pfs status"),
-            Ok(Some(Command::Pfs(PersistentCommand::Status)))
+            parse("ramfs status"),
+            Ok(Some(Command::Ramfs(RamfsCommand::Status)))
         );
         assert_eq!(
-            parse("pfs ls"),
-            Ok(Some(Command::Pfs(PersistentCommand::Ls)))
+            parse("ramfs ls"),
+            Ok(Some(Command::Ramfs(RamfsCommand::Ls)))
         );
         assert_eq!(
-            parse("pfs cat note.txt"),
-            Ok(Some(Command::Pfs(PersistentCommand::Cat("note.txt"))))
+            parse("ramfs cat note.txt"),
+            Ok(Some(Command::Ramfs(RamfsCommand::Cat("note.txt"))))
         );
         assert_eq!(
-            parse("pfs write note.txt persistent text"),
-            Ok(Some(Command::Pfs(PersistentCommand::Write {
+            parse("ramfs write note.txt volatile text"),
+            Ok(Some(Command::Ramfs(RamfsCommand::Write {
                 name: "note.txt",
-                contents: "persistent text",
+                contents: "volatile text",
             })))
         );
+        // The transitional pfs namespace is gone, not an alias.
+        assert_eq!(parse("pfs ls"), Err(ParseError::UnknownCommand));
         assert_eq!(parse("ls /home"), Ok(Some(Command::Ls(Some("/home")))));
         assert_eq!(parse("cd .."), Ok(Some(Command::Cd(".."))));
         assert_eq!(
@@ -302,9 +422,9 @@ mod tests {
     #[test]
     fn validates_command_arity_and_text() {
         assert_eq!(parse("cd"), Err(ParseError::MissingArgument));
-        assert_eq!(parse("pfs"), Err(ParseError::MissingArgument));
-        assert_eq!(parse("pfs cat"), Err(ParseError::MissingArgument));
-        assert_eq!(parse("pfs write file"), Err(ParseError::MissingText));
+        assert_eq!(parse("ramfs"), Err(ParseError::MissingArgument));
+        assert_eq!(parse("ramfs cat"), Err(ParseError::MissingArgument));
+        assert_eq!(parse("ramfs write file"), Err(ParseError::MissingText));
         assert_eq!(parse("pwd now"), Err(ParseError::TooManyArguments));
         assert_eq!(parse("cp only-one"), Err(ParseError::MissingArgument));
         assert_eq!(parse("mv a b c"), Err(ParseError::TooManyArguments));
@@ -314,5 +434,58 @@ mod tests {
             Err(ParseError::UnterminatedQuote)
         );
         assert_eq!(parse("not-a-command"), Err(ParseError::UnknownCommand));
+    }
+
+    #[test]
+    fn split_words_splits_plain_and_quoted_words() {
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let (words, count) = super::split_words("echo hello world", &mut storage).unwrap();
+        assert_eq!(&words[..count], ["echo", "hello", "world"]);
+
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let (words, count) =
+            super::split_words("echo \"hello world\" 'single quoted' x", &mut storage).unwrap();
+        assert_eq!(
+            &words[..count],
+            ["echo", "hello world", "single quoted", "x"]
+        );
+
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let (words, count) = super::split_words("a\"b c\"d e\\ f \"\"", &mut storage).unwrap();
+        assert_eq!(&words[..count], ["ab cd", "e f", ""]);
+
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let (words, count) = super::split_words("\"a\\\"b\" 'a\\b' c\\\\d", &mut storage).unwrap();
+        assert_eq!(&words[..count], ["a\"b", "a\\b", "c\\d"]);
+
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let (words, count) = super::split_words("  \t ", &mut storage).unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn split_words_rejects_unterminated_quotes_and_overflow() {
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        assert_eq!(
+            super::split_words("echo \"open", &mut storage),
+            Err(ParseError::UnterminatedQuote)
+        );
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        assert_eq!(
+            super::split_words("echo 'open", &mut storage),
+            Err(ParseError::UnterminatedQuote)
+        );
+        let many = "w ".repeat(super::MAX_WORDS + 1);
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        assert_eq!(
+            super::split_words(&many, &mut storage),
+            Err(ParseError::TooManyArguments)
+        );
+        let long = "x".repeat(super::MAX_WORD_BYTES + 1);
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        assert_eq!(
+            super::split_words(&long, &mut storage),
+            Err(ParseError::WordTooLong)
+        );
     }
 }

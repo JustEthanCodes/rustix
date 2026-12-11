@@ -36,7 +36,8 @@ const CHILD_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-chil
     not(rustix_fault_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 const SPAWNER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-spawner.elf"));
 #[cfg(all(
@@ -44,7 +45,8 @@ const SPAWNER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-sp
     not(rustix_fault_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 const EXEC_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-exec.elf"));
 #[cfg(rustix_exec_probe)]
@@ -55,7 +57,8 @@ const EXEC_TARGET_IMAGE: &[u8] =
     not(rustix_fault_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 const SDK_HELLO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello.elf"));
 #[cfg(all(
@@ -63,10 +66,165 @@ const SDK_HELLO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-
     not(rustix_fault_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 const HELLO_EXEC_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello-exec.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const LOGIN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-login.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const USERCTL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-userctl.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const HELLO_SUDO_IMAGE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello-sudo.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const SHELL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-shell.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const CAT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-cat.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const LS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-ls.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const MKDIR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-mkdir.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const TOUCH_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-touch.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const CP_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-cp.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const MV_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-mv.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const RM_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-rm.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const RMDIR_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-rmdir.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const ECHO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-echo.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const SHUTDOWN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-shutdown.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const REBOOT_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-reboot.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const SUDO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-sudo.elf"));
+#[cfg(all(
+    not(rustix_child_probe),
+    not(rustix_fault_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+const PIPE_PROBE_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-pipe-probe.elf"));
 /// Path the filesystem-launch round writes the SDK sample to on RWFS.
 const SDK_FS_PATH_BYTES: &[u8] = b"/usr/bin/rustix-hello\0";
 const SDK_FS_WRITTEN_MESSAGE: &[u8] =
@@ -96,7 +254,7 @@ pub extern "C" fn _start() -> ! {
         rustix_user::exit(71)
     };
     let Some(second_stack_page_byte) =
-        stack_pointer.checked_sub(rustix_user::USER_PAGE_SIZE as u64 + 1)
+        stack_pointer.checked_sub(rustix_user::USER_ANONYMOUS_PAGE_BYTES as u64 + 1)
     else {
         rustix_user::exit(72)
     };
@@ -123,7 +281,8 @@ pub extern "C" fn _start() -> ! {
     not(rustix_child_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
@@ -153,6 +312,57 @@ pub extern "C" fn _start() -> ! {
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
     rustix_user::run_main(exec_target_main)
+}
+
+/// Pipe probe: argv[1] selects the mode — a decimal fd writes the marker
+/// there and exits 7; anything else spins reading terminal input until
+/// signaled (Terminate signal delivery at its next read syscall entry).
+#[cfg(rustix_pipe_probe)]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+pub unsafe extern "C" fn _start() -> ! {
+    core::arch::naked_asm!("mov rdi, rsp", "call {start}", "ud2", start = sym rustix_pipe_probe_start)
+}
+
+#[cfg(rustix_pipe_probe)]
+#[unsafe(no_mangle)]
+pub extern "C" fn rustix_pipe_probe_start(entry_rsp: *const usize) -> ! {
+    // SAFETY: entry_rsp is the untouched stack pointer from the naked stub;
+    // the kernel's initial-stack layout guarantees argv pointers to
+    // NUL-terminated strings in this process's own stack.
+    let (argc, argv_ptr, _envp_ptr) = unsafe { rustix_user::initial_stack_args_at(entry_rsp) };
+    if argc < 2 {
+        exit(61);
+    }
+    let fd_pointer = unsafe { argv_ptr.add(1).read() };
+    let fd_text = unsafe { core::ffi::CStr::from_ptr(fd_pointer.cast::<core::ffi::c_char>()) }
+        .to_bytes();
+    // Two modes by argv[1]: a decimal fd means "write the marker there and
+    // exit 7"; anything else is the long-lived signal target that spins on
+    // terminal reads. (Spinning is safe here only because the parent kills
+    // this process — pending-signal delivery at its next syscall entry —
+    // rather than trying to out-spin it.)
+    if fd_text.first().is_some_and(|byte| byte.is_ascii_digit()) {
+        let mut fd: u64 = 0;
+        for byte in fd_text {
+            if !byte.is_ascii_digit() {
+                exit(61);
+            }
+            fd = fd * 10 + u64::from(byte - b'0');
+        }
+        if rustix_user::write_all(fd, b"pipe-ok").is_err() {
+            exit(62);
+        }
+        exit(7);
+    }
+    // Long-lived signal target: spin on terminal reads; a pending signal
+    // is delivered (and terminates this process) at the next read entry.
+    loop {
+        let mut byte = [0u8; 1];
+        match rustix_user::read(0, &mut byte) {
+            _ => core::hint::spin_loop(),
+        }
+    }
 }
 
 /// A child that itself spawns: verifies nested spawn, repeated slot reuse
@@ -297,7 +507,7 @@ fn exec_target_main() -> i32 {
         exit(198);
     };
     let Some(second_stack_page_byte) =
-        stack_pointer.checked_sub(rustix_user::USER_PAGE_SIZE as u64 + 1)
+        stack_pointer.checked_sub(rustix_user::USER_ANONYMOUS_PAGE_BYTES as u64 + 1)
     else {
         exit(199);
     };
@@ -320,12 +530,116 @@ fn exec_target_main() -> i32 {
     23
 }
 
+/// Byte length of `/var/log/sudo.log` before this boot's sudo round, so
+/// the audit check verifies only lines appended by this round instead of
+/// passing forever on earlier boots' lines already in the first bufferful.
+/// A missing log counts as 0. `#[inline(never)]`: the discard buffer must
+/// not grow `init_main`'s already-large stack frame.
 #[cfg(all(
     not(rustix_fault_probe),
     not(rustix_child_probe),
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
-    not(rustix_exec_target_probe)
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+#[inline(never)]
+fn sudo_log_prefix_len() -> usize {
+    let sudo_log_path =
+        match core::ffi::CStr::from_bytes_with_nul(b"/var/log/sudo.log\0") {
+            Ok(path) => path,
+            Err(_) => exit(253),
+        };
+    match rustix_user::open(sudo_log_path, 0) {
+        Ok(fd) => {
+            let mut total = 0usize;
+            let mut discard = [0u8; 512];
+            loop {
+                match rustix_user::read(fd, &mut discard) {
+                    Ok(0) => break,
+                    Ok(read) => total += read,
+                    Err(_) => exit(254),
+                }
+            }
+            let _ = rustix_user::close(fd);
+            total
+        }
+        Err(rustix_user::SyscallError::NoSuchFileOrDirectory) => 0,
+        Err(_) => exit(253),
+    }
+}
+
+/// Verify this boot's sudo round appended its audit lines to
+/// `/var/log/sudo.log`: skip the pre-round prefix (in bounded chunks) and
+/// check only the suffix — `result=ok` always, `result=fail` only when
+/// this boot attempted a wrong password. `#[inline(never)]` for the same
+/// stack-frame reason as `sudo_log_prefix_len`.
+#[cfg(all(
+    not(rustix_fault_probe),
+    not(rustix_child_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
+))]
+#[inline(never)]
+fn verify_sudo_audit_suffix(prefix_len: usize, wrong_password_attempted: bool) {
+    let sudo_log_path =
+        match core::ffi::CStr::from_bytes_with_nul(b"/var/log/sudo.log\0") {
+            Ok(path) => path,
+            Err(_) => exit(253),
+        };
+    let Ok(fd) = rustix_user::open(sudo_log_path, 0) else {
+        exit(253);
+    };
+    let mut remaining_prefix = prefix_len;
+    let mut discard = [0u8; 512];
+    while remaining_prefix > 0 {
+        let want = remaining_prefix.min(discard.len());
+        match rustix_user::read(fd, &mut discard[..want]) {
+            Ok(0) => break,
+            Ok(read) => remaining_prefix -= read,
+            Err(_) => exit(254),
+        }
+    }
+    let mut buffer = [0u8; 2048];
+    let mut len = 0usize;
+    loop {
+        if len == buffer.len() {
+            break;
+        }
+        match rustix_user::read(fd, &mut buffer[len..]) {
+            Ok(0) => break,
+            Ok(read) => len += read,
+            Err(_) => exit(254),
+        }
+    }
+    let _ = rustix_user::close(fd);
+    let text = &buffer[..len];
+    let contains = |needle: &[u8]| text.windows(needle.len()).any(|window| window == needle);
+    if !contains(b"cmd=/usr/bin/rustix-hello result=ok") {
+        exit(254);
+    }
+    if wrong_password_attempted && !contains(b"cmd=/usr/bin/rustix-hello result=fail") {
+        exit(254);
+    }
+    if rustix_user::write_all(
+        rustix_user::STDOUT,
+        b"rustix-init: sudo audit log verified\n",
+    )
+    .is_err()
+    {
+        exit(254);
+    }
+}
+
+#[cfg(all(
+    not(rustix_fault_probe),
+    not(rustix_child_probe),
+    not(rustix_spawner_probe),
+    not(rustix_exec_probe),
+    not(rustix_exec_target_probe),
+    not(rustix_pipe_probe)
 ))]
 fn init_main() -> i32 {
     {
@@ -347,8 +661,8 @@ fn init_main() -> i32 {
             exit(136);
         }
         if !matches!(
-            rustix_user::mmap(rustix_user::USER_PAGE_SIZE + 1),
-            Err(rustix_user::SyscallError::ArgumentListTooLong)
+            rustix_user::mmap(rustix_user::USER_ANONYMOUS_PAGE_BYTES + 1),
+            Err(rustix_user::SyscallError::TooBig)
         ) {
             exit(137);
         }
@@ -356,7 +670,7 @@ fn init_main() -> i32 {
             rustix_user::SYS_MUNMAP,
             [
                 USER_STACK_BASE,
-                rustix_user::USER_PAGE_SIZE as u64,
+                rustix_user::USER_ANONYMOUS_PAGE_BYTES as u64,
                 0,
                 0,
                 0,
@@ -398,7 +712,7 @@ fn init_main() -> i32 {
             rustix_user::SYS_MUNMAP,
             [
                 anonymous_address,
-                rustix_user::USER_PAGE_SIZE as u64,
+                rustix_user::USER_ANONYMOUS_PAGE_BYTES as u64,
                 0,
                 0,
                 0,
@@ -409,16 +723,16 @@ fn init_main() -> i32 {
             exit(139);
         }
 
-        let multi_page = match rustix_user::mmap_region(rustix_user::USER_PAGE_SIZE + 1) {
-            Ok(region) if region.length() == rustix_user::USER_PAGE_SIZE * 2 => region,
+        let multi_page = match rustix_user::mmap_region(rustix_user::USER_ANONYMOUS_PAGE_BYTES + 1) {
+            Ok(region) if region.length() == rustix_user::USER_ANONYMOUS_PAGE_BYTES * 2 => region,
             _ => exit(148),
         };
         let multi_page_address = multi_page.address();
         // SAFETY: mmap_region returns two zeroed, writable pages, and these
         // accesses straddle their boundary while remaining within the mapping.
         unsafe {
-            let first = multi_page.as_mut_ptr().add(rustix_user::USER_PAGE_SIZE - 1);
-            let second = multi_page.as_mut_ptr().add(rustix_user::USER_PAGE_SIZE);
+            let first = multi_page.as_mut_ptr().add(rustix_user::USER_ANONYMOUS_PAGE_BYTES - 1);
+            let second = multi_page.as_mut_ptr().add(rustix_user::USER_ANONYMOUS_PAGE_BYTES);
             if first.read_volatile() != 0 || second.read_volatile() != 0 {
                 exit(149);
             }
@@ -432,7 +746,7 @@ fn init_main() -> i32 {
             rustix_user::SYS_MUNMAP_REGION,
             [
                 multi_page_address,
-                rustix_user::USER_PAGE_SIZE as u64,
+                rustix_user::USER_ANONYMOUS_PAGE_BYTES as u64,
                 0,
                 0,
                 0,
@@ -445,7 +759,7 @@ fn init_main() -> i32 {
         // SAFETY: Rejected partial unmaps must leave the complete region mapped.
         unsafe {
             if (multi_page_address as *const u8)
-                .add(rustix_user::USER_PAGE_SIZE - 1)
+                .add(rustix_user::USER_ANONYMOUS_PAGE_BYTES - 1)
                 .read_volatile()
                 != 0xa5
             {
@@ -798,7 +1112,7 @@ fn init_main() -> i32 {
                             exit(210);
                         }
                     }
-                    Err(rustix_user::SyscallError::NotFound) => {
+                    Err(rustix_user::SyscallError::NoSuchFileOrDirectory) => {
                         let fd = match rustix_user::open(
                             path,
                             rustix_user::OPEN_FLAG_WRITE
@@ -928,6 +1242,338 @@ fn init_main() -> i32 {
                 if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_CHDIR_MESSAGE).is_err() {
                     exit(234);
                 }
+                // Account round: install userctl, reset alice, recreate her
+                // as an administrator through userctl, then prove sudo from
+                // a child that adopts alice, fails a wrong sudo password,
+                // and elevates correctly to exec the installed sample.
+                {
+                    let userctl_path =
+                        match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/userctl\0") {
+                            Ok(path) => path,
+                            Err(_) => exit(243),
+                        };
+                    if !install_embedded_cstr(userctl_path, USERCTL_IMAGE) {
+                        exit(244);
+                    }
+                    let run_userctl = |argv: &[&str]| -> i32 {
+                        match rustix_user::spawn_path_argv(userctl_path, argv, &[], 2) {
+                            Ok(pid) => {
+                                let mut status = i32::MIN;
+                                match rustix_user::wait(pid, Some(&mut status)) {
+                                    Ok(waited) if waited == pid => status,
+                                    _ => -1,
+                                }
+                            }
+                            Err(_) => -1,
+                        }
+                    };
+                    // Remove any alice from a previous boot (status ignored),
+                    // then create her as administrator with a password.
+                    let _ = run_userctl(&["userctl", "remove", "alice"]);
+                    if run_userctl(&["userctl", "create", "alice", "alice-dev", "admin"]) != 0 {
+                        exit(245);
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: userctl created account alice\n",
+                    )
+                    .is_err()
+                    {
+                        exit(246);
+                    }
+                    // Snapshot the append-only sudo log length BEFORE this
+                    // boot's sudo round, so the audit check below verifies
+                    // only lines appended by this round instead of passing
+                    // forever on earlier boots' `result=fail`/`result=ok`
+                    // lines in the first bufferful. A missing log counts
+                    // as 0 bytes (the post-round suffix is then the whole
+                    // file); other open/read errors fail the round.
+                    let sudo_log_prefix_len = sudo_log_prefix_len();
+                    // The sudo child spawned below (the rustix-hello sudo
+                    // probe) unconditionally attempts a wrong-password
+                    // sudo_exec first and prints its denial before the
+                    // correct elevation, so setting this flag at the spawn
+                    // (the attempt site in init) means a wrong-password
+                    // attempt happens this boot; the audit check requires
+                    // a `result=fail` suffix line only when it is set.
+                    let mut wrong_password_attempted = false;
+                    let sudo_region = match rustix_user::mmap_region(HELLO_SUDO_IMAGE.len()) {
+                        Ok(region) => region,
+                        Err(_) => exit(247),
+                    };
+                    // SAFETY: The region is writable and large enough.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            HELLO_SUDO_IMAGE.as_ptr(),
+                            sudo_region.as_mut_ptr(),
+                            HELLO_SUDO_IMAGE.len(),
+                        );
+                    }
+                    wrong_password_attempted = true;
+                    let sudo_pid = {
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                sudo_region.as_mut_ptr(),
+                                HELLO_SUDO_IMAGE.len(),
+                            )
+                        };
+                        match rustix_user::spawn(bytes, 2) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(248),
+                        }
+                    };
+                    if rustix_user::munmap_region(sudo_region).is_err() {
+                        exit(249);
+                    }
+                    let mut status = i32::MIN;
+                    match rustix_user::wait(sudo_pid, Some(&mut status)) {
+                        Ok(waited) if waited == sudo_pid && status == 24 => {}
+                        _ => exit(250),
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: sudo exec verified\n",
+                    )
+                    .is_err()
+                    {
+                        exit(251);
+                    }
+                    // The sudo round must have audited this boot's attempts
+                    // to /var/log/sudo.log, each as
+                    // `uid=<n> cmd=<path> result=fail|ok` lines: alice's
+                    // successful elevation always, and the wrong-password
+                    // failure only when this boot attempted one (see
+                    // `wrong_password_attempted` at the spawn above). The
+                    // log is append-only across boots, so skip the prefix
+                    // captured before the round (in bounded chunks) and
+                    // check only the suffix appended by this round;
+                    // earlier boots' lines must not satisfy this check.
+                    verify_sudo_audit_suffix(sudo_log_prefix_len, wrong_password_attempted);
+                }
+                // Install the userspace shell where passwd expects it.
+                {
+                    let shell_path =
+                        match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/rustix-shell\0") {
+                            Ok(path) => path,
+                            Err(_) => exit(243),
+                        };
+                    if !install_embedded_cstr(shell_path, SHELL_IMAGE) {
+                        exit(244);
+                    }
+                }
+                // Install the command utilities into /usr/bin so the
+                // userspace shell finds them through PATH (the shell's
+                // ls/cat/cp/mv/mkdir/touch/rm/rmdir are external commands,
+                // not builtins, since Milestone 6b utilities).
+                {
+                    let utilities: [(&[u8], &[u8]); 12] = [
+                        (b"/usr/bin/cat\0", CAT_IMAGE),
+                        (b"/usr/bin/ls\0", LS_IMAGE),
+                        (b"/usr/bin/mkdir\0", MKDIR_IMAGE),
+                        (b"/usr/bin/touch\0", TOUCH_IMAGE),
+                        (b"/usr/bin/cp\0", CP_IMAGE),
+                        (b"/usr/bin/mv\0", MV_IMAGE),
+                        (b"/usr/bin/rm\0", RM_IMAGE),
+                        (b"/usr/bin/rmdir\0", RMDIR_IMAGE),
+                        (b"/usr/bin/echo\0", ECHO_IMAGE),
+                        (b"/usr/bin/shutdown\0", SHUTDOWN_IMAGE),
+                        (b"/usr/bin/reboot\0", REBOOT_IMAGE),
+                        (b"/usr/bin/sudo\0", SUDO_IMAGE),
+                    ];
+                    for (path, image) in utilities {
+                        if !install_embedded(path, image) {
+                            exit(252);
+                        }
+                    }
+                }
+                // Pipe + signal round. Neither half may spin-wait for the
+                // other process: user tasks only switch cooperatively (a
+                // spinning sibling starves its parent), so the writer
+                // child exits after writing (parent blocks in wait), and
+                // the signal target is killed via its pending bit before
+                // the parent blocks in wait for it.
+                {
+                    let (read_fd, write_fd) = match rustix_user::pipe() {
+                        Ok(fds) => fds,
+                        Err(_) => exit(255),
+                    };
+                    let probe_path = match core::ffi::CStr::from_bytes_with_nul(
+                        b"/usr/bin/rustix-pipe-probe\0",
+                    ) {
+                        Ok(path) => path,
+                        Err(_) => exit(255),
+                    };
+                    if !install_embedded_cstr(probe_path, PIPE_PROBE_IMAGE) {
+                        exit(256);
+                    }
+                    let mut fd_digits = [0u8; 20];
+                    let mut fd_len = 0usize;
+                    let mut value = write_fd;
+                    loop {
+                        fd_digits[fd_len] = b'0' + (value % 10) as u8;
+                        fd_len += 1;
+                        value /= 10;
+                        if value == 0 {
+                            break;
+                        }
+                    }
+                    fd_digits[..fd_len].reverse();
+                    let fd_text = match core::str::from_utf8(&fd_digits[..fd_len]) {
+                        Ok(text) => text,
+                        Err(_) => exit(255),
+                    };
+                    // Writer child: writes the marker to the inherited write
+                    // end, then exits 7. The parent BLOCKS in wait (the
+                    // cooperative scheduler runs the child while the parent
+                    // is parked), so no spinning is involved anywhere.
+                    let writer_pid =
+                        match rustix_user::spawn_path_argv(
+                            probe_path,
+                            &["rustix-pipe-probe", fd_text],
+                            &[],
+                            2,
+                        ) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(257),
+                        };
+                    if rustix_user::close(write_fd).is_err() {
+                        exit(258);
+                    }
+                    let mut writer_status = i32::MIN;
+                    match rustix_user::wait(writer_pid, Some(&mut writer_status)) {
+                        Ok(waited) if waited == writer_pid && writer_status == 7 => {}
+                        _ => exit(259),
+                    }
+                    // The writer has exited, so its bytes are already
+                    // buffered in the pipe; reads succeed immediately. The
+                    // bounded retry only guards a broken child.
+                    let mut collected = [0u8; 16];
+                    let mut collected_len = 0usize;
+                    let mut tries = 0u32;
+                    while collected_len < 7 {
+                        match rustix_user::read(read_fd, &mut collected[collected_len..]) {
+                            Ok(0) => {
+                                tries += 1;
+                                if tries > 5_000_000 {
+                                    exit(259);
+                                }
+                                core::hint::spin_loop();
+                            }
+                            Ok(read) => collected_len += read,
+                            Err(_) => exit(259),
+                        }
+                    }
+                    if &collected[..7] != b"pipe-ok" {
+                        exit(259);
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: pipe data path verified\n",
+                    )
+                    .is_err()
+                    {
+                        exit(260);
+                    }
+                    // Signal proof: spawn the spinning probe, queue Terminate
+                    // (delivered at its next syscall entry, whenever it is
+                    // first scheduled), then block in wait for status 143.
+                    let sleeper_pid =
+                        match rustix_user::spawn_path_argv(
+                            probe_path,
+                            &["rustix-pipe-probe", "spin"],
+                            &[],
+                            2,
+                        ) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(261),
+                        };
+                    if rustix_user::kill(sleeper_pid, rustix_user::Signal::Terminate).is_err() {
+                        exit(261);
+                    }
+                    let mut status = i32::MIN;
+                    match rustix_user::wait(sleeper_pid, Some(&mut status)) {
+                        Ok(waited) if waited == sleeper_pid && status == 143 => {}
+                        _ => exit(262),
+                    }
+                    if rustix_user::close(read_fd).is_err() {
+                        exit(263);
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: signal delivery verified\n",
+                    )
+                    .is_err()
+                    {
+                        exit(263);
+                    }
+                }
+                // Login round (probe-login builds only): as root, set the
+                // development password, then spawn the login program, which
+                // verifies through the kernel and execs the SDK sample.
+                // The interactive smoke supplies username/password on serial.
+                if cfg!(rustix_login_probe) {
+                    let name = match core::ffi::CStr::from_bytes_with_nul(b"rustix\0") {
+                        Ok(path) => path,
+                        Err(_) => exit(235),
+                    };
+                    let password = match core::ffi::CStr::from_bytes_with_nul(b"rustix-dev\0") {
+                        Ok(path) => path,
+                        Err(_) => exit(235),
+                    };
+                    if rustix_user::set_password(name, password).is_err() {
+                        exit(236);
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: account password set for rustix\n",
+                    )
+                    .is_err()
+                    {
+                        exit(237);
+                    }
+                    let login_region = match rustix_user::mmap_region(LOGIN_IMAGE.len()) {
+                        Ok(region) => region,
+                        Err(_) => exit(238),
+                    };
+                    // SAFETY: The region is writable and large enough for the ELF.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            LOGIN_IMAGE.as_ptr(),
+                            login_region.as_mut_ptr(),
+                            LOGIN_IMAGE.len(),
+                        );
+                    }
+                    let login_pid = {
+                        let bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                login_region.as_mut_ptr(),
+                                LOGIN_IMAGE.len(),
+                            )
+                        };
+                        match rustix_user::spawn(bytes, 2) {
+                            Ok(pid) => pid,
+                            Err(_) => exit(239),
+                        }
+                    };
+                    if rustix_user::munmap_region(login_region).is_err() {
+                        exit(240);
+                    }
+                    let mut status = i32::MIN;
+                    match rustix_user::wait(login_pid, Some(&mut status)) {
+                        // Login execs the shell; the interactive session
+                        // ends with the shell's `exit` builtin (status 0).
+                        Ok(waited) if waited == login_pid && status == 0 => {}
+                        _ => exit(241),
+                    }
+                    if rustix_user::write_all(
+                        rustix_user::STDOUT,
+                        b"rustix-init: login verified identity and execed SDK sample\n",
+                    )
+                    .is_err()
+                    {
+                        exit(242);
+                    }
+                }
             }
         }
 
@@ -935,6 +1581,84 @@ fn init_main() -> i32 {
 
         42
     }
+}
+
+/// Install one embedded payload at a NUL-terminated path, reporting success
+/// as a bool for table-driven loops.
+///
+/// Idempotent: RWFS is append-only with no reclamation, so rewriting
+/// identical payload bytes on every boot (a persistent disk survives across
+/// boots) burns sectors quadratically and eventually fails with no space —
+/// observed in the two-boot sdk-fs smoke after the utilities landed. If the
+/// on-disk file already matches the image byte for byte, the install is a
+/// no-op instead of a fresh truncate+rewrite.
+fn install_embedded(path_bytes: &[u8], image: &[u8]) -> bool {
+    let Ok(path) = core::ffi::CStr::from_bytes_with_nul(path_bytes) else {
+        return false;
+    };
+    install_embedded_cstr(path, image)
+}
+
+/// [`install_embedded`] for callers that already hold a `CStr` path (the
+/// userctl/shell installs, which also spawn through the same path value).
+fn install_embedded_cstr(path: &core::ffi::CStr, image: &[u8]) -> bool {
+    if file_matches(path, image) {
+        return true;
+    }
+    write_embedded_file(path, image).is_ok()
+}
+
+/// True when the file at `path` exists and its contents equal `image`
+/// exactly (same length, same bytes).
+fn file_matches(path: &core::ffi::CStr, image: &[u8]) -> bool {
+    let Ok(fd) = rustix_user::open(path, 0) else {
+        return false;
+    };
+    let mut offset = 0usize;
+    let mut chunk = [0u8; 1024];
+    let matches = loop {
+        match rustix_user::read(fd, &mut chunk) {
+            Ok(0) => break offset == image.len(),
+            Ok(read) => {
+                if offset + read > image.len() || &chunk[..read] != &image[offset..offset + read]
+                {
+                    break false;
+                }
+                offset += read;
+            }
+            Err(_) => break false,
+        }
+    };
+    let _ = rustix_user::close(fd);
+    matches
+}
+
+/// Write an embedded payload to a persistent path via open/write (used to
+/// install `/usr/bin/userctl` for the account round).
+fn write_embedded_file(
+    path: &core::ffi::CStr,
+    image: &[u8],
+) -> Result<(), rustix_user::SyscallError> {
+    let fd = rustix_user::open(
+        path,
+        rustix_user::OPEN_FLAG_WRITE
+            | rustix_user::OPEN_FLAG_CREATE
+            | rustix_user::OPEN_FLAG_TRUNCATE,
+    )?;
+    let mut offset = 0usize;
+    let write_result = (|| {
+        while offset < image.len() {
+            let end = (offset + rustix_user::MAX_WRITE_BYTES).min(image.len());
+            match rustix_user::write(fd, &image[offset..end]) {
+                Ok(0) => return Err(rustix_user::SyscallError::Io),
+                Ok(written) => offset += written,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    })();
+    let close_result = rustix_user::close(fd);
+    write_result.and(close_result)
 }
 
 /// Descriptor-0 round, compiled in only for the interactive fd0 smoke

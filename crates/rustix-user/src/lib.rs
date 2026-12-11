@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_0003;
+pub const ABI_VERSION: u64 = 0x0001_0009;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -37,6 +37,60 @@ pub const SYS_GETCWD: u64 = 17;
 pub const SYS_SPAWN_PATH_ARGV: u64 = 18;
 pub const SYS_EXEC_PATH_ARGV: u64 = 19;
 pub const SYS_MKDIR: u64 = 20;
+pub const SYS_VERIFY_CREDENTIALS: u64 = 21;
+pub const SYS_SET_PASSWORD: u64 = 22;
+pub const SYS_CREATE_ACCOUNT: u64 = 23;
+pub const SYS_REMOVE_ACCOUNT: u64 = 24;
+pub const SYS_SET_ACCOUNT_ADMIN: u64 = 25;
+pub const SYS_SUDO_EXEC: u64 = 26;
+pub const SYS_UNLINK: u64 = 27;
+pub const SYS_RMDIR: u64 = 28;
+pub const SYS_LIST_DIRECTORY: u64 = 29;
+pub const SYS_STAT: u64 = 30;
+pub const SYS_SEEK: u64 = 31;
+pub const SYS_POWER_CONTROL: u64 = 32;
+pub const SYS_PIPE: u64 = 33;
+pub const SYS_KILL: u64 = 34;
+pub const SYS_TRY_WAIT: u64 = 35;
+pub const SYS_ACCOUNT_INFO: u64 = 36;
+/// Bytes per `list_directory` record.
+pub const DIRECTORY_RECORD_BYTES: usize = 48;
+/// Maximum `list_directory` buffer capacity.
+pub const MAX_DIRECTORY_BUFFER_BYTES: usize = 8192;
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+/// `power_control` action: flush, then ACPI S5 shutdown.
+pub const POWER_SHUTDOWN: u64 = 0;
+/// `power_control` action: flush, then FADT reset reboot.
+pub const POWER_REBOOT: u64 = 1;
+/// The whole v1 signal set accepted by [`kill`]; all default to
+/// termination in v1 (no handlers or masks yet). Mirrors the kernel's
+/// `process::Signal` across the ABI boundary.
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Signal {
+    Interrupt = 2,
+    Kill = 9,
+    Terminate = 15,
+}
+
+impl Signal {
+    pub fn from_raw(value: u64) -> Option<Self> {
+        match value {
+            2 => Some(Self::Interrupt),
+            9 => Some(Self::Kill),
+            15 => Some(Self::Terminate),
+            _ => None,
+        }
+    }
+
+    pub const fn number(self) -> u64 {
+        self as u64
+    }
+}
+/// Maximum password byte length accepted by the credential syscalls.
+pub const MAX_PASSWORD_BYTES: usize = 128;
 /// Maximum argv/environment entries accepted by the argv launch syscalls.
 pub const MAX_INITIAL_ARGS: usize = 16;
 /// `open` flag: open for writing (default read-only).
@@ -48,16 +102,16 @@ pub const OPEN_FLAG_TRUNCATE: u64 = 1 << 2;
 pub const OPEN_FLAGS_MASK: u64 = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE;
 /// Maximum path bytes (excluding NUL) accepted by the path syscalls.
 pub const MAX_PATH_BYTES: usize = 255;
-pub const USER_PAGE_SIZE: usize = 4096;
-pub const MAX_MAPPED_REGION_SIZE: usize = 1024 * 1024;
-pub const MAX_SPAWN_IMAGE_SIZE: usize = 1024 * 1024;
-pub const MAX_INITIAL_STACK_PAGES: usize = 16;
+pub const USER_ANONYMOUS_PAGE_BYTES: usize = 4096;
+pub const MAX_USER_ANONYMOUS_REGION_BYTES: usize = 1024 * 1024;
+pub const MAX_SPAWN_IMAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_SPAWN_STACK_PAGES: usize = 16;
 /// Largest buffer a single v1 `SYS_WRITE` accepts; larger requests fail with
-/// [`SyscallError::ArgumentListTooLong`] before any byte is written.
+/// [`SyscallError::TooBig`] before any byte is written.
 /// [`write_all`] chunks down to this bound.
 pub const MAX_WRITE_BYTES: usize = 4096;
 /// Largest buffer a single v1 `SYS_READ` accepts; larger requests fail with
-/// [`SyscallError::ArgumentListTooLong`] before any byte is read.
+/// [`SyscallError::TooBig`] before any byte is read.
 pub const MAX_READ_BYTES: usize = 4096;
 
 pub const STDOUT: u64 = 1;
@@ -72,12 +126,12 @@ pub enum SyscallError {
     NoChild,
     Interrupted,
     Io,
-    NotImplemented,
-    ArgumentListTooLong,
+    NoSys,
+    TooBig,
     Overflow,
     NotSupported,
     TooManyOpenFiles,
-    NotFound,
+    NoSuchFileOrDirectory,
     IsDirectory,
     PermissionDenied,
     NoSpace,
@@ -85,6 +139,10 @@ pub enum SyscallError {
     AlreadyExists,
     ResultOutOfRange,
     Unknown(i64),
+    /// Local-only sentinel: a never-returning syscall (exec/sudo_exec)
+    /// returned success, which the kernel ABI contract forbids. Never
+    /// produced by `decode_result` from a wire error code.
+    ExecReturned,
 }
 
 /// Invoke one v1 syscall using the documented x86_64 register convention.
@@ -197,7 +255,7 @@ fn read_with(
     invoke: impl FnOnce(u64, [u64; 6]) -> i64,
 ) -> Result<usize, SyscallError> {
     if length > MAX_READ_BYTES {
-        return Err(SyscallError::ArgumentListTooLong);
+        return Err(SyscallError::TooBig);
     }
     let result = decode_result(invoke(
         SYS_READ,
@@ -217,11 +275,11 @@ fn spawn_with(
     stack_pages: usize,
     invoke: impl FnOnce(u64, [u64; 6]) -> i64,
 ) -> Result<u64, SyscallError> {
-    if image_length == 0 || !(1..=MAX_INITIAL_STACK_PAGES).contains(&stack_pages) {
+    if image_length == 0 || !(1..=MAX_SPAWN_STACK_PAGES).contains(&stack_pages) {
         return Err(SyscallError::InvalidArgument);
     }
-    if image_length > MAX_SPAWN_IMAGE_SIZE {
-        return Err(SyscallError::ArgumentListTooLong);
+    if image_length > MAX_SPAWN_IMAGE_BYTES {
+        return Err(SyscallError::TooBig);
     }
 
     decode_result(invoke(
@@ -254,11 +312,11 @@ fn exec_with(
     stack_pages: usize,
     invoke: impl FnOnce(u64, [u64; 6]) -> i64,
 ) -> Result<core::convert::Infallible, SyscallError> {
-    if image_length == 0 || !(1..=MAX_INITIAL_STACK_PAGES).contains(&stack_pages) {
+    if image_length == 0 || !(1..=MAX_SPAWN_STACK_PAGES).contains(&stack_pages) {
         return Err(SyscallError::InvalidArgument);
     }
-    if image_length > MAX_SPAWN_IMAGE_SIZE {
-        return Err(SyscallError::ArgumentListTooLong);
+    if image_length > MAX_SPAWN_IMAGE_BYTES {
+        return Err(SyscallError::TooBig);
     }
     let result = invoke(
         SYS_EXEC,
@@ -275,7 +333,7 @@ fn exec_with(
     // nonnegative result would be a kernel contract violation.
     match decode_result(result) {
         Err(error) => Err(error),
-        Ok(_) => Err(SyscallError::NotImplemented),
+        Ok(_) => Err(SyscallError::ExecReturned),
     }
 }
 
@@ -330,7 +388,7 @@ fn exec_path_with(
         [path_address, stack_pages as u64, 0, 0, 0, 0],
     )) {
         Err(error) => Err(error),
-        Ok(_) => Err(SyscallError::NotImplemented),
+        Ok(_) => Err(SyscallError::ExecReturned),
     }
 }
 
@@ -387,7 +445,7 @@ fn getcwd_with(
         return Err(SyscallError::InvalidArgument);
     }
     if capacity > MAX_PATH_BYTES + 1 {
-        return Err(SyscallError::ArgumentListTooLong);
+        return Err(SyscallError::TooBig);
     }
     let result = decode_result(invoke(
         SYS_GETCWD,
@@ -404,7 +462,7 @@ fn fill_string_array(
     ptrs: &mut [*const u8; MAX_INITIAL_ARGS + 1],
 ) -> Result<(), SyscallError> {
     if entries.len() > MAX_INITIAL_ARGS {
-        return Err(SyscallError::ArgumentListTooLong);
+        return Err(SyscallError::TooBig);
     }
     for (index, entry) in entries.iter().enumerate() {
         let bytes = entry.as_bytes();
@@ -412,6 +470,9 @@ fn fill_string_array(
             return Err(SyscallError::InvalidArgument);
         }
         storage[index][..bytes.len()].copy_from_slice(bytes);
+        // Statics are reused across calls: terminate explicitly so stale
+        // bytes from a previous longer string cannot leak through.
+        storage[index][bytes.len()] = 0;
         ptrs[index] = storage[index].as_ptr();
     }
     ptrs[entries.len()] = core::ptr::null();
@@ -532,7 +593,7 @@ fn exec_path_argv_with(
         ],
     )) {
         Err(error) => Err(error),
-        Ok(_) => Err(SyscallError::NotImplemented),
+        Ok(_) => Err(SyscallError::ExecReturned),
     }
 }
 
@@ -560,10 +621,441 @@ pub unsafe fn initial_stack_args_at(
     }
 }
 
+/// Verified identity written by [`login`] (12 bytes on the wire).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CredentialResult {
+    pub uid: u32,
+    pub primary_gid: u32,
+    pub administrator: bool,
+    reserved: [u8; 3],
+}
+
+const _: [(); 12] = [(); core::mem::size_of::<CredentialResult>()];
+
+/// Log in with `name`/`password` (syscall 21, `verify_credentials` on
+/// the wire). This is not a pure check: on success the kernel adopts the
+/// verified identity as this process's credentials. The kernel reads the
+/// shadow store itself; passwords never appear in user memory beyond the
+/// caller-supplied buffer.
+pub fn login(
+    name: &core::ffi::CStr,
+    password: &core::ffi::CStr,
+    result: &mut CredentialResult,
+) -> Result<(), SyscallError> {
+    match login_with(
+        name.as_ptr() as u64,
+        name.to_bytes().len(),
+        password.as_ptr() as u64,
+        password.to_bytes().len(),
+        result as *mut CredentialResult as u64,
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn login_with(
+    name_address: u64,
+    name_len: usize,
+    password_address: u64,
+    password_len: usize,
+    result_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if name_len == 0 || name_len > MAX_PATH_BYTES || password_len == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if password_len > MAX_PASSWORD_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    decode_result(invoke(
+        SYS_VERIFY_CREDENTIALS,
+        [name_address, password_address, result_address, 0, 0, 0],
+    ))
+}
+
+/// Set `name`'s password (syscall 22). Root callers only (kernel-enforced);
+/// the kernel generates the salt and replaces the shadow entry atomically.
+pub fn set_password(
+    name: &core::ffi::CStr,
+    password: &core::ffi::CStr,
+) -> Result<(), SyscallError> {
+    match set_password_with(
+        name.as_ptr() as u64,
+        name.to_bytes().len(),
+        password.as_ptr() as u64,
+        password.to_bytes().len(),
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn set_password_with(
+    name_address: u64,
+    name_len: usize,
+    password_address: u64,
+    password_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if name_len == 0 || name_len > MAX_PATH_BYTES || password_len == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if password_len > MAX_PASSWORD_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    decode_result(invoke(
+        SYS_SET_PASSWORD,
+        [name_address, password_address, 0, 0, 0, 0],
+    ))
+}
+
+/// Create an account (syscall 23, root callers only). `password == None`
+/// creates a disabled account; `uid == 0` auto-allocates.
+pub fn create_account(
+    name: &core::ffi::CStr,
+    password: Option<&core::ffi::CStr>,
+    uid: u32,
+    administrator: bool,
+) -> Result<(), SyscallError> {
+    match create_account_with(
+        name.as_ptr() as u64,
+        name.to_bytes().len(),
+        password.map_or(0, |password| password.as_ptr() as u64),
+        password.map_or(0, |password| password.to_bytes().len()),
+        u64::from(uid),
+        u64::from(administrator),
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn create_account_with(
+    name_address: u64,
+    name_len: usize,
+    password_address: u64,
+    password_len: usize,
+    uid: u64,
+    administrator: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if name_len == 0 || name_len > MAX_PATH_BYTES || administrator > 1 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if password_address != 0 && password_len > MAX_PASSWORD_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    decode_result(invoke(
+        SYS_CREATE_ACCOUNT,
+        [name_address, password_address, uid, administrator, 0, 0],
+    ))
+}
+
+/// Remove an account's passwd/shadow entries (syscall 24, root only).
+/// The home directory is preserved.
+pub fn remove_account(name: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match remove_account_with(name.as_ptr() as u64, name.to_bytes().len(), syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn remove_account_with(
+    name_address: u64,
+    name_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if name_len == 0 || name_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_REMOVE_ACCOUNT, [name_address, 0, 0, 0, 0, 0]))
+}
+
+/// Grant or revoke administrator status (syscall 25, root only).
+pub fn set_account_admin(name: &core::ffi::CStr, administrator: bool) -> Result<(), SyscallError> {
+    match set_account_admin_with(
+        name.as_ptr() as u64,
+        name.to_bytes().len(),
+        u64::from(administrator),
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn set_account_admin_with(
+    name_address: u64,
+    name_len: usize,
+    administrator: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if name_len == 0 || name_len > MAX_PATH_BYTES || administrator > 1 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(
+        SYS_SET_ACCOUNT_ADMIN,
+        [name_address, administrator, 0, 0, 0, 0],
+    ))
+}
+
+/// Elevated exec (syscall 26): re-verify the caller's own administrator
+/// password in-kernel, audit, then exec an absolute trusted path
+/// (`/usr/bin/...` or `/bin/...`) with root credentials. Success never
+/// returns; on failure credentials are restored by the kernel.
+pub fn sudo_exec(
+    password: &core::ffi::CStr,
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+) -> Result<core::convert::Infallible, SyscallError> {
+    let mut argv_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    // SAFETY: Statics above are only touched here, synchronously.
+    fill_string_array(
+        argv,
+        unsafe { &mut *core::ptr::addr_of_mut!(ARGV_STORAGE) },
+        &mut argv_ptrs,
+    )?;
+    let mut env_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    fill_string_array(
+        envp,
+        unsafe { &mut *core::ptr::addr_of_mut!(ENV_STORAGE) },
+        &mut env_ptrs,
+    )?;
+    sudo_exec_with(
+        password.as_ptr() as u64,
+        password.to_bytes().len(),
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        argv_ptrs.as_ptr() as u64,
+        env_ptrs.as_ptr() as u64,
+        stack_pages,
+        syscall,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sudo_exec_with(
+    password_address: u64,
+    password_len: usize,
+    path_address: u64,
+    path_len: usize,
+    argv_address: u64,
+    envp_address: u64,
+    stack_pages: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<core::convert::Infallible, SyscallError> {
+    if password_len == 0 || path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if password_len > MAX_PASSWORD_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    if !(1..=MAX_SPAWN_STACK_PAGES).contains(&stack_pages) {
+        return Err(SyscallError::InvalidArgument);
+    }
+    match decode_result(invoke(
+        SYS_SUDO_EXEC,
+        [
+            password_address,
+            path_address,
+            stack_pages as u64,
+            argv_address,
+            envp_address,
+            0,
+        ],
+    )) {
+        Err(error) => Err(error),
+        Ok(_) => Err(SyscallError::ExecReturned),
+    }
+}
+
+/// Remove a regular file by path (syscall 27).
+pub fn unlink(path: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match unlink_with(path.as_ptr() as u64, path.to_bytes().len(), syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn unlink_with(
+    path_address: u64,
+    path_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_UNLINK, [path_address, 0, 0, 0, 0, 0]))
+}
+
+/// Remove an empty directory by path (syscall 28).
+pub fn rmdir(path: &core::ffi::CStr) -> Result<(), SyscallError> {
+    match rmdir_with(path.as_ptr() as u64, path.to_bytes().len(), syscall)? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn rmdir_with(
+    path_address: u64,
+    path_len: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_RMDIR, [path_address, 0, 0, 0, 0, 0]))
+}
+
+/// List a directory into fixed 48-byte records (syscall 29), returning the
+/// entry count written. See the ABI doc for the record layout.
+pub fn list_directory(path: &core::ffi::CStr, buffer: &mut [u8]) -> Result<usize, SyscallError> {
+    list_directory_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        buffer.as_mut_ptr() as u64,
+        buffer.len(),
+        syscall,
+    )
+}
+
+fn list_directory_with(
+    path_address: u64,
+    path_len: usize,
+    buffer_address: u64,
+    capacity: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES || capacity == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if capacity > MAX_DIRECTORY_BUFFER_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    let result = decode_result(invoke(
+        SYS_LIST_DIRECTORY,
+        [path_address, buffer_address, capacity as u64, 0, 0, 0],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
+}
+
+/// Result of [`stat`] (16 bytes on the wire).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FileStat {
+    pub size: u64,
+    pub is_directory: bool,
+    reserved: [u8; 7],
+}
+
+const _: [(); 16] = [(); core::mem::size_of::<FileStat>()];
+
+/// Stat a path (syscall 30).
+pub fn stat(path: &core::ffi::CStr, result: &mut FileStat) -> Result<(), SyscallError> {
+    match stat_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        result as *mut FileStat as u64,
+        syscall,
+    )? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+fn stat_with(
+    path_address: u64,
+    path_len: usize,
+    result_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_STAT, [path_address, result_address, 0, 0, 0, 0]))
+}
+
+/// Seek a file descriptor's shared offset (syscall 31), returning the new
+/// absolute offset.
+pub fn seek(file_descriptor: u64, offset: i64, whence: u64) -> Result<u64, SyscallError> {
+    seek_with(file_descriptor, offset, whence, syscall)
+}
+
+fn seek_with(
+    file_descriptor: u64,
+    offset: i64,
+    whence: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if whence > SEEK_END {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(
+        SYS_SEEK,
+        [file_descriptor, offset as u64, whence, 0, 0, 0],
+    ))
+}
+
+/// Request a platform power transition (syscall 32, root only). On
+/// success the machine is off, rebooted, or halted: this call never
+/// returns, like `exec`/`sudo_exec`, hence `Result<Infallible, _>`.
+pub fn power_control(action: u64) -> Result<core::convert::Infallible, SyscallError> {
+    power_control_with(action, syscall)
+}
+
+fn power_control_with(
+    action: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<core::convert::Infallible, SyscallError> {
+    if action > POWER_REBOOT {
+        return Err(SyscallError::InvalidArgument);
+    }
+    match decode_result(invoke(SYS_POWER_CONTROL, [action, 0, 0, 0, 0, 0])) {
+        Err(error) => Err(error),
+        Ok(_) => Err(SyscallError::ExecReturned),
+    }
+}
+
+/// Create a nonblocking kernel pipe (syscall 33), returning
+/// `(read_fd, write_fd)`. The kernel returns both packed into one result;
+/// this wrapper unpacks them.
+pub fn pipe() -> Result<(u64, u64), SyscallError> {
+    pipe_with(syscall)
+}
+
+fn pipe_with(invoke: impl FnOnce(u64, [u64; 6]) -> i64) -> Result<(u64, u64), SyscallError> {
+    let packed = decode_result(invoke(SYS_PIPE, [0; 6]))?;
+    Ok((packed & 0xffff_ffff, (packed >> 32) & 0xffff_ffff))
+}
+
+/// Queue `signal` for `pid` (syscall 34); delivery is default
+/// termination at the target's next syscall boundary.
+pub fn kill(pid: u64, signal: Signal) -> Result<(), SyscallError> {
+    kill_with(pid, signal, syscall)
+}
+
+fn kill_with(
+    pid: u64,
+    signal: Signal,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<(), SyscallError> {
+    if pid == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(SYS_KILL, [pid, signal.number(), 0, 0, 0, 0])).map(|_| ())
+}
+
 fn validate_path_launch(path_len: usize, stack_pages: usize) -> Result<(), SyscallError> {
     if path_len == 0
         || path_len > MAX_PATH_BYTES
-        || !(1..=MAX_INITIAL_STACK_PAGES).contains(&stack_pages)
+        || !(1..=MAX_SPAWN_STACK_PAGES).contains(&stack_pages)
     {
         return Err(SyscallError::InvalidArgument);
     }
@@ -585,7 +1077,7 @@ impl MappedRegion {
     }
 
     pub const fn length(&self) -> usize {
-        USER_PAGE_SIZE
+        USER_ANONYMOUS_PAGE_BYTES
     }
 
     pub const fn as_mut_ptr(&self) -> *mut u8 {
@@ -595,7 +1087,7 @@ impl MappedRegion {
 
 /// Map one zero-filled read/write, non-executable anonymous user page.
 ///
-/// `requested_length` must be in `1..=USER_PAGE_SIZE`; the kernel maps one page
+/// `requested_length` must be in `1..=USER_ANONYMOUS_PAGE_BYTES`; the kernel maps one page
 /// and returns a `MappedRegion` whose length is exactly one page.
 pub fn mmap(requested_length: usize) -> Result<MappedRegion, SyscallError> {
     let address = decode_result(syscall(SYS_MMAP, [requested_length as u64, 0, 0, 0, 0, 0]))?;
@@ -606,7 +1098,7 @@ pub fn mmap(requested_length: usize) -> Result<MappedRegion, SyscallError> {
 pub fn munmap(region: MappedRegion) -> Result<(), SyscallError> {
     match decode_result(syscall(
         SYS_MUNMAP,
-        [region.address, USER_PAGE_SIZE as u64, 0, 0, 0, 0],
+        [region.address, USER_ANONYMOUS_PAGE_BYTES as u64, 0, 0, 0, 0],
     ))? {
         0 => Ok(()),
         _ => Err(SyscallError::ResultOutOfRange),
@@ -636,16 +1128,16 @@ impl MappedPages {
 /// Map a zero-filled read/write, non-executable anonymous region.
 ///
 /// The requested size is rounded up to a 4096-byte page. The current bounded
-/// ABI supports regions up to [`MAX_MAPPED_REGION_SIZE`] bytes.
+/// ABI supports regions up to [`MAX_USER_ANONYMOUS_REGION_BYTES`] bytes.
 pub fn mmap_region(requested_length: usize) -> Result<MappedPages, SyscallError> {
     let address = decode_result(syscall(
         SYS_MMAP_REGION,
         [requested_length as u64, 0, 0, 0, 0, 0],
     ))?;
     let rounded_length = requested_length
-        .checked_add(USER_PAGE_SIZE - 1)
+        .checked_add(USER_ANONYMOUS_PAGE_BYTES - 1)
         .ok_or(SyscallError::Overflow)?
-        & !(USER_PAGE_SIZE - 1);
+        & !(USER_ANONYMOUS_PAGE_BYTES - 1);
     Ok(MappedPages {
         address,
         length: rounded_length,
@@ -750,6 +1242,67 @@ pub fn wait(child_pid: u64, status: Option<&mut i32>) -> Result<u64, SyscallErro
     decode_result(syscall(SYS_WAIT, [child_pid, status_address, 0, 0, 0, 0]))
 }
 
+/// Nonblocking `wait` (syscall 35): returns the reaped PID exactly like
+/// [`wait`] when a matching child has exited, or `0` while it is still
+/// running (real PIDs are never zero). Errors match `wait`.
+pub fn try_wait(child_pid: u64, status: Option<&mut i32>) -> Result<u64, SyscallError> {
+    let status_address = status.map_or(0, |status| status as *mut i32 as u64);
+    try_wait_with(child_pid, status_address, syscall)
+}
+
+fn try_wait_with(
+    child_pid: u64,
+    status_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    decode_result(invoke(
+        SYS_TRY_WAIT,
+        [child_pid, status_address, 0, 0, 0, 0],
+    ))
+}
+
+/// Largest result buffer `account_info` accepts (mirrors the kernel cap:
+/// 12-byte credential prefix plus maximum home/shell strings).
+pub const ACCOUNT_INFO_MAX_BYTES: usize = 512;
+
+/// Look up account metadata (syscall 36, ABI 1.9) into `result`:
+/// `[uid u32][gid u32][administrator u8][3 pad][home NUL][shell NUL]`.
+/// Returns the byte length written. The metadata is world-readable, so
+/// any caller may query it; unknown users fail with
+/// [`SyscallError::NoSuchFileOrDirectory`].
+pub fn account_info(username: &core::ffi::CStr, result: &mut [u8]) -> Result<u64, SyscallError> {
+    if result.is_empty() {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if result.len() > ACCOUNT_INFO_MAX_BYTES {
+        return Err(SyscallError::TooBig);
+    }
+    account_info_with(
+        username.as_ptr() as u64,
+        result.as_mut_ptr() as u64,
+        result.len() as u64,
+        syscall,
+    )
+}
+
+fn account_info_with(
+    username_address: u64,
+    result_address: u64,
+    capacity: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    if capacity == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    if capacity > ACCOUNT_INFO_MAX_BYTES as u64 {
+        return Err(SyscallError::TooBig);
+    }
+    decode_result(invoke(
+        SYS_ACCOUNT_INFO,
+        [username_address, result_address, capacity, 0, 0, 0],
+    ))
+}
+
 /// Exit the current process. The kernel ABI does not return from a successful exit.
 pub fn exit(status: i32) -> ! {
     let _ = syscall(SYS_EXIT, [status as u32 as u64, 0, 0, 0, 0, 0]);
@@ -768,7 +1321,7 @@ pub fn run_main(main: fn() -> i32) -> ! {
     exit(main())
 }
 
-pub const HEAP_PAGE_SIZE: usize = USER_PAGE_SIZE;
+pub const HEAP_PAGE_SIZE: usize = USER_ANONYMOUS_PAGE_BYTES;
 const HEAP_MIN_BLOCK: usize = 16;
 const HEAP_MAX_BLOCK: usize = 2048;
 const HEAP_CLASS_COUNT: usize = 8;
@@ -968,12 +1521,12 @@ fn decode_result(result: i64) -> Result<u64, SyscallError> {
         Some(5) => Err(SyscallError::NoChild),
         Some(6) => Err(SyscallError::Interrupted),
         Some(7) => Err(SyscallError::Io),
-        Some(8) => Err(SyscallError::NotImplemented),
-        Some(9) => Err(SyscallError::ArgumentListTooLong),
+        Some(8) => Err(SyscallError::NoSys),
+        Some(9) => Err(SyscallError::TooBig),
         Some(10) => Err(SyscallError::Overflow),
         Some(11) => Err(SyscallError::NotSupported),
         Some(12) => Err(SyscallError::TooManyOpenFiles),
-        Some(13) => Err(SyscallError::NotFound),
+        Some(13) => Err(SyscallError::NoSuchFileOrDirectory),
         Some(14) => Err(SyscallError::IsDirectory),
         Some(15) => Err(SyscallError::PermissionDenied),
         Some(16) => Err(SyscallError::NoSpace),
@@ -1068,13 +1621,20 @@ mod heap_tests {
 mod tests {
     use super::fill_string_array;
     use super::{
-        chdir_with, decode_result, exec_path_argv_with, exec_path_with, exec_with, getcwd_with,
-        mkdir_with, open_with, read_with, spawn_path_argv_with, spawn_path_with, spawn_with,
-        write_all_with, write_fmt_with, SyscallError, ABI_VERSION, MAX_INITIAL_ARGS,
-        MAX_INITIAL_STACK_PAGES, MAX_PATH_BYTES, MAX_READ_BYTES, MAX_SPAWN_IMAGE_SIZE,
-        MAX_WRITE_BYTES, OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE, OPEN_FLAG_WRITE, SYS_CHDIR,
-        SYS_EXEC, SYS_EXEC_PATH, SYS_EXEC_PATH_ARGV, SYS_GETCWD, SYS_MKDIR, SYS_OPEN, SYS_READ,
-        SYS_SPAWN, SYS_SPAWN_PATH, SYS_SPAWN_PATH_ARGV,
+        account_info_with, chdir_with, create_account_with, decode_result, exec_path_argv_with,
+        exec_path_with, exec_with, getcwd_with, kill_with, list_directory_with, login_with,
+        mkdir_with, open_with, pipe_with, power_control_with, read_with, remove_account_with,
+        rmdir_with, seek_with, set_account_admin_with, set_password_with, spawn_path_argv_with,
+        spawn_path_with, spawn_with, stat_with, sudo_exec_with, try_wait_with, unlink_with,
+        write_all_with, write_fmt_with, Signal, SyscallError, ABI_VERSION, MAX_INITIAL_ARGS,
+        MAX_PASSWORD_BYTES, MAX_PATH_BYTES, MAX_READ_BYTES, MAX_SPAWN_IMAGE_BYTES,
+        MAX_SPAWN_STACK_PAGES, MAX_WRITE_BYTES, OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE,
+        OPEN_FLAG_WRITE, POWER_REBOOT, SEEK_CUR, SEEK_END, SYS_ACCOUNT_INFO, SYS_CHDIR,
+        SYS_CREATE_ACCOUNT, SYS_EXEC, SYS_EXEC_PATH, SYS_EXEC_PATH_ARGV, SYS_GETCWD, SYS_KILL,
+        SYS_LIST_DIRECTORY, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_POWER_CONTROL, SYS_READ,
+        SYS_REMOVE_ACCOUNT, SYS_RMDIR, SYS_SEEK, SYS_SET_ACCOUNT_ADMIN, SYS_SET_PASSWORD,
+        SYS_SPAWN, SYS_SPAWN_PATH, SYS_SPAWN_PATH_ARGV, SYS_STAT, SYS_SUDO_EXEC, SYS_TRY_WAIT,
+        SYS_UNLINK, SYS_VERIFY_CREDENTIALS,
     };
 
     #[test]
@@ -1085,7 +1645,7 @@ mod tests {
         assert_eq!(decode_result(-5), Err(SyscallError::NoChild));
         assert_eq!(decode_result(-11), Err(SyscallError::NotSupported));
         assert_eq!(decode_result(-12), Err(SyscallError::TooManyOpenFiles));
-        assert_eq!(decode_result(-13), Err(SyscallError::NotFound));
+        assert_eq!(decode_result(-13), Err(SyscallError::NoSuchFileOrDirectory));
         assert_eq!(decode_result(-14), Err(SyscallError::IsDirectory));
         assert_eq!(decode_result(-15), Err(SyscallError::PermissionDenied));
         assert_eq!(decode_result(-16), Err(SyscallError::NoSpace));
@@ -1101,8 +1661,8 @@ mod tests {
     #[test]
     fn spawn_encodes_the_image_and_stack_arguments() {
         let image_address = 0x4000;
-        let image_length = MAX_SPAWN_IMAGE_SIZE;
-        let stack_pages = MAX_INITIAL_STACK_PAGES;
+        let image_length = MAX_SPAWN_IMAGE_BYTES;
+        let stack_pages = MAX_SPAWN_STACK_PAGES;
         let result = spawn_with(
             image_address,
             image_length,
@@ -1130,17 +1690,12 @@ mod tests {
     fn spawn_rejects_invalid_bounds_before_invoking_the_syscall() {
         for (image_address, image_length, stack_pages, expected) in [
             (0x4000, 0, 1, SyscallError::InvalidArgument),
-            (
-                0x4000,
-                MAX_SPAWN_IMAGE_SIZE + 1,
-                1,
-                SyscallError::ArgumentListTooLong,
-            ),
+            (0x4000, MAX_SPAWN_IMAGE_BYTES + 1, 1, SyscallError::TooBig),
             (0x4000, 1, 0, SyscallError::InvalidArgument),
             (
                 0x4000,
                 1,
-                MAX_INITIAL_STACK_PAGES + 1,
+                MAX_SPAWN_STACK_PAGES + 1,
                 SyscallError::InvalidArgument,
             ),
         ] {
@@ -1156,7 +1711,7 @@ mod tests {
         assert_eq!(spawn_with(0x4000, 1, 1, |_, _| 7), Ok(7));
         assert_eq!(
             spawn_with(0x4000, 1, 1, |_, _| -9),
-            Err(SyscallError::ArgumentListTooLong)
+            Err(SyscallError::TooBig)
         );
         assert_eq!(
             spawn_with(0x4000, 1, 1, |_, _| -3),
@@ -1167,8 +1722,8 @@ mod tests {
     #[test]
     fn exec_encodes_the_image_and_stack_arguments_and_reports_failures() {
         let image_address = 0x4000;
-        let image_length = MAX_SPAWN_IMAGE_SIZE;
-        let stack_pages = MAX_INITIAL_STACK_PAGES;
+        let image_length = MAX_SPAWN_IMAGE_BYTES;
+        let stack_pages = MAX_SPAWN_STACK_PAGES;
         let result = exec_with(
             image_address,
             image_length,
@@ -1204,17 +1759,9 @@ mod tests {
     fn exec_rejects_invalid_bounds_before_invoking_the_syscall() {
         for (image_length, stack_pages, expected) in [
             (0, 1, SyscallError::InvalidArgument),
-            (
-                MAX_SPAWN_IMAGE_SIZE + 1,
-                1,
-                SyscallError::ArgumentListTooLong,
-            ),
+            (MAX_SPAWN_IMAGE_BYTES + 1, 1, SyscallError::TooBig),
             (1, 0, SyscallError::InvalidArgument),
-            (
-                1,
-                MAX_INITIAL_STACK_PAGES + 1,
-                SyscallError::InvalidArgument,
-            ),
+            (1, MAX_SPAWN_STACK_PAGES + 1, SyscallError::InvalidArgument),
         ] {
             let result = exec_with(0x4000, image_length, stack_pages, |_, _| {
                 panic!("invalid exec arguments must not invoke the syscall")
@@ -1246,7 +1793,7 @@ mod tests {
         }
         assert_eq!(
             open_with(0x4000, 1, 0, |_, _| -13),
-            Err(SyscallError::NotFound)
+            Err(SyscallError::NoSuchFileOrDirectory)
         );
     }
 
@@ -1261,7 +1808,7 @@ mod tests {
         let result = read_with(3, 0x4000, MAX_READ_BYTES + 1, |_, _| {
             panic!("oversized read must not invoke the syscall")
         });
-        assert_eq!(result, Err(SyscallError::ArgumentListTooLong));
+        assert_eq!(result, Err(SyscallError::TooBig));
         assert_eq!(
             read_with(9, 0x4000, 1, |_, _| -2),
             Err(SyscallError::BadFileDescriptor)
@@ -1285,13 +1832,13 @@ mod tests {
         // A nonnegative exec_path result would be a kernel contract violation.
         assert_eq!(
             exec_path_with(0x4000, 4, 2, |_, _| 0),
-            Err(SyscallError::NotImplemented)
+            Err(SyscallError::ExecReturned)
         );
         for (path_len, stack_pages) in [
             (0, 1),
             (MAX_PATH_BYTES + 1, 1),
             (1, 0),
-            (1, MAX_INITIAL_STACK_PAGES + 1),
+            (1, MAX_SPAWN_STACK_PAGES + 1),
         ] {
             let spawn_result = spawn_path_with(0x4000, path_len, stack_pages, |_, _| {
                 panic!("invalid spawn_path arguments must not invoke the syscall")
@@ -1344,7 +1891,7 @@ mod tests {
             getcwd_with(0x4000, 257, |_, _| panic!(
                 "oversized getcwd must not invoke"
             )),
-            Err(SyscallError::ArgumentListTooLong)
+            Err(SyscallError::TooBig)
         );
     }
 
@@ -1377,6 +1924,229 @@ mod tests {
             )),
             Err(SyscallError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn credential_calls_encode_and_validate_bounds() {
+        assert_eq!(
+            login_with(0x4000, 6, 0x5000, 8, 0x6000, |number, arguments| {
+                assert_eq!(number, SYS_VERIFY_CREDENTIALS);
+                assert_eq!(arguments, [0x4000, 0x5000, 0x6000, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            login_with(0x4000, 6, 0x5000, 8, 0x6000, |_, _| -15),
+            Err(SyscallError::PermissionDenied)
+        );
+        assert_eq!(
+            login_with(0x4000, 6, 0x5000, MAX_PASSWORD_BYTES + 1, 0x6000, |_, _| {
+                panic!("oversized password must not invoke")
+            }),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            set_password_with(0x4000, 6, 0x5000, 8, |number, arguments| {
+                assert_eq!(number, SYS_SET_PASSWORD);
+                assert_eq!(arguments, [0x4000, 0x5000, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            set_password_with(0x4000, 0, 0x5000, 8, |_, _| panic!(
+                "empty name must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
+    }
+
+    #[test]
+    fn account_management_and_sudo_encode_arguments() {
+        assert_eq!(
+            create_account_with(0x4000, 5, 0x5000, 8, 0, 1, |number, arguments| {
+                assert_eq!(number, SYS_CREATE_ACCOUNT);
+                assert_eq!(arguments, [0x4000, 0x5000, 0, 1, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            create_account_with(0x4000, 5, 0, 0, 1000, 0, |number, arguments| {
+                assert_eq!(number, SYS_CREATE_ACCOUNT);
+                assert_eq!(arguments, [0x4000, 0, 1000, 0, 0, 0]);
+                -18
+            }),
+            Err(SyscallError::AlreadyExists)
+        );
+        assert_eq!(
+            remove_account_with(0x4000, 5, |number, arguments| {
+                assert_eq!(number, SYS_REMOVE_ACCOUNT);
+                assert_eq!(arguments, [0x4000, 0, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            set_account_admin_with(0x4000, 5, 2, |_, _| panic!("admin >1 must not invoke")),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            set_account_admin_with(0x4000, 5, 1, |number, arguments| {
+                assert_eq!(number, SYS_SET_ACCOUNT_ADMIN);
+                assert_eq!(arguments, [0x4000, 1, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            sudo_exec_with(0x4000, 8, 0x5000, 12, 0x6000, 0, 2, |number, arguments| {
+                assert_eq!(number, SYS_SUDO_EXEC);
+                assert_eq!(arguments, [0x4000, 0x5000, 2, 0x6000, 0, 0]);
+                -15
+            }),
+            Err(SyscallError::PermissionDenied)
+        );
+        assert_eq!(
+            sudo_exec_with(0x4000, 129, 0x5000, 12, 0, 0, 2, |_, _| {
+                panic!("oversized sudo password must not invoke")
+            }),
+            Err(SyscallError::TooBig)
+        );
+    }
+
+    #[test]
+    fn string_array_reuse_terminates_shorter_strings() {
+        // Regression: reused staging buffers kept stale tail bytes from a
+        // previous longer string ("userctl" over "rustix-hello" read back
+        // as "userctlhello") when no explicit NUL was written.
+        let mut storage = [[0u8; MAX_PATH_BYTES + 1]; MAX_INITIAL_ARGS];
+        let mut ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+        fill_string_array(&["rustix-hello", "from-path"], &mut storage, &mut ptrs).unwrap();
+        fill_string_array(&["userctl", "remove"], &mut storage, &mut ptrs).unwrap();
+        let first = unsafe { core::ffi::CStr::from_ptr(ptrs[0].cast::<core::ffi::c_char>()) };
+        let second = unsafe { core::ffi::CStr::from_ptr(ptrs[1].cast::<core::ffi::c_char>()) };
+        assert_eq!(first.to_str().unwrap(), "userctl");
+        assert_eq!(second.to_str().unwrap(), "remove");
+        assert!(ptrs[2].is_null());
+    }
+
+    #[test]
+    fn shell_syscalls_encode_and_validate() {
+        assert_eq!(
+            unlink_with(0x4000, 5, |number, arguments| {
+                assert_eq!(number, SYS_UNLINK);
+                assert_eq!(arguments, [0x4000, 0, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            rmdir_with(0x4000, 5, |number, _| {
+                assert_eq!(number, SYS_RMDIR);
+                -14
+            }),
+            Err(SyscallError::IsDirectory)
+        );
+        assert_eq!(
+            list_directory_with(0x4000, 1, 0x5000, 48 * 4, |number, arguments| {
+                assert_eq!(number, SYS_LIST_DIRECTORY);
+                assert_eq!(arguments, [0x4000, 0x5000, 192, 0, 0, 0]);
+                3
+            }),
+            Ok(3)
+        );
+        assert_eq!(
+            list_directory_with(0x4000, 1, 0x5000, 8193, |_, _| panic!(
+                "oversized must not invoke"
+            )),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            stat_with(0x4000, 5, 0x5000, |number, arguments| {
+                assert_eq!(number, SYS_STAT);
+                assert_eq!(arguments, [0x4000, 0x5000, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(0)
+        );
+        assert_eq!(
+            seek_with(3, -5, SEEK_END, |number, arguments| {
+                assert_eq!(number, SYS_SEEK);
+                assert_eq!(arguments, [3, (-5i64) as u64, SEEK_END, 0, 0, 0]);
+                42
+            }),
+            Ok(42)
+        );
+        assert_eq!(
+            seek_with(3, 0, 3, |_, _| panic!("bad whence must not invoke")),
+            Err(SyscallError::InvalidArgument)
+        );
+        // A nonnegative kernel result is a contract violation sentinel:
+        // success never returns (Ok is uninhabited).
+        assert_eq!(
+            power_control_with(POWER_REBOOT, |number, arguments| {
+                assert_eq!(number, SYS_POWER_CONTROL);
+                assert_eq!(arguments, [POWER_REBOOT, 0, 0, 0, 0, 0]);
+                0
+            }),
+            Err(SyscallError::ExecReturned)
+        );
+        assert_eq!(
+            power_control_with(POWER_REBOOT + 1, |_, _| {
+                panic!("bad action must not invoke")
+            }),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            pipe_with(|number, arguments| {
+                assert_eq!(number, SYS_PIPE);
+                assert_eq!(arguments, [0; 6]);
+                (4i64 << 32) | 3
+            }),
+            Ok((3, 4))
+        );
+        assert_eq!(
+            kill_with(9, Signal::Terminate, |number, arguments| {
+                assert_eq!(number, SYS_KILL);
+                assert_eq!(arguments, [9, Signal::Terminate.number(), 0, 0, 0, 0]);
+                0
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            kill_with(0, Signal::Terminate, |_, _| panic!(
+                "bad kill must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            try_wait_with(9, 0x5000, |number, arguments| {
+                assert_eq!(number, SYS_TRY_WAIT);
+                assert_eq!(arguments, [9, 0x5000, 0, 0, 0, 0]);
+                9
+            }),
+            Ok(9)
+        );
+        assert_eq!(try_wait_with(9, 0, |_, _| 0), Ok(0));
+        assert_eq!(
+            account_info_with(0x4000, 0x5000, 256, |number, arguments| {
+                assert_eq!(number, SYS_ACCOUNT_INFO);
+                assert_eq!(arguments, [0x4000, 0x5000, 256, 0, 0, 0]);
+                42
+            }),
+            Ok(42)
+        );
+        assert_eq!(
+            account_info_with(0x4000, 0x5000, 0, |_, _| panic!("must not invoke")),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            account_info_with(0x4000, 0x5000, 513, |_, _| panic!("must not invoke")),
+            Err(SyscallError::TooBig)
+        );
+        let _ = SEEK_CUR;
     }
 
     #[test]

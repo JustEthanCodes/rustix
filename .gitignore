@@ -12,3 +12,6 @@
 # Python build artifacts
 __pycache__/
 *.pyc
+
+# Opencode plugin
+node_modules/

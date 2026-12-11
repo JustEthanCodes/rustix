@@ -5,7 +5,7 @@ PYTHON ?= python3
 KERNEL_TARGET ?= x86_64-unknown-none
 
 .PHONY: help fmt test check clippy build debug-build debug-image debug-run image smoke uefi-smoke \
-	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke user-fault-smoke thread-smoke \
+	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke user-fault-smoke thread-smoke \
 	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
 	storage-smoke storage-write-smoke storage-rwfs-smoke storage-boot-smoke \
 	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build
@@ -72,6 +72,15 @@ sdk-fs-smoke:
 fd0-smoke:
 	$(PYTHON) scripts/boot.py fd0-smoke
 
+login-smoke:
+	$(PYTHON) scripts/boot.py login-smoke
+
+power-smoke:
+	$(PYTHON) scripts/boot.py power-smoke
+
+login-delay-smoke:
+	$(PYTHON) scripts/boot.py login-delay-smoke
+
 user-fault-smoke:
 	$(PYTHON) scripts/boot.py user-fault-smoke
 
@@ -122,7 +131,7 @@ sdk-build:
 	@ls -l target/$(KERNEL_TARGET)/release/rustix-hello
 
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
-# Mirrors `just verify` exactly (fmt, test, check, then the 13 QEMU smokes).
+# Mirrors `just verify` exactly (fmt, test, check, then the 18 QEMU smokes).
 verify:
 	$(MAKE) fmt
 	$(MAKE) test
@@ -138,6 +147,9 @@ verify:
 	$(MAKE) process-smoke
 	$(MAKE) sdk-fs-smoke
 	$(MAKE) fd0-smoke
+	$(MAKE) login-smoke
+	$(MAKE) power-smoke
+	$(MAKE) login-delay-smoke
 	$(MAKE) userspace-failure-smoke
 	$(MAKE) user-fault-smoke
 	$(MAKE) acpi-shutdown-smoke

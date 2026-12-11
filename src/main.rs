@@ -1112,7 +1112,11 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         kprintln!("page-table transition aborted: active CR3 changed before switch");
         release_candidate_after_probe_failure(candidate, &mut boot_info.frame_allocator);
     }
-    #[cfg(any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"))]
+    #[cfg(any(
+        feature = "boot-userspace",
+        feature = "probe-acpi-shutdown",
+        feature = "probe-acpi-reboot"
+    ))]
     let mut acpi_power_control = None;
     if let Some(rsdp_physical_address) = boot_info.rsdp_physical_address {
         match load_acpi_madt(
@@ -1154,7 +1158,11 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
                     control.sleep_type_b(),
                     control.reset_register()
                 );
-                #[cfg(any(feature = "probe-acpi-shutdown", feature = "probe-acpi-reboot"))]
+                #[cfg(any(
+                    feature = "boot-userspace",
+                    feature = "probe-acpi-shutdown",
+                    feature = "probe-acpi-reboot"
+                ))]
                 {
                     acpi_power_control = Some(control);
                 }
@@ -1565,6 +1573,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             // non-returning shell path below; dispatch uses the pointer only
             // synchronously while the probe runs on this single vCPU.
             core::ptr::addr_of_mut!(persistent_filesystem),
+            acpi_power_control,
         );
         // SAFETY: The process root set and its shared borrow are dropped before
         // returning from the probe. The candidate and callback context remain live.
@@ -2892,6 +2901,10 @@ struct ActiveUserProcessSyscallContext {
     #[allow(dead_code)]
     persistent_filesystem:
         *mut Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+    // Validated ACPI power controls captured at boot (Copy, small); consumed
+    // by the root-only power_control dispatch. None when boot-time ACPI
+    // validation found no usable controls.
+    power_control: Option<rustix_kernel::acpi::AcpiPowerControl>,
     mtrr_layout: *const rustix_kernel::paging::ValidatedMtrrLayout,
     process: rustix_kernel::paging::ProcessAddressSpaceHandle,
     process_id: rustix_kernel::process::ProcessId,
@@ -3022,12 +3035,42 @@ extern "C" fn dispatch_active_user_process_syscall(
         Ok(request) => request,
         Err(error) => return error.return_value(),
     };
+    // Pending-signal delivery point: checked on every syscall entry after
+    // decode, before any service runs. All v1 signals default to
+    // termination, reported as exit status 128+signal like the fault exits
+    // above. The process root is active here, matching `finish`'s contract.
+    let pending_signal = {
+        let entry_state = unsafe { &*state_ptr };
+        // SAFETY: Process table remains live for this synchronous dispatch.
+        let table = unsafe { &mut *entry_state.process_table };
+        table.take_pending_signal(entry_state.process_id)
+    };
+    if let Some(signal) = pending_signal {
+        let state = unsafe { &mut *state_ptr };
+        let roots = unsafe { &mut *roots_ptr };
+        return finish_active_user_process(state, roots, 128 + signal as i32);
+    }
     if let SyscallRequest::Wait {
         child_pid,
         status_address,
     } = request
     {
-        return dispatch_user_wait(state_ptr, child_pid, status_address);
+        return dispatch_user_wait(state_ptr, child_pid, status_address, true);
+    }
+    if let SyscallRequest::TryWait {
+        child_pid,
+        status_address,
+    } = request
+    {
+        return dispatch_user_wait(state_ptr, child_pid, status_address, false);
+    }
+    if let SyscallRequest::AccountInfo {
+        username_address,
+        result_address,
+        capacity,
+    } = request
+    {
+        return dispatch_user_account_info(state_ptr, username_address, result_address, capacity);
     }
     if let SyscallRequest::Spawn {
         image_address,
@@ -3123,6 +3166,102 @@ extern "C" fn dispatch_active_user_process_syscall(
     }
     if let SyscallRequest::Mkdir { path_address } = request {
         return dispatch_user_mkdir(state_ptr, path_address);
+    }
+    if let SyscallRequest::VerifyCredentials {
+        username_address,
+        password_address,
+        result_address,
+    } = request
+    {
+        return dispatch_user_verify_credentials(
+            state_ptr,
+            username_address,
+            password_address,
+            result_address,
+        );
+    }
+    if let SyscallRequest::SetPassword {
+        username_address,
+        password_address,
+    } = request
+    {
+        return dispatch_user_set_password(state_ptr, username_address, password_address);
+    }
+    if let SyscallRequest::CreateAccount {
+        username_address,
+        password_address,
+        uid,
+        administrator,
+    } = request
+    {
+        return dispatch_user_create_account(
+            state_ptr,
+            username_address,
+            password_address,
+            uid,
+            administrator,
+        );
+    }
+    if let SyscallRequest::RemoveAccount { username_address } = request {
+        return dispatch_user_remove_account(state_ptr, username_address);
+    }
+    if let SyscallRequest::SetAccountAdmin {
+        username_address,
+        administrator,
+    } = request
+    {
+        return dispatch_user_set_account_admin(state_ptr, username_address, administrator);
+    }
+    if let SyscallRequest::SudoExec {
+        password_address,
+        path_address,
+        stack_pages,
+        argv_address,
+        envp_address,
+    } = request
+    {
+        return dispatch_user_sudo_exec(
+            state_ptr,
+            raw_context,
+            password_address,
+            path_address,
+            argv_address,
+            envp_address,
+            stack_pages,
+        );
+    }
+    if let SyscallRequest::Unlink { path_address } = request {
+        return dispatch_user_remove_path(state_ptr, path_address, false);
+    }
+    if let SyscallRequest::Rmdir { path_address } = request {
+        return dispatch_user_remove_path(state_ptr, path_address, true);
+    }
+    if let SyscallRequest::ListDirectory {
+        path_address,
+        user_buffer,
+        capacity,
+    } = request
+    {
+        return dispatch_user_list_directory(state_ptr, path_address, user_buffer, capacity);
+    }
+    if let SyscallRequest::Stat {
+        path_address,
+        result_address,
+    } = request
+    {
+        return dispatch_user_stat(state_ptr, path_address, result_address);
+    }
+    if let SyscallRequest::Seek { fd, offset, whence } = request {
+        return dispatch_user_seek(state_ptr, fd, offset, whence);
+    }
+    if let SyscallRequest::Pipe = request {
+        return dispatch_user_pipe(state_ptr);
+    }
+    if let SyscallRequest::Kill { pid, signal } = request {
+        return dispatch_user_kill(state_ptr, pid, signal);
+    }
+    if let SyscallRequest::PowerControl { action } = request {
+        return dispatch_user_power_control(state_ptr, action);
     }
     if let SyscallRequest::Write {
         fd,
@@ -3232,7 +3371,23 @@ extern "C" fn dispatch_active_user_process_syscall(
         | SyscallRequest::Getcwd { .. }
         | SyscallRequest::SpawnPathArgv { .. }
         | SyscallRequest::ExecPathArgv { .. }
-        | SyscallRequest::Mkdir { .. } => {
+        | SyscallRequest::Mkdir { .. }
+        | SyscallRequest::VerifyCredentials { .. }
+        | SyscallRequest::SetPassword { .. }
+        | SyscallRequest::CreateAccount { .. }
+        | SyscallRequest::RemoveAccount { .. }
+        | SyscallRequest::SetAccountAdmin { .. }
+        | SyscallRequest::SudoExec { .. }
+        | SyscallRequest::Unlink { .. }
+        | SyscallRequest::Rmdir { .. }
+        | SyscallRequest::ListDirectory { .. }
+        | SyscallRequest::Stat { .. }
+        | SyscallRequest::Seek { .. }
+        | SyscallRequest::PowerControl { .. }
+        | SyscallRequest::Pipe
+        | SyscallRequest::Kill { .. }
+        | SyscallRequest::TryWait { .. }
+        | SyscallRequest::AccountInfo { .. } => {
             unreachable!("filesystem calls are dispatched before mutable borrows")
         }
     }
@@ -3340,13 +3495,18 @@ fn copy_user_image_to_staging(
     Ok(())
 }
 
-/// Interim credentials for filesystem dispatch: kernel-created processes
-/// carry root until the Milestone 6b account model lands.
-fn fs_credentials() -> rustix_kernel::permissions::Credentials {
-    rustix_kernel::permissions::Credentials {
-        uid: 0,
-        primary_gid: 0,
-    }
+/// Credentials for filesystem dispatch: the calling process's identity
+/// from the process table. Kernel-created processes start as root;
+/// login (`verify_credentials`) and `sudo_exec` reassign identity in
+/// kernel dispatch. `None` only for an unknown/reaped pid — impossible
+/// for the running caller, and callers fail closed with `Io` rather than
+/// falling back to root credentials.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn fs_credentials(
+    state: &ActiveUserProcessSyscallContext,
+) -> Option<rustix_kernel::permissions::Credentials> {
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    unsafe { &*state.process_table }.credentials(state.process_id)
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -3441,14 +3601,14 @@ fn copy_user_path(
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn copy_cwd_buffer(
     state: &ActiveUserProcessSyscallContext,
-) -> ([u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1], usize) {
+) -> Option<([u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1], usize)> {
     let mut buffer = [0u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
-    let cwd = unsafe { &*state.process_table }
-        .cwd(state.process_id)
-        .unwrap_or(b"/");
+    // `None` only for an unknown/reaped pid; callers fail closed with
+    // `Io` instead of silently resolving relative paths against `/`.
+    let cwd = unsafe { &*state.process_table }.cwd(state.process_id)?;
     let len = cwd.len().min(rustix_kernel::syscall::MAX_PATH_BYTES);
     buffer[..len].copy_from_slice(&cwd[..len]);
-    (buffer, len)
+    Some((buffer, len))
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -3493,7 +3653,7 @@ fn open_on_fs(
     use rustix_kernel::process::FileBackend;
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
-    let credentials = fs_credentials();
+    let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
     let writable = flags & rustix_kernel::syscall::OPEN_FLAG_WRITE != 0;
     let create = flags & rustix_kernel::syscall::OPEN_FLAG_CREATE != 0;
     let truncate = flags & rustix_kernel::syscall::OPEN_FLAG_TRUNCATE != 0;
@@ -3564,10 +3724,9 @@ fn dispatch_user_open(
     let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
         return SyscallError::InvalidArgument.return_value();
     };
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
@@ -3603,7 +3762,8 @@ fn read_on_fs(
 
     let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
     let node = fs_node(description)?;
-    fs.read_file(node, fs_credentials(), description.offset, destination)
+    let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
+    fs.read_file(node, credentials, description.offset, destination)
         .map_err(rwfs_error_to_syscall)
 }
 
@@ -3692,8 +3852,42 @@ fn dispatch_user_read(
     if length == 0 {
         return 0;
     }
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
+    if description.backend == rustix_kernel::process::FileBackend::PipeRead {
+        // Nonblocking kernel-ring read: no filesystem, no root switch; the
+        // copy-out below mirrors the RWFS tail (partial counts preserved).
+        let mut scratch = [0u8; rustix_kernel::syscall::MAX_READ_BYTES as usize];
+        // SAFETY: Process table remains live for this synchronous dispatch.
+        let count = match unsafe { &mut *state.process_table }.pipe_read(
+            state.process_id,
+            fd,
+            &mut scratch[..length],
+        ) {
+            Ok(count) => count,
+            Err(error) => {
+                return rustix_kernel::syscall::descriptor_error_to_syscall(error).return_value();
+            }
+        };
+        if count == 0 {
+            return 0;
+        }
+        let roots = active_roots(state);
+        let Some(user_memory) = active_user_memory(state) else {
+            return SyscallError::Io.return_value();
+        };
+        // SAFETY: Scratch is kernel-owned; copy_to_user preflights the
+        // destination range before any byte is stored.
+        return match unsafe {
+            roots.copy_to_user(state.process, user_buffer, &scratch[..count], user_memory)
+        } {
+            Ok(copied) => copied as i64,
+            Err(failure) if failure.transferred > 0 => failure.transferred as i64,
+            Err(failure) => match failure.cause {
+                rustix_kernel::paging::ProcessUserCopyError::Memory(_) => {
+                    SyscallError::Io.return_value()
+                }
+                _ => SyscallError::Fault.return_value(),
+            },
+        };
     }
     let mut scratch = [0u8; rustix_kernel::syscall::MAX_READ_BYTES as usize];
     let roots_ptr =
@@ -3759,7 +3953,7 @@ fn write_on_fs(
 ) -> Result<(), rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
-    let credentials = fs_credentials();
+    let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
     let node = fs_node(description)?;
     let end = description
         .offset
@@ -3826,9 +4020,9 @@ fn dispatch_user_write_file(
     if length == 0 {
         return 0;
     }
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
+    // Pipe writes are pure kernel-ring operations and work without a
+    // mounted volume; the RWFS arm enforces its mount requirement in
+    // `write_on_fs` (single check there).
     let roots = active_roots(state);
     let Some(user_memory) = active_user_memory(state) else {
         return SyscallError::Io.return_value();
@@ -3864,6 +4058,17 @@ fn dispatch_user_write_file(
     };
     if copied == 0 {
         return SyscallError::Io.return_value();
+    }
+    if description.backend == rustix_kernel::process::FileBackend::PipeWrite {
+        // SAFETY: Process table remains live for this synchronous dispatch.
+        return match unsafe { &mut *state.process_table }.pipe_write(
+            state.process_id,
+            fd,
+            &scratch[..copied],
+        ) {
+            Ok(count) => count as i64,
+            Err(error) => rustix_kernel::syscall::descriptor_error_to_syscall(error).return_value(),
+        };
     }
     let roots_ptr =
         state
@@ -3972,7 +4177,9 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
         Ok(value) => value,
         Err(error) => return error.return_value(),
     };
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     let (norm_buffer, norm_len) = match rustix_kernel::process::normalize_cwd(
         &cwd_buffer[..cwd_len],
         &path_buffer[..path_len],
@@ -3983,9 +4190,6 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     let Ok(normalized) = core::str::from_utf8(&norm_buffer[..norm_len]) else {
         return SyscallError::Io.return_value();
     };
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
     let roots_ptr =
         state
             .roots
@@ -3997,9 +4201,11 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let credentials = fs_credentials();
         let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
@@ -4021,7 +4227,7 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
                                 // SAFETY: Table remains live under IF-clear dispatch.
                                 let table = unsafe { &mut *state.process_table };
                                 table
-                                    .set_cwd(state.process_id, &norm_buffer[..norm_len])
+                                    .set_cwd_normalized(state.process_id, &norm_buffer[..norm_len])
                                     .map_err(descriptor_error_to_syscall)
                             }),
                     }
@@ -4048,7 +4254,9 @@ fn dispatch_user_getcwd(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     if capacity < cwd_len + 1 {
         return SyscallError::TooBig.return_value();
     }
@@ -4088,10 +4296,9 @@ fn dispatch_user_mkdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
         return SyscallError::InvalidArgument.return_value();
     };
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
@@ -4106,9 +4313,11 @@ fn dispatch_user_mkdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let credentials = fs_credentials();
         let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
@@ -4128,6 +4337,1203 @@ fn dispatch_user_mkdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     }
 }
 
+/// Shared unlink/rmdir dispatch (syscalls 27/28): resolve, kind-check,
+/// then remove through RWFS with the caller's credentials.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_remove_path(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    path_address: u64,
+    directory: bool,
+) -> i64 {
+    use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let (path_buffer, path_len) = match copy_user_path(state, path_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
+    let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
+        return SyscallError::Io.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+                Err(error) => Err(rwfs_error_to_syscall(error)),
+                Ok(node) => match fs.metadata(node) {
+                    Err(error) => Err(rwfs_error_to_syscall(error)),
+                    Ok(metadata) => {
+                        let is_dir = metadata.kind == rustix_kernel::rwfs::RwfsNodeKind::Directory;
+                        if is_dir != directory {
+                            Err(if directory {
+                                SyscallError::NotDirectory
+                            } else {
+                                SyscallError::IsDirectory
+                            })
+                        } else if directory && node.index() == 0 {
+                            Err(SyscallError::InvalidArgument)
+                        } else {
+                            fs.remove(node, credentials).map_err(rwfs_error_to_syscall)
+                        }
+                    }
+                },
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+/// List a directory into fixed 48-byte records (syscall 29).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_list_directory(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    path_address: u64,
+    user_buffer: u64,
+    capacity: usize,
+) -> i64 {
+    use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let (path_buffer, path_len) = match copy_user_path(state, path_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
+    let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
+        return SyscallError::Io.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
+    switch_process_to_kernel_root(state, roots);
+    let mut records = [0u8; rustix_kernel::syscall::MAX_DIRECTORY_BUFFER_BYTES as usize];
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+                Err(error) => Err(rwfs_error_to_syscall(error)),
+                Ok(node) => match fs.metadata(node) {
+                    Err(error) => Err(rwfs_error_to_syscall(error)),
+                    Ok(metadata)
+                        if metadata.kind != rustix_kernel::rwfs::RwfsNodeKind::Directory =>
+                    {
+                        Err(SyscallError::NotDirectory)
+                    }
+                    Ok(_) => {
+                        let mut count = 0usize;
+                        let mut outcome = Ok(count);
+                        for ordinal in 0..rustix_kernel::rwfs::RWFS_MAX_INODES {
+                            match fs.directory_entry(node, ordinal, credentials) {
+                                Ok(Some(entry)) => {
+                                    let offset =
+                                        count * rustix_kernel::syscall::DIRECTORY_RECORD_BYTES;
+                                    if offset + rustix_kernel::syscall::DIRECTORY_RECORD_BYTES
+                                        > capacity
+                                    {
+                                        break;
+                                    }
+                                    let record = &mut records[offset
+                                        ..offset + rustix_kernel::syscall::DIRECTORY_RECORD_BYTES];
+                                    record[..entry.name_len]
+                                        .copy_from_slice(&entry.name[..entry.name_len]);
+                                    record[32] = match entry.metadata.kind {
+                                        rustix_kernel::rwfs::RwfsNodeKind::File => 1,
+                                        rustix_kernel::rwfs::RwfsNodeKind::Directory => 2,
+                                    };
+                                    record[40..48]
+                                        .copy_from_slice(&entry.metadata.size.to_le_bytes());
+                                    count += 1;
+                                }
+                                Ok(None) => break,
+                                Err(error) => {
+                                    outcome = Err(rwfs_error_to_syscall(error));
+                                    break;
+                                }
+                            }
+                        }
+                        outcome.map(|_| count)
+                    }
+                },
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Err(error) => error.return_value(),
+        Ok(count) => {
+            if count == 0 {
+                return 0;
+            }
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            let bytes = count * rustix_kernel::syscall::DIRECTORY_RECORD_BYTES;
+            // SAFETY: Records buffer is kernel-owned; copy_to_user preflights.
+            match unsafe {
+                roots.copy_to_user(state.process, user_buffer, &records[..bytes], user_memory)
+            } {
+                Ok(_) => count as i64,
+                Err(failure) if failure.transferred > 0 => {
+                    (failure.transferred / rustix_kernel::syscall::DIRECTORY_RECORD_BYTES) as i64
+                }
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+    }
+}
+
+/// Stat a path into a 16-byte result (syscall 30).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_stat(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    path_address: u64,
+    result_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let (path_buffer, path_len) = match copy_user_path(state, path_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
+    let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
+        return SyscallError::Io.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+                Err(error) => Err(rwfs_error_to_syscall(error)),
+                Ok(node) => match fs.metadata(node) {
+                    Err(error) => Err(rwfs_error_to_syscall(error)),
+                    Ok(metadata) => {
+                        let mut out = [0u8; rustix_kernel::syscall::STAT_RESULT_BYTES];
+                        out[..8].copy_from_slice(&metadata.size.to_le_bytes());
+                        // Boolean 0/1 (not the kind enum): the user-side
+                        // struct mirrors this byte as a Rust `bool`.
+                        out[8] =
+                            u8::from(metadata.kind == rustix_kernel::rwfs::RwfsNodeKind::Directory);
+                        Ok(out)
+                    }
+                },
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Err(error) => error.return_value(),
+        Ok(out) => {
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            // SAFETY: Out buffer is kernel stack; copy_to_user preflights.
+            match unsafe { roots.copy_to_user(state.process, result_address, &out, user_memory) } {
+                Ok(_) => 0,
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+    }
+}
+
+/// Seek a file descriptor's shared offset (syscall 31).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_seek(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    fd: u64,
+    offset: i64,
+    whence: u64,
+) -> i64 {
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    let table = unsafe { &*state.process_table };
+    let Some(description) = table.file_description(state.process_id, fd) else {
+        return SyscallError::BadFileDescriptor.return_value();
+    };
+    if matches!(
+        description.backend,
+        rustix_kernel::process::FileBackend::PipeRead
+            | rustix_kernel::process::FileBackend::PipeWrite
+    ) {
+        return SyscallError::InvalidArgument.return_value();
+    }
+    let target: i128 = match whence {
+        rustix_kernel::syscall::SEEK_SET => i128::from(offset),
+        rustix_kernel::syscall::SEEK_CUR => i128::from(offset) + description.offset as i128,
+        // Decode rejects whence > SEEK_END, so this arm is exactly SEEK_END.
+        rustix_kernel::syscall::SEEK_END => {
+            // SEEK_END needs the current file size from RWFS.
+            let roots_ptr = state
+                .roots
+                .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                    '_,
+                    '_,
+                    '_,
+                    LimineHhdmCandidateMemory<'_>,
+                >>();
+            let state = unsafe { &mut *state_ptr };
+            let roots = unsafe { &mut *roots_ptr };
+            switch_process_to_kernel_root(state, roots);
+            let size_result = {
+                let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+                match fs {
+                    Err(error) => Err(error),
+                    Ok(fs) => match fs_node(&description) {
+                        Err(error) => Err(error),
+                        Ok(node) => fs
+                            .metadata(node)
+                            .map(|metadata| metadata.size)
+                            .map_err(rustix_kernel::syscall::rwfs_error_to_syscall),
+                    },
+                }
+            };
+            switch_kernel_to_process_root(state, roots);
+            match size_result {
+                Ok(size) => size as i128 + i128::from(offset),
+                Err(error) => return error.return_value(),
+            }
+        }
+        _ => unreachable!("decode_syscall rejects whence > SEEK_END"),
+    };
+    if target < 0 {
+        return SyscallError::InvalidArgument.return_value();
+    }
+    let Ok(target) = u64::try_from(target) else {
+        return SyscallError::Overflow.return_value();
+    };
+    // SAFETY: Table remains live under IF-clear dispatch.
+    let table = unsafe { &mut *state.process_table };
+    match table.set_file_offset(state.process_id, fd, target) {
+        Ok(new_offset) => match i64::try_from(new_offset) {
+            Ok(value) => value,
+            Err(_) => SyscallError::Overflow.return_value(),
+        },
+        Err(error) => rustix_kernel::syscall::descriptor_error_to_syscall(error).return_value(),
+    }
+}
+
+/// Per-username verification failure table (policy logic in
+/// `accounts::LoginFailureTable`, host-tested there). Dispatch is
+/// serialized by IF-clear on the single vCPU, so a static is sound here.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+static mut LOGIN_FAILURES: rustix_kernel::accounts::LoginFailureTable =
+    rustix_kernel::accounts::LoginFailureTable::new();
+
+/// Record one failed verification for `name`, applying an increasing spin
+/// delay from the third failure (loop-count calibrated; tick-based delays
+/// replace this when login runs in a scheduled, IF-enabled context).
+/// Returns the new failure count.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn record_login_failure(name: &[u8]) -> u32 {
+    // SAFETY: IF-clear synchronous dispatch is the only writer.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(LOGIN_FAILURES) };
+    let count = table.record_failure(name);
+    if let Some(shift) = rustix_kernel::accounts::login_delay_shift(count) {
+        for _ in 0..(1u64 << shift) {
+            core::hint::spin_loop();
+        }
+    }
+    count
+}
+
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn reset_login_failures(name: &[u8]) {
+    // SAFETY: IF-clear synchronous dispatch is the only writer.
+    let table = unsafe { &mut *core::ptr::addr_of_mut!(LOGIN_FAILURES) };
+    table.reset(name);
+}
+
+/// Create a kernel pipe (syscall 33): the read fd returns in the low half
+/// of the result and the write fd in the high half. Pure process-table
+/// work on kernel-owned ring storage, so no root switch is needed.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_pipe(state_ptr: *mut ActiveUserProcessSyscallContext) -> i64 {
+    use rustix_kernel::syscall::{descriptor_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    match unsafe { &mut *state.process_table }.create_pipe(state.process_id) {
+        Ok((read_fd, write_fd)) => ((write_fd as i64) << 32) | read_fd as i64,
+        Err(error) => descriptor_error_to_syscall(error).return_value(),
+    }
+}
+
+/// Queue a signal for another process (syscall 34). Root callers, or a
+/// caller signaling a process with its own uid; the target must exist.
+/// Delivery is default termination at the target's next syscall entry
+/// (see the dispatch entry point) — there are no handlers yet.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_kill(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    pid: u64,
+    signal: u64,
+) -> i64 {
+    use rustix_kernel::process::ProcessTableError;
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    let table = unsafe { &*state.process_table };
+    let Some(caller) = table.credentials(state.process_id) else {
+        return SyscallError::Io.return_value();
+    };
+    let target_pid = rustix_kernel::process::ProcessId::from_raw(pid);
+    let Some(target) = table.credentials(target_pid) else {
+        return SyscallError::NoChild.return_value();
+    };
+    if !rustix_kernel::process::can_signal(caller, target) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    // Decode already restricts to the v1 signal set; this conversion is
+    // the typed boundary, not a re-validation.
+    let Some(signal) = rustix_kernel::process::Signal::from_raw(signal as u32) else {
+        return SyscallError::Io.return_value();
+    };
+    match unsafe { &mut *state.process_table }.send_signal(target_pid, signal) {
+        Ok(()) => 0,
+        Err(ProcessTableError::AlreadyExited | ProcessTableError::InvalidProcess) => {
+            SyscallError::NoChild.return_value()
+        }
+        Err(ProcessTableError::InvalidSignal) => SyscallError::InvalidArgument.return_value(),
+        Err(_) => SyscallError::Io.return_value(),
+    }
+}
+
+/// Flush-before-power adapter over the mounted RWFS device (if any). With
+/// no volume mounted the flush is a no-op, matching `NoWritableVolumes`.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+struct PowerFlush<'a>(
+    Option<&'a mut rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+);
+
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+impl rustix_kernel::power::FlushBeforePower for PowerFlush<'_> {
+    type Error = rustix_kernel::block::BlockIoError;
+
+    fn flush_all(&mut self) -> Result<(), Self::Error> {
+        match &mut self.0 {
+            Some(filesystem) => filesystem.flush_device(),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Root-only platform power transition (syscall 32). Flushes the mounted
+/// RWFS device, then requests ACPI S5 (shutdown) or the FADT reset
+/// (reboot) through the validated boot-time controls. A successful request
+/// never returns: the platform powers off/resets, or the kernel halts with
+/// interrupts disabled if the platform ignores the request. Non-root
+/// callers get `-EACCES`; administrators reach this through `sudo_exec`.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_power_control(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    action: u64,
+) -> i64 {
+    use rustix_kernel::power::PowerOperationError;
+    use rustix_kernel::syscall::{SyscallError, POWER_SHUTDOWN};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let Some(control) = state.power_control else {
+        return SyscallError::NotSupported.return_value();
+    };
+    // Decode already restricts action to POWER_SHUTDOWN/POWER_REBOOT.
+    let action_name = if action == POWER_SHUTDOWN {
+        "shutdown"
+    } else {
+        "reboot"
+    };
+    kprintln!("power control: {action_name} requested by root");
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let mut flush = PowerFlush(persistent_fs(state));
+    // SAFETY: CPL0 synchronous dispatch on the single vCPU (IF=0, no other
+    // process runs concurrently), so filesystem/device writers are quiesced
+    // for the flush; the kernel root is active for the device access. A
+    // successful request is followed by halt (or platform reset/off).
+    let result = if action == POWER_SHUTDOWN {
+        unsafe { arch::x86_64::power::request_shutdown(control, &mut flush) }
+    } else {
+        unsafe { arch::x86_64::power::request_reboot(control, &mut flush) }
+    };
+    match result {
+        Ok(()) => {
+            kprintln!("power control: {action_name} request written; halting");
+            halt_forever();
+        }
+        Err(PowerOperationError::FlushFailed(_)) => {
+            kprintln!("power control: flush failed; {action_name} aborted");
+            switch_kernel_to_process_root(state, roots);
+            SyscallError::Io.return_value()
+        }
+        Err(PowerOperationError::RebootUnsupported) => {
+            kprintln!("power control: reboot unsupported on this platform");
+            switch_kernel_to_process_root(state, roots);
+            SyscallError::NotSupported.return_value()
+        }
+    }
+}
+
+/// Verify credentials kernel-side (syscall 21). On success the caller's
+/// recorded credentials become the verified account's identity and the
+/// 12-byte result (`uid`, `gid`, administrator byte, padding) is written
+/// to user memory. Failures count toward the delay policy above.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_verify_credentials(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+    password_address: u64,
+    result_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let (password_buffer, password_len) = match copy_user_path(state, password_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    if password_len > rustix_kernel::accounts::MAX_PASSWORD_BYTES {
+        return SyscallError::TooBig.return_value();
+    }
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => match rustix_kernel::accounts::read_account_tables(fs) {
+                Err(error) => Err(accounts_error_to_syscall(error)),
+                Ok((passwd, shadow, _passwd_node, _shadow_node)) => {
+                    match rustix_kernel::accounts::authenticate(
+                        &passwd,
+                        &shadow,
+                        username,
+                        &password_buffer[..password_len],
+                    ) {
+                        Ok(account) => {
+                            reset_login_failures(&name_buffer[..name_len]);
+                            // SAFETY: Table remains live under IF-clear dispatch.
+                            let table = unsafe { &mut *state.process_table };
+                            match table
+                                .set_credentials(state.process_id, account.file_credentials())
+                            {
+                                Ok(()) => {
+                                    let mut out =
+                                        [0u8; rustix_kernel::syscall::CREDENTIAL_RESULT_BYTES];
+                                    out[0..4].copy_from_slice(&account.uid.to_le_bytes());
+                                    out[4..8].copy_from_slice(&account.gid.to_le_bytes());
+                                    out[8] = u8::from(account.administrator);
+                                    Ok(out)
+                                }
+                                Err(error) => {
+                                    Err(rustix_kernel::syscall::descriptor_error_to_syscall(error))
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            // Only wrong/disabled-password failures for a
+                            // real account count toward the delay policy.
+                            if matches!(
+                                error,
+                                rustix_kernel::accounts::AccountsError::PermissionDenied
+                            ) {
+                                record_login_failure(&name_buffer[..name_len]);
+                            }
+                            Err(accounts_error_to_syscall(error))
+                        }
+                    }
+                }
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(out) => {
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            // SAFETY: Out buffer is kernel stack; copy_to_user preflights.
+            match unsafe { roots.copy_to_user(state.process, result_address, &out, user_memory) } {
+                Ok(_) => 0,
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Account metadata lookup (syscall 36, ABI 1.9): writes
+/// `[uid u32][gid u32][administrator u8][3 pad][home NUL][shell NUL]` to
+/// the caller's result buffer. The metadata is world-readable in
+/// `/etc/passwd`, so any caller may query it (login does so pre-exec to
+/// resolve home/shell without re-parsing the file).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_account_info(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+    result_address: u64,
+    capacity: usize,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result: Result<([u8; 512], usize), SyscallError> = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => match rustix_kernel::accounts::read_account_tables(fs) {
+                Err(error) => Err(accounts_error_to_syscall(error)),
+                Ok((passwd, _shadow, _passwd_node, _shadow_node)) => {
+                    match passwd.find_by_name(username) {
+                        None => Err(SyscallError::NoSuchFileOrDirectory),
+                        Some(account) => {
+                            let mut out = [0u8; 512];
+                            out[0..4].copy_from_slice(&account.uid.to_le_bytes());
+                            out[4..8].copy_from_slice(&account.gid.to_le_bytes());
+                            out[8] = u8::from(account.administrator);
+                            let mut len = 12 + account.home().len() + 1;
+                            if len + account.shell().len() + 1 > capacity {
+                                Err(SyscallError::TooBig)
+                            } else {
+                                out[12..12 + account.home().len()]
+                                    .copy_from_slice(account.home().as_bytes());
+                                out[12 + account.home().len()] = 0;
+                                out[len..len + account.shell().len()]
+                                    .copy_from_slice(account.shell().as_bytes());
+                                len += account.shell().len();
+                                out[len] = 0;
+                                Ok((out, len + 1))
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok((out, len)) => {
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            // SAFETY: Out buffer is kernel stack; copy_to_user preflights.
+            // Success returns the byte length written (like `read`).
+            match unsafe {
+                roots.copy_to_user(state.process, result_address, &out[..len], user_memory)
+            } {
+                Ok(_) => len as i64,
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Set an account password (syscall 22). Root callers only; the kernel
+/// generates the salt from its CSPRNG and replaces `/etc/shadow`
+/// atomically through RWFS.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_set_password(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+    password_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    let caller_is_root = unsafe { &*state.process_table }
+        .credentials(state.process_id)
+        .is_some_and(|credentials| credentials.uid == 0);
+    if !caller_is_root {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let (password_buffer, password_len) = match copy_user_path(state, password_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    if password_len > rustix_kernel::accounts::MAX_PASSWORD_BYTES {
+        return SyscallError::TooBig.return_value();
+    }
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let salt = match rustix_kernel::crypto::generate_salt(&mut |buf: &mut [u8; 16]| {
+        arch::x86_64::random::fill_bytes(buf)
+            .map_err(|_| rustix_kernel::accounts::AccountsError::EntropyUnavailable)
+    }) {
+        Ok(salt) => salt,
+        Err(_) => return SyscallError::Io.return_value(),
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => rustix_kernel::accounts::set_shadow_password(
+                fs,
+                username,
+                &password_buffer[..password_len],
+                salt,
+            )
+            .map_err(accounts_error_to_syscall),
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn caller_is_root(state: &ActiveUserProcessSyscallContext) -> bool {
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    unsafe { &*state.process_table }
+        .credentials(state.process_id)
+        .is_some_and(|credentials| credentials.uid == 0)
+}
+
+/// Create an account (syscall 23). Root callers only; on-disk formats and
+/// home skeleton are owned by `accounts` kernel logic.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_create_account(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+    password_address: u64,
+    uid: u64,
+    administrator: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let Ok(uid) = u32::try_from(uid) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let password = if password_address == 0 {
+        None
+    } else {
+        match copy_user_path(state, password_address) {
+            Ok((buffer, len)) if len <= rustix_kernel::accounts::MAX_PASSWORD_BYTES => {
+                // Buffer lives in this frame across the switch below.
+                // SAFETY: Leaked into a short-lived dispatch frame copy via
+                // the branch-local variable; re-borrowed after the switch
+                // from the same stack slot in this function scope.
+                Some((buffer, len))
+            }
+            Ok(_) => return SyscallError::TooBig.return_value(),
+            Err(error) => return error.return_value(),
+        }
+    };
+    let salt = if password.is_some() {
+        match rustix_kernel::crypto::generate_salt(&mut |buf: &mut [u8; 16]| {
+            arch::x86_64::random::fill_bytes(buf)
+                .map_err(|_| rustix_kernel::accounts::AccountsError::EntropyUnavailable)
+        }) {
+            Ok(salt) => salt,
+            Err(_) => return SyscallError::Io.return_value(),
+        }
+    } else {
+        [0u8; 16]
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => rustix_kernel::accounts::create_account_on_fs(
+                fs,
+                username,
+                password.as_ref().map(|(buffer, len)| &buffer[..*len]),
+                uid,
+                administrator == 1,
+                salt,
+            )
+            .map(|_| ())
+            .map_err(accounts_error_to_syscall),
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Remove an account (syscall 24). Root callers only; home is preserved.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_remove_account(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => rustix_kernel::accounts::remove_account_on_fs(fs, username)
+                .map_err(accounts_error_to_syscall),
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Grant/revoke administrator status (syscall 25). Root callers only.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_set_account_admin(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    username_address: u64,
+    administrator: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let (name_buffer, name_len) = match copy_user_path(state, username_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(username) = core::str::from_utf8(&name_buffer[..name_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => {
+                rustix_kernel::accounts::set_account_admin_on_fs(fs, username, administrator == 1)
+                    .map_err(accounts_error_to_syscall)
+            }
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Append one sudo audit line via the accounts-layer implementation,
+/// staging whole-file replacement through the shared spawn staging buffer.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn audit_sudo(
+    fs: &mut rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    uid: u32,
+    path: &str,
+    succeeded: bool,
+) -> Result<(), rustix_kernel::syscall::SyscallError> {
+    // SAFETY: Staging is kernel-owned BSS used by one synchronous dispatch
+    // at a time; the sudo exec load reuses it only after audit completes.
+    let staging = unsafe {
+        core::slice::from_raw_parts_mut(
+            core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>(),
+            rustix_kernel::syscall::MAX_SPAWN_IMAGE_BYTES as usize,
+        )
+    };
+    rustix_kernel::accounts::append_sudo_audit(fs, uid, path, succeeded, staging)
+        .map_err(rustix_kernel::syscall::accounts_error_to_syscall)
+}
+
+/// Elevated exec (syscall 26): verify the caller's own administrator
+/// password in-kernel, audit the attempt, then exec an absolute trusted
+/// path (`/usr/bin/...` or `/bin/...` only) with root credentials.
+/// Elevation is restored if the exec fails to load.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_sudo_exec(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    raw_context: *mut rustix_kernel::syscall::SyscallContext,
+    password_address: u64,
+    path_address: u64,
+    argv_address: u64,
+    envp_address: u64,
+    stack_pages: usize,
+) -> i64 {
+    use rustix_kernel::syscall::{accounts_error_to_syscall, SyscallError};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    // SAFETY: Process table remains live for this synchronous dispatch.
+    let Some(caller) = (unsafe { &*state.process_table }).credentials(state.process_id) else {
+        return SyscallError::Io.return_value();
+    };
+    let (password_buffer, password_len) = match copy_user_path(state, password_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    if password_len > rustix_kernel::accounts::MAX_PASSWORD_BYTES {
+        return SyscallError::TooBig.return_value();
+    }
+    let (path_buffer, path_len) = match copy_user_path(state, path_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    if !(path.starts_with("/usr/bin/") || path.starts_with("/bin/")) {
+        return SyscallError::InvalidArgument.return_value();
+    }
+    // Statics, not stack arrays: this dispatch also runs RWFS commits whose
+    // frames exceed 64 KiB on the 96 KiB syscall-entry stack.
+    static mut SUDO_ARGV_STORAGE: [[u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
+        rustix_kernel::process::MAX_INITIAL_ARGS] =
+        [[0; rustix_kernel::syscall::MAX_PATH_BYTES + 1]; rustix_kernel::process::MAX_INITIAL_ARGS];
+    static mut SUDO_ENV_STORAGE: [[u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
+        rustix_kernel::process::MAX_INITIAL_ARGS] =
+        [[0; rustix_kernel::syscall::MAX_PATH_BYTES + 1]; rustix_kernel::process::MAX_INITIAL_ARGS];
+    // SAFETY: Single synchronous IF-clear dispatch is the only user.
+    let argv_storage = unsafe { &mut *core::ptr::addr_of_mut!(SUDO_ARGV_STORAGE) };
+    let env_storage = unsafe { &mut *core::ptr::addr_of_mut!(SUDO_ENV_STORAGE) };
+    let mut argv_lens = [0usize; rustix_kernel::process::MAX_INITIAL_ARGS];
+    let argc = match copy_user_string_array(state, argv_address, argv_storage, &mut argv_lens) {
+        Ok(count) => count,
+        Err(error) => return error.return_value(),
+    };
+    let mut env_lens = [0usize; rustix_kernel::process::MAX_INITIAL_ARGS];
+    let envc = match copy_user_string_array(state, envp_address, env_storage, &mut env_lens) {
+        Ok(count) => count,
+        Err(error) => return error.return_value(),
+    };
+    let argv = string_slices(argv_storage, &argv_lens, argc);
+    let envp = string_slices(env_storage, &env_lens, envc);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
+    let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
+        return SyscallError::Io.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    // Phase 1: authenticate + audit + elevate. On any failure here the
+    // caller is still itself and the kernel root simply switches back.
+    let auth_result: Result<(), SyscallError> = {
+        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match fs {
+            Err(error) => Err(error),
+            Ok(fs) => {
+                match rustix_kernel::accounts::read_account_tables(fs) {
+                    Err(error) => Err(accounts_error_to_syscall(error)),
+                    Ok((passwd, shadow, _pn, _sn)) => {
+                        let caller_account = passwd.find_by_uid(caller.uid);
+                        // PBKDF2 runs only for administrators (as before);
+                        // `can_sudo` re-checks both conditions as policy.
+                        let verified = caller_account.is_some_and(|account| {
+                            account.administrator
+                                && shadow.find_by_name(account.name()).is_some_and(|entry| {
+                                    rustix_kernel::accounts::verify_password(
+                                        entry,
+                                        &password_buffer[..password_len],
+                                    )
+                                })
+                        });
+                        if rustix_kernel::accounts::can_sudo(caller_account, verified) {
+                            let account = caller_account.expect("can_sudo implies an account");
+                            reset_login_failures(account.name().as_bytes());
+                            match audit_sudo(fs, caller.uid, path, true) {
+                                Ok(()) => {
+                                    // SAFETY: Table remains live under IF-clear dispatch.
+                                    let table = unsafe { &mut *state.process_table };
+                                    table
+                                        .set_credentials(
+                                            state.process_id,
+                                            rustix_kernel::process::ROOT_CREDENTIALS,
+                                        )
+                                        .map_err(
+                                            rustix_kernel::syscall::descriptor_error_to_syscall,
+                                        )
+                                }
+                                Err(error) => Err(error),
+                            }
+                        } else {
+                            if let Some(account) = caller_account
+                                && account.administrator
+                            {
+                                record_login_failure(account.name().as_bytes());
+                            }
+                            let _ = audit_sudo(fs, caller.uid, path, false);
+                            Err(SyscallError::PermissionDenied)
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if let Err(error) = auth_result {
+        switch_kernel_to_process_root(state, roots);
+        return error.return_value();
+    }
+    // Phase 2: elevated (root) load + exec. load_path_image re-reads the
+    // caller credentials from the table, now root, for its checks.
+    let loaded = load_path_image(state, cwd, path);
+    let image_length = match loaded {
+        Ok(length) => length,
+        Err(error) => {
+            // SAFETY: Table remains live; restore the caller's identity.
+            let table = unsafe { &mut *state.process_table };
+            // Restore failure would resume Ring 3 still elevated: halt
+            // rather than silently continue (impossible for a running caller).
+            if table.set_credentials(state.process_id, caller).is_err() {
+                halt_forever();
+            }
+            switch_kernel_to_process_root(state, roots);
+            return error.return_value();
+        }
+    };
+    let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
+    let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
+    match exec_replace_process(
+        state,
+        roots,
+        image,
+        stack_pages,
+        raw_context,
+        &argv[..argc],
+        &envp[..envc],
+    ) {
+        Ok(()) => 0,
+        Err(error) => {
+            // SAFETY: Restore the caller's identity before resuming it.
+            let table = unsafe { &mut *state.process_table };
+            // Restore failure would resume Ring 3 still elevated: halt
+            // rather than silently continue (impossible for a running caller).
+            if table.set_credentials(state.process_id, caller).is_err() {
+                halt_forever();
+            }
+            switch_kernel_to_process_root(state, roots);
+            error.return_value()
+        }
+    }
+}
+
 /// Resolve a launch path: paths containing `/` resolve normally against
 /// cwd; slash-less names use executable search over `/usr/bin`, then
 /// `/bin` (current directory is never searched). Directories found during
@@ -4137,11 +5543,10 @@ fn resolve_spawn_target(
     fs: &rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
     cwd: &str,
     path: &str,
+    credentials: rustix_kernel::permissions::Credentials,
 ) -> Result<rustix_kernel::rwfs::RwfsNode, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::rwfs::CheckpointError;
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
-
-    let credentials = fs_credentials();
     if path.contains('/') {
         return fs
             .resolve_path(cwd, path, credentials)
@@ -4150,15 +5555,16 @@ fn resolve_spawn_target(
     let mut saw_directory = false;
     for directory in ["/usr/bin", "/bin"] {
         let mut candidate = [0u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
-        let mut len = directory.len();
-        candidate[..len].copy_from_slice(directory.as_bytes());
-        if len + 1 + path.len() > rustix_kernel::syscall::MAX_PATH_BYTES {
+        let Some(len) = rustix_kernel::process::join_path_into(
+            directory.as_bytes(),
+            path.as_bytes(),
+            &mut candidate,
+        ) else {
+            continue;
+        };
+        if len > rustix_kernel::syscall::MAX_PATH_BYTES {
             continue;
         }
-        candidate[len] = b'/';
-        len += 1;
-        candidate[len..len + path.len()].copy_from_slice(path.as_bytes());
-        len += path.len();
         let Ok(candidate) = core::str::from_utf8(&candidate[..len]) else {
             continue;
         };
@@ -4183,8 +5589,9 @@ fn resolve_spawn_target(
 }
 
 /// Load a named RWFS file into the spawn staging buffer with the kernel
-/// root active, returning its byte length. Execute-bit checks are deferred
-/// to the Milestone 6b shell search; no mode syscall exists yet to set one.
+/// root active, returning its byte length. Execute permission is not
+/// enforced anywhere yet: no mode-setting syscall exists to set one, and
+/// neither this loader nor the userspace shell's PATH search checks it.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn load_path_image(
     state: &mut ActiveUserProcessSyscallContext,
@@ -4193,9 +5600,9 @@ fn load_path_image(
 ) -> Result<usize, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
-    let credentials = fs_credentials();
+    let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
     let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
-    let node = resolve_spawn_target(fs, cwd, path)?;
+    let node = resolve_spawn_target(fs, cwd, path, credentials)?;
     let metadata = fs.metadata(node).map_err(rwfs_error_to_syscall)?;
     if metadata.kind == rustix_kernel::rwfs::RwfsNodeKind::Directory {
         return Err(SyscallError::IsDirectory);
@@ -4296,10 +5703,9 @@ fn dispatch_user_spawn_path_inner(
     let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
         return SyscallError::InvalidArgument.return_value();
     };
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
@@ -4402,10 +5808,9 @@ fn dispatch_user_exec_path_inner(
     let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
         return SyscallError::InvalidArgument.return_value();
     };
-    if persistent_fs(state).is_none() {
-        return SyscallError::NotSupported.return_value();
-    }
-    let (cwd_buffer, cwd_len) = copy_cwd_buffer(state);
+    let Some((cwd_buffer, cwd_len)) = copy_cwd_buffer(state) else {
+        return SyscallError::Io.return_value();
+    };
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
@@ -4556,6 +5961,12 @@ fn exec_replace_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     ) {
         Ok(program) => program,
         Err(failure) => {
+            kprintln!(
+                "exec prepare failed: kind={:?} live_roots={} free_frames={}",
+                failure.kind,
+                roots.root_count(),
+                allocator.free_frames()
+            );
             let error = match failure.kind {
                 UserProgramPrepareErrorKind::InvalidElf
                 | UserProgramPrepareErrorKind::RegionReservation
@@ -4734,7 +6145,6 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
             return Err(error);
         }
     };
-
     let slot_index = match (0..rustix_kernel::process::MAX_PROCESSES)
         .find(|index| !unsafe { core::ptr::addr_of!((*state.slots.add(*index)).occupied).read() })
     {
@@ -4838,6 +6248,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
                     .cast::<rustix_kernel::process::UserRegionTable>(),
                 process_table: state.process_table,
                 persistent_filesystem: state.persistent_filesystem,
+                power_control: state.power_control,
                 mtrr_layout: state.mtrr_layout,
                 process: program.process,
                 process_id: child_id,
@@ -4857,7 +6268,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
         core::ptr::addr_of_mut!(slot.root_owned).write(true);
         core::ptr::addr_of_mut!(slot.occupied).write(true);
     }
-    Ok(child_id.get())
+    Ok(child_id.as_u64())
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -4870,7 +6281,7 @@ fn rollback_unstarted_child(
     // so the slot returns to the pool without leaving a zombie behind.
     if process_table.exit(child_id, 127).is_err()
         || !matches!(
-            process_table.try_wait(parent, child_id.get()),
+            process_table.try_wait(parent, child_id.as_u64()),
             Ok(rustix_kernel::process::WaitResult::Exited { pid, .. }) if pid == child_id
         )
     {
@@ -4913,6 +6324,7 @@ fn dispatch_user_wait(
     state_ptr: *mut ActiveUserProcessSyscallContext,
     child_pid: u64,
     status_address: Option<u64>,
+    blocking: bool,
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -4955,6 +6367,11 @@ fn dispatch_user_wait(
         let rustix_kernel::process::WaitResult::Running { pid } = result else {
             break result;
         };
+        if !blocking {
+            // try_wait (syscall 35): still running is a plain 0 result,
+            // distinct from every real PID (zero is the kernel supervisor).
+            return 0;
+        }
         if slots_ptr.is_null() {
             return SyscallError::NotSupported.return_value();
         }
@@ -5074,7 +6491,7 @@ fn dispatch_user_wait(
     if root_was_owned {
         kprintln!(
             "spawned process root reclaimed after wait: pid={}",
-            pid.get()
+            pid.as_u64()
         );
     }
     let reaped = matches!(
@@ -5121,7 +6538,7 @@ fn dispatch_user_wait(
     }
     child_slot.occupied = false;
     switch_kernel_to_process_root(state, roots);
-    pid.get() as i64
+    pid.as_u64() as i64
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -5593,7 +7010,7 @@ extern "C" fn dispatch_active_user_process_exception(vector: u64, opaque: *mut (
 type PreparedUserProgram = rustix_kernel::process::PreparedUserProgram;
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn prepare_user_program<M, U, F>(
+fn boot_prepare_user_program<M, U, F>(
     roots: &mut rustix_kernel::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
     user_memory: &mut U,
@@ -5650,6 +7067,7 @@ fn probe_user_process_root<M: rustix_kernel::paging::CandidatePageTableMemory>(
     persistent_filesystem: *mut Option<
         rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
     >,
+    power_control: Option<rustix_kernel::acpi::AcpiPowerControl>,
 ) -> Result<(), &'static str> {
     let mut process_tasks = core::pin::pin!(crate::kernel_threads::new_process_tasks(
         &BOOTSTRAP_TIMER_TICKS
@@ -5670,6 +7088,7 @@ fn probe_user_process_root<M: rustix_kernel::paging::CandidatePageTableMemory>(
         config,
         process_tasks.as_mut(),
         persistent_filesystem,
+        power_control,
     );
     crate::kernel_threads::reclaim_process_task_stacks(
         process_tasks.as_mut(),
@@ -5698,6 +7117,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     persistent_filesystem: *mut Option<
         rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
     >,
+    power_control: Option<rustix_kernel::acpi::AcpiPowerControl>,
 ) -> Result<(), &'static str> {
     use rustix_kernel::paging::{CachePolicy, MtrrState, PatLayout, ProcessAddressSpaceRoots};
 
@@ -5757,7 +7177,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
         virtual_address_bits: cpu_info.active_linear_address_bits,
     };
     const USER_STACK_BASE: u64 = 0x0000_7fff_ffff_f000;
-    let init_program = match prepare_user_program(
+    let init_program = match boot_prepare_user_program(
         &mut roots,
         allocator,
         &mut user_memory,
@@ -5868,6 +7288,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
                     .cast::<rustix_kernel::process::UserRegionTable>(),
                 process_table: core::ptr::addr_of_mut!(process_table),
                 persistent_filesystem,
+                power_control,
                 mtrr_layout: core::ptr::addr_of!(mtrr_layout),
                 process,
                 process_id,
@@ -5923,7 +7344,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     }
     kprintln!(
         "Ring 3 entry stack validated: pid={}, entry={:#x}",
-        process_id.get(),
+        process_id.as_u64(),
         init_entry_stack_top
     );
 
@@ -5947,14 +7368,16 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
             return Err("init process task returned without recording its exit");
         }
     };
-    let wait_result =
-        match process_table.try_wait(rustix_kernel::process::KERNEL_PROCESS_ID, process_id.get()) {
-            Ok(result) => result,
-            Err(_) => {
-                destroy_spawned_child_roots(&mut roots, allocator, &mut process_slots)?;
-                return Err("kernel wait could not inspect the init process");
-            }
-        };
+    let wait_result = match process_table.try_wait(
+        rustix_kernel::process::KERNEL_PROCESS_ID,
+        process_id.as_u64(),
+    ) {
+        Ok(result) => result,
+        Err(_) => {
+            destroy_spawned_child_roots(&mut roots, allocator, &mut process_slots)?;
+            return Err("kernel wait could not inspect the init process");
+        }
+    };
     #[cfg(any(
         feature = "probe-user-fault",
         feature = "probe-user-page-fault",
@@ -5979,7 +7402,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
         kprintln!(
             "process wait validation mismatch: result={:?}, init pid={}, trampoline status={}, expected status={}",
             wait_result,
-            process_id.get(),
+            process_id.as_u64(),
             exit_status,
             expected_status
         );
@@ -6005,7 +7428,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
             && !matches!(
                 process_table.try_wait(
                     rustix_kernel::process::KERNEL_PROCESS_ID,
-                    child_id.get()
+                    child_id.as_u64()
                 ),
                 Ok(rustix_kernel::process::WaitResult::Exited { pid, .. })
                     if pid == child_id
@@ -6017,7 +7440,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
         if process_table.state(child_id).is_none() && child_id != process_id {
             kprintln!(
                 "orphaned process reaped by kernel supervisor: pid={}",
-                child_id.get()
+                child_id.as_u64()
             );
         }
     }
@@ -6115,7 +7538,7 @@ fn initialize_qemu_rwfs(
         return None;
     }
     match mount_rwfs(driver) {
-        Ok(filesystem) => {
+        Ok(mut filesystem) => {
             kprintln!(
                 "persistent RWFS mounted: generation {}, {}",
                 filesystem.generation(),
@@ -6125,6 +7548,18 @@ fn initialize_qemu_rwfs(
                     "read-only recovery"
                 }
             );
+            match rustix_kernel::accounts::ensure_default_accounts(&mut filesystem) {
+                Ok(rustix_kernel::accounts::ProvisionOutcome::ProvisionedDefault) => {
+                    kprintln!("account provisioning: created default admin account and homes")
+                }
+                Ok(rustix_kernel::accounts::ProvisionOutcome::AlreadyProvisioned) => {}
+                Err(error) => {
+                    kprintln!(
+                        "account provisioning failed: {:?}; continuing with existing volume",
+                        error
+                    )
+                }
+            }
             Some(filesystem)
         }
         Err(error) => {

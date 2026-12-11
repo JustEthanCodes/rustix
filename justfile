@@ -96,6 +96,18 @@ sdk-fs-smoke:
 fd0-smoke:
     python3 scripts/boot.py fd0-smoke
 
+# Verify kernel-mediated login: wrong then correct password, credential adoption, shadow denial.
+login-smoke:
+    python3 scripts/boot.py login-smoke
+
+# Verify root-only power_control: denied direct shutdown, sudo reboot reset, sudo shutdown S5 exit.
+power-smoke:
+    python3 scripts/boot.py power-smoke
+
+# Verify failed-login policy: three wrong attempts, then init fallback to the kernel shell.
+login-delay-smoke:
+    python3 scripts/boot.py login-delay-smoke
+
 # Inject a normal-boot userspace launch failure and verify report + shell fallback in QEMU.
 userspace-failure-smoke:
     python3 scripts/boot.py userspace-failure-smoke
@@ -133,7 +145,7 @@ test:
     cargo test --locked --workspace --lib
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
-verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
+verify: fmt test check smoke uefi-smoke storage-smoke storage-boot-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
 
 # Run fmt/tests/checks, then every QEMU smoke concurrently; each smoke builds in an isolated target dir.
 verify-parallel: fmt test check

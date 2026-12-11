@@ -46,6 +46,14 @@ pub struct Credentials {
     pub primary_gid: u32,
 }
 
+/// Root identity carried by kernel-created processes and used for
+/// kernel-internal filesystem operations (account provisioning, audit).
+/// Single definition; `process::ROOT_CREDENTIALS` re-exports this.
+pub const ROOT_CREDENTIALS: Credentials = Credentials {
+    uid: 0,
+    primary_gid: 0,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     Read,

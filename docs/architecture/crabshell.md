@@ -1,6 +1,6 @@
 # Crabshell and the early RAM filesystem
 
-Crabshell is Rustix's first command-line interface. The current implementation is a **kernel-mode bootstrap shell** attached to COM1, not a separate user process. Its command parser is isolated in a separate crate so the same grammar can later be reused by a graphical terminal frontend or by a userspace terminal application.
+Crabshell is Rustix's first command-line interface. The current implementation is a **kernel-mode bootstrap shell** attached to COM1, not a separate user process. Its command parser is isolated in a separate crate so the same grammar can later be reused by a graphical terminal frontend or by a userspace terminal application. The userspace shell (`crates/rustix-shell`) reuses the parser over syscalls; the kernel shell remains the fallback (for example when login fails or its delays exhaust).
 
 ## Crate boundary
 
@@ -21,7 +21,7 @@ just run
 
 `just run` starts a headless q35 QEMU machine under OVMF, connects the guest serial port to the current terminal, and attaches `target/rustix-persistent.img`. On first run, the script creates this dedicated image exclusively and provisions its empty RWFS volume; it never reformats an existing image. Use `Ctrl+C` in the host terminal to stop QEMU. The boot image is `target/rustix.iso`.
 
-The kernel welcomes the user in `/home/rustix`. Standard paths and commands (`ls`, `cd`, `write`, `cat`, etc.) operate on the volatile RAM filesystem. The separate `pfs` commands operate on the persistent RWFS root when `just run` attached and mounted its QEMU disk. Without that disk or a valid volume, boot continues with the RAM shell and reports persistent storage as unavailable. The initial RAM namespace contains `/bin`, `/dev`, `/etc`, `/home/rustix`, `/tmp`, and `/var`; `/etc/motd` explains the distinction. Milestone 6 plans to reverse this default in the userspace shell — RWFS for ordinary paths, the retained volatile `RamFs` reached only through an explicit planned `ramfs` command namespace — so this RAM-first split is transitional, not the target shell contract; the transitional `pfs` namespace is removed when the default flips, not kept as an alias.
+The kernel welcomes the user in `/home/rustix`. Standard paths and commands (`ls`, `cd`, `write`, `cat`, etc.) operate on persistent RWFS when `just run` attached and mounted its QEMU disk (the Milestone 6 default flip; current directory starts at the provisioned `/home/rustix`), and the explicit `ramfs` commands operate on the retained volatile RAM filesystem root. Without that disk or a valid volume, boot continues with the RAM shell, reports persistent storage as unavailable, and ordinary commands use RamFs as the labelled fallback. The initial RAM namespace contains `/bin`, `/dev`, `/etc`, `/home/rustix`, `/tmp`, and `/var`; `/etc/motd` explains the distinction. The transitional `pfs` namespace was removed by the flip, not kept as an alias.
 
 ## Commands
 
@@ -40,13 +40,21 @@ The kernel welcomes the user in `/home/rustix`. Standard paths and commands (`ls
 | `mv SOURCE DEST` | Move/rename a file. If DEST is an existing directory, the file is moved into it under the source's base name. Existing targets are never overwritten. |
 | `cat PATH` | Print a UTF-8 text file. Binary data is not displayed. |
 | `rm PATH` | Remove a file. Directories are rejected; a trailing `/` requires a directory operand. |
-| `rmdir PATH` | Remove an empty RAM directory other than the current directory. |
-| `pfs status` / `pfs info` | Report whether persistent RWFS is mounted and writable (or read-only recovery / stale, remounting first when stale). |
-| `pfs ls` | List the persistent volume root. |
-| `pfs cat NAME` | Print a UTF-8 persistent root file up to 4096 bytes. |
-| `pfs write NAME TEXT` | Create or atomically replace a persistent root file. |
-| `pfs mkdir NAME` | Create a persistent root directory. |
-| `pfs rm NAME` / `pfs rmdir NAME` | Remove a persistent root file / empty directory. |
+| `rmdir PATH` | Remove an empty directory other than the current directory. |
+| `meminfo` | Report usable RAM and physical-frame counts (kernel shell only; the userspace shell reports it unavailable). |
+| `ramfs status` / `ramfs info` | Report the volatile RAM filesystem state. |
+| `ramfs ls` | List the RAM root directory. |
+| `ramfs cat NAME` | Print a UTF-8 RAM root file. |
+| `ramfs write NAME TEXT` | Create or replace a RAM root file. |
+| `ramfs mkdir NAME` | Create a RAM root directory. |
+| `ramfs rm NAME` / `ramfs rmdir NAME` | Remove a RAM root file / empty directory. |
+
+Execution precedence differs by frontend:
+
+| Frontend | How commands execute |
+|---|---|
+| Kernel shell (`src/shell.rs`) | Executes the parsed grammar internally (RWFS ordinary paths when mounted, RamFs fallback, explicit `ramfs` namespace, `meminfo` frame counts). |
+| Userspace shell (`crates/rustix-shell`) | Builtins: `cd`/`pwd`/`write`/`append`/`help`/`clear`/`exit` (over syscalls). External via `PATH`: `ls`/`cat`/`cp`/`mv`/`mkdir`/`touch`/`rm`/`rmdir`/`echo`/`sudo`/`shutdown`/`reboot`/`userctl`. `meminfo`/`ramfs` report unavailable (kernel-shell only). |
 
 Example:
 
@@ -60,7 +68,7 @@ root@rustix:/home# pwd
 /home
 ```
 
-The grammar intentionally does not yet support quoted paths, escaped paths, variables, pipes, redirection, globbing, command substitution, history, or a process launcher. `pfs` currently accepts one root-level name rather than a filesystem path. Input is a single ASCII line (up to 256 bytes) from COM1's bounded IRQ queue, with polling fallback; PS/2 IRQ bytes are reported as raw scancodes rather than translated into characters. A scancode diagnostic redraws the prompt and any partially typed line.
+The kernel `parse()` grammar intentionally does not yet support quoted paths, escaped paths, variables, pipes, redirection, globbing, command substitution, history, or a process launcher; the userspace shell layers `split_words` quoting/escaping for external argv, Up/Down history in its line editor, and `run_external` `PATH` launch on top of the same grammar. `ramfs` currently accepts one root-level name rather than a filesystem path. Input is a single ASCII line (up to 256 bytes) from COM1's bounded IRQ queue, with polling fallback; PS/2 IRQ bytes are reported as raw scancodes rather than translated into characters. A scancode diagnostic redraws the prompt and any partially typed line.
 
 ## RAM filesystem contract
 
@@ -79,7 +87,7 @@ The grammar intentionally does not yet support quoted paths, escaped paths, vari
 
 The volatile `RamFs` implements this interface as the first test backend. Its backend IDs carry a slot generation, so removing an entry invalidates its prior ID even if that fixed-capacity slot is reused. `Vfs` is a bounded mount router: it supports up to eight immutably borrowed mounts, requires `/` first and existing directory mountpoints thereafter, and selects the longest matching mount path. Paths must be absolute, are limited to 256 bytes, normalize repeated `/`, `.` and `..`, and preserve trailing-slash directory checks. Generic VFS names are limited to 255 UTF-8 bytes; the RAMFS backend retains its narrower 31-byte names. Mounts cannot be removed, keeping returned mount-scoped node handles stable.
 
-`ReadOnlyDescriptorTable` is a separate fixed 16-slot contract, reserving descriptor numbers 0–2 and opening files from 3 upward. Each open starts at offset zero; separate opens have independent offsets; `dup` shares the open-file description and offset; reads advance by the returned byte count; and close releases one descriptor reference. It has no seek, write, child-inheritance, console-stream integration, or syscall wiring. Crabshell keeps its standard writable RAMFS commands and adds the separate root-only-name `pfs` interface to RWFS for the QEMU interactive boot; neither the generic VFS nor process syscalls mount RWFS. ROFS remains a read-only test image and is not wired into Crabshell. See [storage.md](storage.md) for the QEMU-only driver and provisioning constraints.
+`ReadOnlyDescriptorTable` is a separate fixed 16-slot contract, reserving descriptor numbers 0–2 and opening files from 3 upward. Each open starts at offset zero; separate opens have independent offsets; `dup` shares the open-file description and offset; reads advance by the returned byte count; and close releases one descriptor reference. It has no seek, write, child-inheritance, console-stream integration, or syscall wiring. Crabshell's standard writable commands run on RWFS when a volume is mounted (RamFs as labelled fallback), plus the separate root-only-name `ramfs` interface to the volatile backend; process syscalls serve RWFS through the same mount, though the generic VFS router is still not involved. ROFS remains a read-only test image and is not wired into Crabshell. See [storage.md](storage.md) for the QEMU-only driver and provisioning constraints.
 
 ## Tests and limitations
 

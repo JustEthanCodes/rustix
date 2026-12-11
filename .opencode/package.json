@@ -1,0 +1,9 @@
+{
+  "name": "rustix-opencode-local",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@opencode-ai/plugin": "1.19.6",
+    "@types/node": "26.6.11"
+  }
+}

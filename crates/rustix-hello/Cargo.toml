@@ -14,7 +14,10 @@ path = "src/main.rs"
 librustix = { path = "../librustix" }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rustix_hello_exec_probe)'] }
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(rustix_hello_exec_probe)',
+    'cfg(rustix_hello_sudo_probe)',
+] }
 
 # Build profile comes from the workspace root (panic=abort for both dev and
 # release), matching the kernel payload convention. The kernel payload build

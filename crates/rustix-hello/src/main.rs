@@ -41,6 +41,37 @@ pub unsafe extern "C" fn _start() -> ! {
 pub extern "C" fn rustix_hello_start(entry_rsp: *const usize) -> ! {
     // black_box keeps the exec branch from const-folding the fallback below
     // into unreachable code (which would GC app_main and the data segment).
+    if core::hint::black_box(cfg!(rustix_hello_sudo_probe)) {
+        // Sudo variant: a wrong-password attempt is denied first, then the
+        // alice identity is adopted via login and the correct
+        // password elevates this exec to root.
+        match librustix::process::sudo_exec(
+            "wrong",
+            "/usr/bin/rustix-hello",
+            &["rustix-hello", "via-sudo"],
+            &["HELLO_SUDO=1"],
+            2,
+        ) {
+            Err(librustix::Error::PermissionDenied) => {
+                let _ = librustix::println!("rustix-hello-sudo: wrong password denied");
+            }
+            Ok(infallible) => match infallible {},
+            Err(_) => librustix::process::exit(52),
+        }
+        if librustix::process::login("alice", "alice-dev").is_err() {
+            librustix::process::exit(53);
+        }
+        return match librustix::process::sudo_exec(
+            "alice-dev",
+            "/usr/bin/rustix-hello",
+            &["rustix-hello", "via-sudo"],
+            &["HELLO_SUDO=1"],
+            2,
+        ) {
+            Ok(infallible) => match infallible {},
+            Err(_) => librustix::process::exit(54),
+        };
+    }
     if core::hint::black_box(cfg!(rustix_hello_exec_probe)) {
         // Execer variant: replace this image with the installed hello binary
         // by path+argv; success never returns here.

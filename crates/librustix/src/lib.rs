@@ -86,8 +86,8 @@ pub use rustix_user::UserAllocator;
 /// Application-facing syscall error.
 ///
 /// Every variant maps to one stable v1 ABI error number; see
-/// `docs/architecture/syscall-abi.md`. This type deliberately has no file,
-/// path, or permission variants yet because the kernel ABI has no file calls.
+/// `docs/architecture/syscall-abi.md`. File, path, and permission
+/// failures have dedicated variants since the ABI v1.2 filesystem calls.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     InvalidArgument,
@@ -97,18 +97,21 @@ pub enum Error {
     NoChild,
     Interrupted,
     Io,
-    NotImplemented,
-    ArgumentListTooLong,
+    NoSys,
+    TooBig,
     Overflow,
     NotSupported,
     TooManyOpenFiles,
-    NotFound,
+    NoSuchFileOrDirectory,
     IsDirectory,
     PermissionDenied,
     NoSpace,
     NotDirectory,
     AlreadyExists,
     Unknown(i64),
+    /// Local-only sentinel: a never-returning operation (exec, power)
+    /// returned success, violating the kernel ABI contract.
+    ExecReturned,
 }
 
 /// Copy a user path into a NUL-terminated stack buffer for the path syscalls.
@@ -134,12 +137,12 @@ impl From<rustix_user::SyscallError> for Error {
             rustix_user::SyscallError::NoChild => Error::NoChild,
             rustix_user::SyscallError::Interrupted => Error::Interrupted,
             rustix_user::SyscallError::Io => Error::Io,
-            rustix_user::SyscallError::NotImplemented => Error::NotImplemented,
-            rustix_user::SyscallError::ArgumentListTooLong => Error::ArgumentListTooLong,
+            rustix_user::SyscallError::NoSys => Error::NoSys,
+            rustix_user::SyscallError::TooBig => Error::TooBig,
             rustix_user::SyscallError::Overflow => Error::Overflow,
             rustix_user::SyscallError::NotSupported => Error::NotSupported,
             rustix_user::SyscallError::TooManyOpenFiles => Error::TooManyOpenFiles,
-            rustix_user::SyscallError::NotFound => Error::NotFound,
+            rustix_user::SyscallError::NoSuchFileOrDirectory => Error::NoSuchFileOrDirectory,
             rustix_user::SyscallError::IsDirectory => Error::IsDirectory,
             rustix_user::SyscallError::PermissionDenied => Error::PermissionDenied,
             rustix_user::SyscallError::NoSpace => Error::NoSpace,
@@ -147,6 +150,7 @@ impl From<rustix_user::SyscallError> for Error {
             rustix_user::SyscallError::AlreadyExists => Error::AlreadyExists,
             rustix_user::SyscallError::ResultOutOfRange => Error::Unknown(-1),
             rustix_user::SyscallError::Unknown(code) => Error::Unknown(code),
+            rustix_user::SyscallError::ExecReturned => Error::ExecReturned,
         }
     }
 }
@@ -161,18 +165,19 @@ impl core::fmt::Display for Error {
             Error::NoChild => "no child process",
             Error::Interrupted => "interrupted",
             Error::Io => "I/O error",
-            Error::NotImplemented => "not implemented",
-            Error::ArgumentListTooLong => "argument list too long",
+            Error::NoSys => "function not implemented",
+            Error::TooBig => "argument list too long",
             Error::Overflow => "overflow",
             Error::NotSupported => "not supported",
             Error::TooManyOpenFiles => "too many open files",
-            Error::NotFound => "no such file or directory",
+            Error::NoSuchFileOrDirectory => "no such file or directory",
             Error::IsDirectory => "is a directory",
             Error::PermissionDenied => "permission denied",
             Error::NoSpace => "no space left on device",
             Error::NotDirectory => "not a directory",
             Error::AlreadyExists => "file already exists",
             Error::Unknown(_) => "unknown syscall error",
+            Error::ExecReturned => "operation returned unexpectedly",
         })
     }
 }
@@ -199,6 +204,156 @@ pub mod io {
     /// waiting for future input.
     pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
+    }
+
+    /// Block until one terminal byte is available and return it. Spins on
+    /// the nonblocking descriptor (user tasks are not preempted while
+    /// spinning in syscalls, so callers must be sure input will arrive —
+    /// interactive prompts are the intended use).
+    pub fn read_terminal_byte_blocking() -> u8 {
+        let mut byte = [0u8; 1];
+        loop {
+            match read_terminal(&mut byte) {
+                Ok(1) => return byte[0],
+                _ => core::hint::spin_loop(),
+            }
+        }
+    }
+
+    /// Read one terminal line into `buffer` (without the newline), handling
+    /// backspace/delete. With `echo`, typed bytes echo and backspace emits
+    /// the erase sequence; password prompts pass `echo: false`. Bytes past
+    /// capacity are dropped. Returns the stored length.
+    pub fn read_terminal_line(buffer: &mut [u8], echo: bool) -> usize {
+        let mut len = 0usize;
+        loop {
+            match read_terminal_byte_blocking() {
+                b'\n' | b'\r' => {
+                    if echo {
+                        let _ = write_stdout(b"\n");
+                    }
+                    return len;
+                }
+                0x7f | 0x08 => {
+                    if len > 0 {
+                        len -= 1;
+                        if echo {
+                            let _ = write_stdout(b"\x08 \x08");
+                        }
+                    }
+                }
+                byte => {
+                    if len < buffer.len() {
+                        buffer[len] = byte;
+                        len += 1;
+                        if echo {
+                            let _ = write_stdout(&[byte]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Final path component (after the last `/`), or the whole path.
+    pub fn basename(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+
+    /// Write `text` to stdout with control characters replaced by `.`
+    /// (terminal-injection defence for untrusted names; tab is preserved,
+    /// matching the previous per-app helpers).
+    pub fn write_sanitized_stdout(text: &str) -> Result<(), Error> {
+        for ch in text.chars() {
+            if ch.is_control() && ch != '\t' {
+                write_stdout(b".")?;
+            } else {
+                let mut buf = [0u8; 4];
+                write_stdout(ch.encode_utf8(&mut buf).as_bytes())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Join `dir` and `name` with a single `/` into `buffer`.
+    pub fn join_path_into<'a>(dir: &str, name: &str, buffer: &'a mut [u8]) -> Option<&'a str> {
+        let bytes = buffer;
+        let slash = usize::from(!dir.is_empty() && !dir.ends_with('/'));
+        if dir.len() + slash + name.len() > bytes.len() {
+            return None;
+        }
+        bytes[..dir.len()].copy_from_slice(dir.as_bytes());
+        if slash == 1 {
+            bytes[dir.len()] = b'/';
+        }
+        bytes[dir.len() + slash..dir.len() + slash + name.len()].copy_from_slice(name.as_bytes());
+        core::str::from_utf8(&bytes[..dir.len() + slash + name.len()]).ok()
+    }
+
+    /// Options for [`copy_file`].
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub struct CopyOptions {
+        /// Refuse to replace an existing destination file.
+        pub refuse_existing: bool,
+    }
+
+    /// Copy a regular file, streaming in 1024-byte chunks. If `dest` is an
+    /// existing directory, the file lands inside it under its basename.
+    pub fn copy_file(source: &str, dest: &str, options: CopyOptions) -> Result<(), Error> {
+        if stat(source)?.is_directory {
+            return Err(Error::IsDirectory);
+        }
+        let mut joined = [0u8; 512];
+        let effective: &str = match stat(dest) {
+            Ok(metadata) if metadata.is_directory => {
+                join_path_into(dest, basename(source), &mut joined).ok_or(Error::InvalidArgument)?
+            }
+            _ => dest,
+        };
+        if effective == source {
+            return Err(Error::InvalidArgument);
+        }
+        if options.refuse_existing && stat(effective).is_ok() {
+            return Err(Error::AlreadyExists);
+        }
+        let input = open(source, OpenOptions::new())?;
+        let output = open(
+            effective,
+            OpenOptions::new()
+                .writable(true)
+                .create(true)
+                .truncate(true),
+        )?;
+        let result = (|| {
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = input.read(&mut chunk)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                output.write_all(&chunk[..read])?;
+            }
+        })();
+        let _ = input.close();
+        let _ = output.close();
+        result
+    }
+
+    /// Stream the file at `path` to stdout in 1024-byte chunks.
+    pub fn copy_to_stdout(path: &str) -> Result<(), Error> {
+        let input = open(path, OpenOptions::new())?;
+        let result = (|| {
+            let mut chunk = [0u8; 1024];
+            loop {
+                let read = input.read(&mut chunk)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                write_stdout(&chunk[..read])?;
+            }
+        })();
+        let _ = input.close();
+        result
     }
 
     /// Write all of `bytes` to stderr (descriptor 2), retrying short writes.
@@ -271,6 +426,11 @@ pub mod io {
     }
 
     impl File {
+        /// Wrap a raw descriptor obtained from a creating syscall (`pipe`).
+        pub(crate) const fn from_descriptor(descriptor: u64) -> Self {
+            Self { descriptor }
+        }
+
         /// The raw descriptor number (for `dup` through `rustix-user` or the
         /// process module's inheritance rules).
         pub const fn descriptor(&self) -> u64 {
@@ -293,6 +453,131 @@ pub mod io {
         pub fn close(self) -> Result<(), Error> {
             rustix_user::close(self.descriptor).map_err(Error::from)
         }
+
+        /// Duplicate this handle (syscall 7): the new handle shares the
+        /// same kernel-side description (offset and mode).
+        pub fn dup(&self) -> Result<File, Error> {
+            rustix_user::dup(self.descriptor)
+                .map(File::from_descriptor)
+                .map_err(Error::from)
+        }
+
+        /// Move the shared offset (syscall 31), returning the new position.
+        pub fn seek(&self, from: SeekFrom) -> Result<u64, Error> {
+            let (offset, whence) = match from {
+                SeekFrom::Start(offset) => (offset as i64, rustix_user::SEEK_SET),
+                SeekFrom::Current(offset) => (offset, rustix_user::SEEK_CUR),
+                SeekFrom::End(offset) => (offset, rustix_user::SEEK_END),
+            };
+            rustix_user::seek(self.descriptor, offset, whence).map_err(Error::from)
+        }
+    }
+
+    /// Origin for [`File::seek`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum SeekFrom {
+        Start(u64),
+        Current(i64),
+        End(i64),
+    }
+
+    /// Metadata returned by [`stat`]. (Named `FileMetadata` here vs the
+    /// wire `FileStat` in `rustix-user` to keep SDK/wire types distinct.)
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct FileMetadata {
+        pub size: u64,
+        pub is_directory: bool,
+    }
+
+    /// One parsed directory record from [`list_directory`].
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DirectoryEntry<'a> {
+        pub name: &'a str,
+        pub is_directory: bool,
+        pub size: u64,
+    }
+
+    fn c_path(buffer: &[u8]) -> Result<&core::ffi::CStr, Error> {
+        core::ffi::CStr::from_bytes_with_nul(buffer).map_err(|_| Error::InvalidArgument)
+    }
+
+    /// Remove a regular file (syscall 27).
+    pub fn unlink(path: &str) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        rustix_user::unlink(c_path(&buffer[..len + 1])?).map_err(Error::from)
+    }
+
+    /// Remove an empty directory (syscall 28).
+    pub fn rmdir(path: &str) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        rustix_user::rmdir(c_path(&buffer[..len + 1])?).map_err(Error::from)
+    }
+
+    /// Stat a path (syscall 30).
+    pub fn stat(path: &str) -> Result<FileMetadata, Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        let mut raw = rustix_user::FileStat::default();
+        rustix_user::stat(c_path(&buffer[..len + 1])?, &mut raw)?;
+        Ok(FileMetadata {
+            size: raw.size,
+            is_directory: raw.is_directory,
+        })
+    }
+
+    /// List a directory (syscall 29) into caller-provided storage.
+    /// Returns `(count, truncated)`: the number of entries written into
+    /// `entries` (borrowed from `buffer`), and whether more records
+    /// existed than fit. A too-small `buffer` yields a truncated prefix
+    /// per the ABI contract.
+    pub fn list_directory<'a>(
+        path: &str,
+        buffer: &'a mut [u8],
+        entries: &mut [DirectoryEntry<'a>],
+    ) -> Result<(usize, bool), Error> {
+        let (path_buffer, path_len) = super::path_buffer(path)?;
+        let count = rustix_user::list_directory(c_path(&path_buffer[..path_len + 1])?, buffer)?;
+        parse_directory_records(
+            &buffer[..count * rustix_user::DIRECTORY_RECORD_BYTES],
+            entries,
+        )
+    }
+
+    fn parse_directory_records<'a>(
+        bytes: &'a [u8],
+        entries: &mut [DirectoryEntry<'a>],
+    ) -> Result<(usize, bool), Error> {
+        if !bytes
+            .len()
+            .is_multiple_of(rustix_user::DIRECTORY_RECORD_BYTES)
+        {
+            return Err(Error::InvalidArgument);
+        }
+        let mut count = 0usize;
+        for record in bytes
+            .as_chunks::<{ rustix_user::DIRECTORY_RECORD_BYTES }>()
+            .0
+        {
+            if count >= entries.len() {
+                return Ok((count, true));
+            }
+            let name_bytes = &record[..32];
+            let name_len = name_bytes.iter().position(|byte| *byte == 0).unwrap_or(32);
+            let name = core::str::from_utf8(&name_bytes[..name_len])
+                .map_err(|_| Error::InvalidArgument)?;
+            let is_directory = match record[32] {
+                1 => false,
+                2 => true,
+                _ => return Err(Error::InvalidArgument),
+            };
+            let size = u64::from_le_bytes(record[40..48].try_into().unwrap());
+            entries[count] = DirectoryEntry {
+                name,
+                is_directory,
+                size,
+            };
+            count += 1;
+        }
+        Ok((count, false))
     }
 
     /// Open the file at `path` (syscall 12). The path is copied into a
@@ -346,7 +631,7 @@ pub mod io {
 
     #[cfg(test)]
     mod tests {
-        use super::fmt_to;
+        use super::{fmt_to, parse_directory_records, DirectoryEntry};
         use crate::Error;
 
         #[test]
@@ -366,6 +651,37 @@ pub mod io {
             });
             assert_eq!(result, Ok(()));
             assert_eq!(&output[..length], b"value=42");
+        }
+
+        #[test]
+        fn directory_records_parse_names_kinds_and_sizes() {
+            let mut records = [0u8; 96];
+            records[..4].copy_from_slice(b"docs");
+            records[32] = 2;
+            records[40..48].copy_from_slice(&0u64.to_le_bytes());
+            records[48..53].copy_from_slice(b"a.txt");
+            records[48 + 32] = 1;
+            records[48 + 40..48 + 48].copy_from_slice(&123u64.to_le_bytes());
+            let mut entries = [DirectoryEntry {
+                name: "",
+                is_directory: false,
+                size: 0,
+            }; 4];
+            let (count, truncated) = parse_directory_records(&records, &mut entries).unwrap();
+            assert_eq!(count, 2);
+            assert!(!truncated);
+            assert_eq!(entries[0].name, "docs");
+            assert!(entries[0].is_directory);
+            assert_eq!(entries[1].name, "a.txt");
+            assert!(!entries[1].is_directory);
+            assert_eq!(entries[1].size, 123);
+            assert!(parse_directory_records(&records[..47], &mut entries).is_err());
+            let mut bad = records;
+            bad[32] = 9;
+            assert!(parse_directory_records(&bad, &mut entries).is_err());
+            // A full output slice reports truncation on further records.
+            let (count, truncated) = parse_directory_records(&records, &mut entries[..1]).unwrap();
+            assert_eq!((count, truncated), (1, true));
         }
     }
 }
@@ -415,17 +731,46 @@ macro_rules! eprintln {
     };
 }
 
+/// Define a standalone app's `_start` naked stub and named entry wrapper.
+///
+/// The app defines `fn app_main(args: InitialArgs<'_>) -> i32` and invokes
+/// `librustix::app_entry!(rustix_<name>_start);`. The `#[panic_handler]`
+/// stays per-crate (one per executable, as Rust requires).
+#[macro_export]
+macro_rules! app_entry {
+    ($start:ident) => {
+        #[unsafe(no_mangle)]
+        #[unsafe(naked)]
+        pub unsafe extern "C" fn _start() -> ! {
+            core::arch::naked_asm!("mov rdi, rsp", "call {entry}", "ud2", entry = sym $start)
+        }
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $start(entry_rsp: *const usize) -> ! {
+            // SAFETY: entry_rsp is the untouched stack pointer from the naked stub.
+            unsafe { $crate::process::run_app_with_args_at(entry_rsp, app_main) }
+        }
+    };
+}
+
 /// Process entry, exit, and child-process operations backed by implemented
 /// kernel services.
 pub mod process {
-    use super::{Error, ABI_VERSION, DEFAULT_STACK_PAGES};
+    use super::{Error, ABI_VERSION};
 
     /// A process identifier assigned by the kernel. Zero is never a user PID.
     #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
     pub struct ProcessId(u64);
 
     impl ProcessId {
-        pub const fn get(self) -> u64 {
+        /// Wildcard child selector for `wait` (pid 0 = any child).
+        pub const ANY: Self = Self(0);
+
+        pub const fn from_raw(value: u64) -> Self {
+            Self(value)
+        }
+
+        pub const fn as_u64(self) -> u64 {
             self.0
         }
     }
@@ -433,17 +778,6 @@ pub mod process {
     /// Exit the current process with `status`. This function never returns.
     pub fn exit(status: i32) -> ! {
         rustix_user::exit(status)
-    }
-
-    /// Run `main`, exiting with its return value as the process status.
-    ///
-    /// The kernel ABI version is checked first. If discovery fails or the
-    /// version does not match the `rustix-user` version this SDK was built
-    /// against, the process exits with status 126 without running `main`, so
-    /// an application never executes against an unknown ABI.
-    pub fn run_app(main: fn() -> i32) -> ! {
-        check_abi_or_exit();
-        exit(main())
     }
 
     /// Run `main` with the kernel-provided argv/environment slices.
@@ -490,6 +824,15 @@ pub mod process {
 
         pub fn envp(&self) -> &[&'a str] {
             &self.envp[..self.envc]
+        }
+
+        /// Command operands: argv without the program name.
+        pub fn operands(&self) -> &[&'a str] {
+            if self.argc > 1 {
+                &self.argv[1..self.argc]
+            } else {
+                &[]
+            }
         }
 
         /// Value of the first `KEY=value` environment entry, if present.
@@ -553,35 +896,6 @@ pub mod process {
         rustix_user::panic_exit(info)
     }
 
-    /// Spawn a child from a complete static ELF image held in user memory.
-    ///
-    /// The kernel copies and validates the image before returning, so the
-    /// caller may unmap its buffer immediately. `stack_pages` must be in
-    /// `1..=16`. Filesystem-backed spawn by path is not implemented yet and is
-    /// deliberately not exposed here.
-    pub fn spawn_image(image: &[u8], stack_pages: usize) -> Result<ProcessId, Error> {
-        rustix_user::spawn(image, stack_pages)
-            .map(ProcessId)
-            .map_err(Error::from)
-    }
-
-    /// Spawn an image with [`DEFAULT_STACK_PAGES`] initial stack pages.
-    pub fn spawn_image_default_stack(image: &[u8]) -> Result<ProcessId, Error> {
-        spawn_image(image, DEFAULT_STACK_PAGES)
-    }
-
-    /// Replace the calling process's image with a static ELF from user memory.
-    ///
-    /// On success this call never returns; the same PID, descriptors, and
-    /// parent continue in the new image with a fresh zero-filled stack. On
-    /// failure the original image keeps running and the error is returned.
-    pub fn exec_image(
-        image: &[u8],
-        stack_pages: usize,
-    ) -> Result<core::convert::Infallible, Error> {
-        rustix_user::exec(image, stack_pages).map_err(Error::from)
-    }
-
     /// Spawn a child from a static ELF file at `path` (syscall 14, ABI v1.2).
     /// Relative paths resolve against the process current directory.
     pub fn spawn_path(path: &str, stack_pages: usize) -> Result<ProcessId, Error> {
@@ -593,14 +907,9 @@ pub mod process {
             .map_err(Error::from)
     }
 
-    /// Spawn a file with [`DEFAULT_STACK_PAGES`] initial stack pages.
-    pub fn spawn_path_default_stack(path: &str) -> Result<ProcessId, Error> {
-        spawn_path(path, DEFAULT_STACK_PAGES)
-    }
-
     /// Replace the calling process's image with an ELF file at `path`
     /// (syscall 15, ABI v1.2). On success this never returns, like
-    /// [`Self::exec_image`].
+    /// (never returns on success).
     pub fn exec_path(path: &str, stack_pages: usize) -> Result<core::convert::Infallible, Error> {
         let (buffer, len) = super::path_buffer(path)?;
         let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
@@ -663,14 +972,267 @@ pub mod process {
         rustix_user::exec_path_argv(c_path, argv, envp, stack_pages).map_err(Error::from)
     }
 
+    /// Identity returned by a successful kernel credential verification.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AccountCredentials {
+        pub uid: u32,
+        pub primary_gid: u32,
+        pub administrator: bool,
+    }
+
+    impl From<rustix_user::CredentialResult> for AccountCredentials {
+        fn from(result: rustix_user::CredentialResult) -> Self {
+            Self {
+                uid: result.uid,
+                primary_gid: result.primary_gid,
+                administrator: result.administrator,
+            }
+        }
+    }
+
+    fn credential_buffers<'a>(
+        name: &'a str,
+        password: &'a str,
+    ) -> Result<
+        (
+            [u8; rustix_user::MAX_PATH_BYTES + 1],
+            usize,
+            [u8; rustix_user::MAX_PATH_BYTES + 1],
+            usize,
+        ),
+        Error,
+    > {
+        // No password-length pre-check here: `rustix_user`'s `*_with`
+        // encoders re-validate (single user-side check), and `path_buffer`
+        // bounds the buffer this fn constructs.
+        let (name_buffer, name_len) = super::path_buffer(name)?;
+        let (password_buffer, password_len) = super::path_buffer(password)?;
+        Ok((name_buffer, name_len, password_buffer, password_len))
+    }
+
+    /// Log in with `name`/`password` through the kernel (syscall 21). Not
+    /// a pure check: on success the kernel adopts the verified identity
+    /// as this process's credentials.
+    pub fn login(name: &str, password: &str) -> Result<AccountCredentials, Error> {
+        let (name_buffer, name_len, password_buffer, password_len) =
+            credential_buffers(name, password)?;
+        let name_c = core::ffi::CStr::from_bytes_with_nul(&name_buffer[..name_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        let password_c = core::ffi::CStr::from_bytes_with_nul(&password_buffer[..password_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        let mut result = rustix_user::CredentialResult::default();
+        rustix_user::login(name_c, password_c, &mut result)?;
+        Ok(AccountCredentials::from(result))
+    }
+
+    /// Set `name`'s password (syscall 22, root callers only, enforced by
+    /// the kernel). The kernel generates the salt and replaces the shadow
+    /// entry atomically.
+    pub fn set_password(name: &str, password: &str) -> Result<(), Error> {
+        let (name_buffer, name_len, password_buffer, password_len) =
+            credential_buffers(name, password)?;
+        let name_c = core::ffi::CStr::from_bytes_with_nul(&name_buffer[..name_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        let password_c = core::ffi::CStr::from_bytes_with_nul(&password_buffer[..password_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::set_password(name_c, password_c).map_err(Error::from)
+    }
+
+    /// Create an account (syscall 23, root callers only). `password: None`
+    /// creates a disabled account; `uid: 0` auto-allocates.
+    pub fn create_account(
+        name: &str,
+        password: Option<&str>,
+        uid: u32,
+        administrator: bool,
+    ) -> Result<(), Error> {
+        let (name_buffer, name_len) = super::path_buffer(name)?;
+        let name_c = core::ffi::CStr::from_bytes_with_nul(&name_buffer[..name_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        match password {
+            None => {
+                rustix_user::create_account(name_c, None, uid, administrator).map_err(Error::from)
+            }
+            Some(password) => {
+                let (password_buffer, password_len) = super::path_buffer(password)?;
+                let password_c =
+                    core::ffi::CStr::from_bytes_with_nul(&password_buffer[..password_len + 1])
+                        .map_err(|_| Error::InvalidArgument)?;
+                rustix_user::create_account(name_c, Some(password_c), uid, administrator)
+                    .map_err(Error::from)
+            }
+        }
+    }
+
+    /// Remove an account (syscall 24, root only). Home is preserved.
+    pub fn remove_account(name: &str) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(name)?;
+        let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::remove_account(c_path).map_err(Error::from)
+    }
+
+    /// Grant/revoke administrator status (syscall 25, root only).
+    pub fn set_account_admin(name: &str, administrator: bool) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(name)?;
+        let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::set_account_admin(c_path, administrator).map_err(Error::from)
+    }
+
+    /// Elevated exec (syscall 26): verify this administrator caller's
+    /// password in-kernel, audit, then exec an absolute trusted path
+    /// (`/usr/bin/...` or `/bin/...`) with root credentials. Success never
+    /// returns. On failure the caller's credentials are unchanged.
+    pub fn sudo_exec(
+        password: &str,
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        stack_pages: usize,
+    ) -> Result<core::convert::Infallible, Error> {
+        let (password_buffer, password_len) = super::path_buffer(password)?;
+        let password_c = core::ffi::CStr::from_bytes_with_nul(&password_buffer[..password_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        let (path_buffer, path_len) = super::path_buffer(path)?;
+        let path_c = core::ffi::CStr::from_bytes_with_nul(&path_buffer[..path_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::sudo_exec(password_c, path_c, argv, envp, stack_pages).map_err(Error::from)
+    }
+
+    /// Run `op` for each operand, printing `{cmd}: {operand}: {error}` per
+    /// failure. Exit-code convention shared by the command utilities:
+    /// 2 for a usage error (no operands; `missing` is printed after
+    /// `{cmd}: `), 1 if any operand failed, else 0.
+    pub fn for_each_operand(
+        cmd: &str,
+        operands: &[&str],
+        missing: &str,
+        mut op: impl FnMut(&str) -> Result<(), Error>,
+    ) -> i32 {
+        if operands.is_empty() {
+            crate::eprintln!("{cmd}: {missing}");
+            return 2;
+        }
+        let mut status = 0;
+        for operand in operands {
+            if let Err(error) = op(operand) {
+                crate::eprintln!("{cmd}: {operand}: {error}");
+                status = 1;
+            }
+        }
+        status
+    }
+
+    /// Search `path_env` (colon-separated, at most 8 directories) for
+    /// `program`, calling `probe` with each candidate path until it
+    /// accepts. On acceptance returns the candidate byte length; the
+    /// accepted path itself is in `storage[..len]` (the probe typically
+    /// acts on it during the call, e.g. a spawn attempt).
+    pub fn search_path(
+        program: &str,
+        path_env: &str,
+        storage: &mut [u8],
+        probe: &mut dyn FnMut(&str) -> bool,
+    ) -> Option<usize> {
+        for dir in path_env.split(':').take(8) {
+            if dir.is_empty() {
+                continue;
+            }
+            if let Some(candidate) = super::io::join_path_into(dir, program, storage)
+                && probe(candidate)
+            {
+                return Some(candidate.len());
+            }
+        }
+        None
+    }
+
+    /// Account metadata from `account_info` (syscall 36, ABI 1.9).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AccountInfo<'a> {
+        pub uid: u32,
+        pub primary_gid: u32,
+        pub administrator: bool,
+        pub home: &'a str,
+        pub shell: &'a str,
+    }
+
+    /// Look up `name`'s uid/gid/admin/home/shell into `buffer`
+    /// (`[uid][gid][admin][pad][home NUL][shell NUL]`). Unknown users
+    /// fail with [`Error::NoSuchFileOrDirectory`].
+    pub fn account_info<'a>(name: &str, buffer: &'a mut [u8]) -> Result<AccountInfo<'a>, Error> {
+        let (name_buffer, name_len) = super::path_buffer(name)?;
+        let name_c = core::ffi::CStr::from_bytes_with_nul(&name_buffer[..name_len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        let len = rustix_user::account_info(name_c, buffer)? as usize;
+        if len < 12 || len > buffer.len() {
+            return Err(Error::InvalidArgument);
+        }
+        let uid = u32::from_le_bytes(buffer[0..4].try_into().unwrap());
+        let primary_gid = u32::from_le_bytes(buffer[4..8].try_into().unwrap());
+        let administrator = buffer[8] != 0;
+        let rest = &buffer[12..len];
+        let home_end = rest
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(Error::InvalidArgument)?;
+        let home = core::str::from_utf8(&rest[..home_end]).map_err(|_| Error::InvalidArgument)?;
+        let shell_bytes = &rest[home_end + 1..];
+        let shell_end = shell_bytes
+            .iter()
+            .position(|byte| *byte == 0)
+            .ok_or(Error::InvalidArgument)?;
+        let shell =
+            core::str::from_utf8(&shell_bytes[..shell_end]).map_err(|_| Error::InvalidArgument)?;
+        Ok(AccountInfo {
+            uid,
+            primary_gid,
+            administrator,
+            home,
+            shell,
+        })
+    }
+
+    /// Power off through the validated ACPI S5 transition (syscall 32,
+    /// root only). The kernel flushes writable mounts first; on success
+    /// the machine powers off and this call never returns.
+    pub fn shutdown() -> Result<core::convert::Infallible, Error> {
+        rustix_user::power_control(rustix_user::POWER_SHUTDOWN).map_err(Error::from)
+    }
+
+    /// Reboot through the validated FADT reset register (syscall 32, root
+    /// only). Same flush-then-transition contract as [`shutdown`]; fails
+    /// with [`Error::NotSupported`] when the platform exposes no supported
+    /// reset register. Success never returns.
+    pub fn reboot() -> Result<core::convert::Infallible, Error> {
+        rustix_user::power_control(rustix_user::POWER_REBOOT).map_err(Error::from)
+    }
+
+    /// The v1 signal set accepted by [`kill`] (every signal defaults to
+    /// terminating the target; there are no handlers yet).
+    pub use rustix_user::Signal;
+
+    /// Queue `signal` for `pid` (syscall 34). The caller must be root or
+    /// share the target's uid (kernel-enforced).
+    pub fn kill(pid: ProcessId, signal: Signal) -> Result<(), Error> {
+        rustix_user::kill(pid.as_u64(), signal).map_err(Error::from)
+    }
+
     /// Wait for `child`, returning its PID and signed 32-bit exit status.
     ///
     /// The kernel blocks until a matching child in the bounded task set exits
-    /// and copies the status out before reaping the child.
-    pub fn wait_child(child: ProcessId) -> Result<(ProcessId, i32), Error> {
+    /// and copies the status out before reaping the child. `child` may be
+    /// [`ProcessId::ANY`] to wait for any child.
+    pub fn wait(child: ProcessId) -> Result<(ProcessId, i32), Error> {
         let mut status = 0i32;
-        let waited = rustix_user::wait(child.get(), Some(&mut status))?;
+        let waited = rustix_user::wait(child.as_u64(), Some(&mut status))?;
         Ok((ProcessId(waited), status))
+    }
+
+    /// Wait for any child ([`ProcessId::ANY`]); see [`wait`].
+    pub fn wait_any_child() -> Result<(ProcessId, i32), Error> {
+        wait(ProcessId::ANY)
     }
 
     #[cfg(test)]
@@ -679,7 +1241,7 @@ pub mod process {
 
         #[test]
         fn process_id_preserves_the_kernel_value() {
-            assert_eq!(ProcessId(42).get(), 42);
+            assert_eq!(ProcessId(42).as_u64(), 42);
         }
 
         #[test]
@@ -740,7 +1302,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_0003);
+        assert_eq!(ABI_VERSION, 0x0001_0009);
     }
 
     #[test]
@@ -755,15 +1317,16 @@ mod tests {
             (SyscallError::NoChild, Error::NoChild),
             (SyscallError::Interrupted, Error::Interrupted),
             (SyscallError::Io, Error::Io),
-            (SyscallError::NotImplemented, Error::NotImplemented),
-            (
-                SyscallError::ArgumentListTooLong,
-                Error::ArgumentListTooLong,
-            ),
+            (SyscallError::NoSys, Error::NoSys),
+            (SyscallError::TooBig, Error::TooBig),
+            (SyscallError::ExecReturned, Error::ExecReturned),
             (SyscallError::Overflow, Error::Overflow),
             (SyscallError::NotSupported, Error::NotSupported),
             (SyscallError::TooManyOpenFiles, Error::TooManyOpenFiles),
-            (SyscallError::NotFound, Error::NotFound),
+            (
+                SyscallError::NoSuchFileOrDirectory,
+                Error::NoSuchFileOrDirectory,
+            ),
             (SyscallError::IsDirectory, Error::IsDirectory),
             (SyscallError::PermissionDenied, Error::PermissionDenied),
             (SyscallError::NoSpace, Error::NoSpace),

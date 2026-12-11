@@ -1,43 +1,87 @@
-//! Kernel-side Crabshell frontend: serial input, prompts, and RAM-filesystem commands.
+//! Kernel-side Crabshell frontend: serial input, prompts, and filesystem commands.
+//!
+//! Ordinary paths default to persistent RWFS when a volume is mounted
+//! (the Milestone 6 default flip); the volatile RamFs remains available
+//! through the explicit `ramfs` namespace and as the labelled no-volume
+//! fallback. The transitional `pfs` namespace has been removed.
 
-use crabshell::{parse, Command, ParseError, PersistentCommand, MAX_LINE_LENGTH};
+use crabshell::{parse, Command, ParseError, RamfsCommand, MAX_LINE_LENGTH};
 use rustix_kernel::permissions::Credentials;
-use rustix_kernel::rwfs::{CheckpointError, Rwfs, RwfsNodeKind};
-use rustix_kernel::vfs::{EntryKind, FsError, RamFs, MAX_PATH_CAPACITY};
+use rustix_kernel::rwfs::{CheckpointError, Rwfs, RwfsNode, RwfsNodeKind};
+use rustix_kernel::vfs::{EntryKind, FsError, RamFs, MAX_PATH_CAPACITY, ROOT_NODE};
 
 use crate::arch::x86_64::serial;
 use rustix_kernel::frame::FrameAllocator;
 use rustix_kernel::memory::MemoryMap;
 
+type PersistentFs<'a> = Option<&'a mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>;
+
+/// Shell workspace state: the volatile RamFs (explicit `ramfs` namespace
+/// and no-volume fallback) plus, when mounted, the persistent RWFS that
+/// backs ordinary paths. Each backend keeps its own current directory.
+struct ShellState<'a> {
+    ram: &'a mut RamFs,
+    ram_cwd: usize,
+    persistent: PersistentFs<'a>,
+    rw_cwd: [u8; rustix_kernel::process::MAX_PROCESS_CWD_BYTES + 1],
+    rw_cwd_len: usize,
+}
+
+impl ShellState<'_> {
+    fn rw_cwd_str(&self) -> &str {
+        core::str::from_utf8(&self.rw_cwd[..self.rw_cwd_len]).unwrap_or("/")
+    }
+
+    fn set_rw_cwd(&mut self, normalized: &[u8]) {
+        self.rw_cwd[..normalized.len()].copy_from_slice(normalized);
+        self.rw_cwd_len = normalized.len();
+    }
+}
+
+const SHELL_CREDENTIALS: Credentials = Credentials {
+    uid: 0,
+    primary_gid: 0,
+};
+
 /// Run Crabshell forever on the bootstrap CPU.
 pub fn run(
     filesystem: &mut RamFs,
-    mut cwd: usize,
+    cwd: usize,
     memory_map: &MemoryMap,
     frame_allocator: *const FrameAllocator,
     runtime: *mut (),
-    mut persistent_filesystem: Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+    persistent_filesystem: PersistentFs<'_>,
 ) -> ! {
-    if persistent_filesystem.is_some() {
+    let mut state = ShellState {
+        ram: filesystem,
+        ram_cwd: cwd,
+        persistent: persistent_filesystem,
+        rw_cwd: [0; rustix_kernel::process::MAX_PROCESS_CWD_BYTES + 1],
+        rw_cwd_len: 1,
+    };
+    state.rw_cwd[0] = b'/';
+    if let Some(fs) = state.persistent.as_deref_mut() {
         crate::kprintln!(
-            "crabshell: ready (standard paths are volatile RAM; pfs uses persistent RWFS)"
+            "crabshell: ready (standard paths are persistent RWFS; ramfs uses volatile RAM)"
         );
+        // Start ordinary navigation in the provisioned admin home when it
+        // exists (fresh volumes), else at the RWFS root.
+        if fs
+            .resolve_path("/", "/home/rustix", SHELL_CREDENTIALS)
+            .is_ok()
+        {
+            state.set_rw_cwd(b"/home/rustix");
+        }
     } else {
         crate::kprintln!("crabshell: ready (volatile RAM filesystem; persistent RWFS unavailable)");
     }
-    print_motd(filesystem, cwd);
+    print_motd(&mut state);
 
     let mut input = [0u8; MAX_LINE_LENGTH];
     let mut reported_input_wait = false;
     loop {
-        print_prompt(filesystem, cwd);
-        let length = read_line(
-            &mut input,
-            filesystem,
-            cwd,
-            runtime,
-            &mut reported_input_wait,
-        );
+        print_prompt(&state);
+        let length = read_line(&mut input, &state, runtime, &mut reported_input_wait);
         if length == 0 {
             continue;
         }
@@ -51,14 +95,7 @@ pub fn run(
         };
 
         match parse(line) {
-            Ok(Some(command)) => execute(
-                command,
-                filesystem,
-                &mut cwd,
-                memory_map,
-                frame_allocator,
-                &mut persistent_filesystem,
-            ),
+            Ok(Some(command)) => execute(command, &mut state, memory_map, frame_allocator),
             Ok(None) => {}
             Err(error) => print_parse_error(error),
         }
@@ -82,9 +119,15 @@ fn print_sanitized_text(text: &str) {
     }
 }
 
-fn print_prompt(filesystem: &RamFs, cwd: usize) {
+fn print_prompt(state: &ShellState<'_>) {
+    if state.persistent.is_some() {
+        serial::print(format_args!("root@rustix:"));
+        print_sanitized_text(state.rw_cwd_str());
+        serial::print(format_args!("# "));
+        return;
+    }
     let mut path = [0u8; MAX_PATH_CAPACITY];
-    match filesystem.write_path(cwd, &mut path) {
+    match state.ram.write_path(state.ram_cwd, &mut path) {
         Ok(length) => match core::str::from_utf8(&path[..length]) {
             Ok(path) => {
                 serial::print(format_args!("root@rustix:"));
@@ -99,8 +142,7 @@ fn print_prompt(filesystem: &RamFs, cwd: usize) {
 
 fn read_line(
     input: &mut [u8; MAX_LINE_LENGTH],
-    filesystem: &RamFs,
-    cwd: usize,
+    state: &ShellState<'_>,
     runtime: *mut (),
     reported_input_wait: &mut bool,
 ) -> usize {
@@ -126,7 +168,7 @@ fn read_line(
                             "\r\nPS/2 raw scancode IRQ: {:#04x}\r\n",
                             scancode
                         ));
-                        print_prompt(filesystem, cwd);
+                        print_prompt(state);
                         for &byte in &input[..length] {
                             serial::print(format_args!("{}", byte as char));
                         }
@@ -207,29 +249,14 @@ fn read_line(
 
 fn execute(
     command: Command<'_>,
-    filesystem: &mut RamFs,
-    cwd: &mut usize,
+    state: &mut ShellState<'_>,
     memory_map: &MemoryMap,
     frame_allocator: *const FrameAllocator,
-    persistent_filesystem: &mut Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
 ) {
     match command {
-        Command::Pfs(command) => execute_persistent(command, persistent_filesystem),
+        Command::Ramfs(command) => execute_ramfs_namespace(command, state),
         Command::Help => print_help(),
         Command::Clear => serial::print(format_args!("\x1b[2J\x1b[H")),
-        Command::Pwd => {
-            let mut path = [0u8; MAX_PATH_CAPACITY];
-            match filesystem.write_path(*cwd, &mut path) {
-                Ok(length) => match core::str::from_utf8(&path[..length]) {
-                    Ok(path) => {
-                        print_sanitized_text(path);
-                        crate::kprintln!();
-                    }
-                    Err(_) => crate::kprintln!("crabshell: could not display current path"),
-                },
-                Err(error) => report_fs_error(error),
-            }
-        }
         Command::Meminfo => {
             if frame_allocator.is_null() {
                 crate::kprintln!("physical frames: frame allocator is unavailable");
@@ -247,6 +274,46 @@ fn execute(
                 free,
                 managed.saturating_sub(free)
             );
+        }
+        ordinary => {
+            if state.persistent.is_some() {
+                if state.persistent.as_deref().is_some_and(|fs| fs.stale()) {
+                    remount_persistent(&mut state.persistent);
+                }
+                execute_rwfs_ordinary(ordinary, state);
+                if state.persistent.as_deref().is_some_and(|fs| fs.stale()) {
+                    crate::kprintln!("crabshell: persistent RWFS went stale; remounting");
+                    remount_persistent(&mut state.persistent);
+                }
+            } else {
+                execute_ramfs_ordinary(ordinary, state);
+            }
+        }
+    }
+}
+
+fn execute_ramfs_ordinary(command: Command<'_>, state: &mut ShellState<'_>) {
+    let ShellState {
+        ram: filesystem,
+        ram_cwd: cwd,
+        ..
+    } = state;
+    match command {
+        Command::Ramfs(_) | Command::Help | Command::Clear | Command::Meminfo => {
+            unreachable!("dispatched by execute()")
+        }
+        Command::Pwd => {
+            let mut path = [0u8; MAX_PATH_CAPACITY];
+            match filesystem.write_path(*cwd, &mut path) {
+                Ok(length) => match core::str::from_utf8(&path[..length]) {
+                    Ok(path) => {
+                        print_sanitized_text(path);
+                        crate::kprintln!();
+                    }
+                    Err(_) => crate::kprintln!("crabshell: could not display current path"),
+                },
+                Err(error) => report_fs_error(error),
+            }
         }
         Command::Ls(path) => {
             let directory = match path {
@@ -301,16 +368,7 @@ fn execute(
             Ok(()) => {}
             Err(error) => report_fs_error(error),
         },
-        Command::Cat(path) => match filesystem.resolve(*cwd, path) {
-            Ok(node) => match filesystem.read_file(node) {
-                Ok(bytes) => match core::str::from_utf8(bytes) {
-                    Ok(text) => print_file_contents(text),
-                    Err(_) => crate::kprintln!("crabshell: binary file display is not supported"),
-                },
-                Err(error) => report_fs_error(error),
-            },
-            Err(error) => report_fs_error(error),
-        },
+        Command::Cat(path) => ramfs_cat(filesystem, *cwd, path),
         Command::Rm(path) => match filesystem.remove_file_path(*cwd, path) {
             Ok(()) => {}
             Err(error) => report_fs_error(error),
@@ -328,21 +386,551 @@ fn execute(
     }
 }
 
-/// Run one `pfs` command, remounting first if a previous commit error
-/// latched the handle stale, and again afterwards if this command's commit
-/// failed — a transient I/O error must not disable persistent storage for
-/// the rest of the session.
-fn execute_persistent(
-    command: PersistentCommand<'_>,
-    filesystem: &mut Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
-) {
-    if filesystem.as_deref().is_some_and(|fs| fs.stale()) {
-        remount_persistent(filesystem);
+/// Run one explicit `ramfs` namespace command against the volatile RamFs
+/// root. This mirrors the former `pfs` grammar inverted: ordinary paths
+/// are persistent now, and RamFs is reached only on purpose here.
+fn execute_ramfs_namespace(command: RamfsCommand<'_>, state: &mut ShellState<'_>) {
+    let filesystem = &mut *state.ram;
+    match command {
+        RamfsCommand::Status => {
+            crate::kprintln!("ramfs: mounted, volatile (contents lost on reboot)");
+        }
+        RamfsCommand::Ls => list_directory(filesystem, ROOT_NODE),
+        RamfsCommand::Cat(name) => ramfs_cat(filesystem, ROOT_NODE, name),
+        RamfsCommand::Write { name, contents } => {
+            match filesystem.write_file_path(ROOT_NODE, name, contents.as_bytes()) {
+                Ok(()) => {
+                    print_sanitized_text(name);
+                    crate::kprintln!(" (ramfs file written)");
+                }
+                Err(error) => report_fs_error(error),
+            }
+        }
+        RamfsCommand::Mkdir(name) => match filesystem.create_dir(ROOT_NODE, name) {
+            Ok(_) => {
+                print_sanitized_text(name);
+                crate::kprintln!("/ (ramfs directory created)");
+            }
+            Err(error) => report_fs_error(error),
+        },
+        RamfsCommand::Rm(name) => match filesystem.resolve(ROOT_NODE, name) {
+            Ok(node) => match filesystem.kind(node) {
+                Ok(EntryKind::File) => {
+                    if let Err(error) = filesystem.remove_file(node) {
+                        report_fs_error(error);
+                    }
+                }
+                Ok(EntryKind::Directory) => {
+                    crate::kprintln!("crabshell: ramfs rm requires a file")
+                }
+                Err(error) => report_fs_error(error),
+            },
+            Err(error) => report_fs_error(error),
+        },
+        RamfsCommand::Rmdir(name) => match filesystem.resolve(ROOT_NODE, name) {
+            Ok(node) => match filesystem.kind(node) {
+                Ok(EntryKind::Directory) => {
+                    if let Err(error) = filesystem.remove_dir(node) {
+                        report_fs_error(error);
+                    }
+                }
+                Ok(EntryKind::File) => {
+                    crate::kprintln!("crabshell: ramfs rmdir requires a directory")
+                }
+                Err(error) => report_fs_error(error),
+            },
+            Err(error) => report_fs_error(error),
+        },
     }
-    execute_persistent_inner(command, filesystem.as_deref_mut());
-    if filesystem.as_deref().is_some_and(|fs| fs.stale()) {
-        crate::kprintln!("crabshell: persistent RWFS went stale; remounting");
-        remount_persistent(filesystem);
+}
+
+const RWFS_CAT_CAPACITY: usize = 8192;
+
+fn rw_resolve(
+    fs: &Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    cwd: &str,
+    path: &str,
+) -> Result<RwfsNode, CheckpointError> {
+    fs.resolve_path(cwd, path, SHELL_CREDENTIALS)
+}
+
+fn rw_read_limited(
+    fs: &mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    node: RwfsNode,
+    capacity: usize,
+) -> Result<([u8; RWFS_CAT_CAPACITY], usize), CheckpointError> {
+    let mut buffer = [0u8; RWFS_CAT_CAPACITY];
+    let read = fs.read_file(node, SHELL_CREDENTIALS, 0, &mut buffer[..capacity])?;
+    Ok((buffer, read))
+}
+
+/// Fetch metadata for `node` as the RWFS command arms repeatedly did:
+/// directories and metadata errors are reported, and files over
+/// `RWFS_CAT_CAPACITY` are reported with the caller's command-specific
+/// limit message. `None` means the arm should return.
+fn rw_require_bounded_file(
+    fs: &Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    node: RwfsNode,
+    verb: &str,
+    unit: &str,
+) -> Option<rustix_kernel::rwfs::RwfsNodeMetadata> {
+    let metadata = match fs.metadata(node) {
+        Ok(metadata) if metadata.kind == RwfsNodeKind::File => metadata,
+        Ok(_) => {
+            report_persistent_error(CheckpointError::IsDirectory);
+            return None;
+        }
+        Err(error) => {
+            report_persistent_error(error);
+            return None;
+        }
+    };
+    if metadata.size > RWFS_CAT_CAPACITY as u64 {
+        crate::kprintln!(
+            "crabshell: {verb} is limited to {capacity}{unit}",
+            capacity = RWFS_CAT_CAPACITY,
+        );
+        return None;
+    }
+    Some(metadata)
+}
+
+/// Resolve, read, and print a RamFs file (shared by the ordinary and
+/// `ramfs` namespace `cat` arms, which differ only in start node).
+fn ramfs_cat(filesystem: &RamFs, cwd: usize, path: &str) {
+    match filesystem.resolve(cwd, path) {
+        Ok(node) => match filesystem.read_file(node) {
+            Ok(bytes) => match core::str::from_utf8(bytes) {
+                Ok(text) => print_file_contents(text),
+                Err(_) => crate::kprintln!("crabshell: binary file display is not supported"),
+            },
+            Err(error) => report_fs_error(error),
+        },
+        Err(error) => report_fs_error(error),
+    }
+}
+
+fn rw_basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Ordinary commands against persistent RWFS (the default when mounted).
+/// Mirrors the RamFs command semantics; write is atomic whole-file
+/// replacement through RWFS, append is bounded read-modify-replace.
+fn execute_rwfs_ordinary(command: Command<'_>, state: &mut ShellState<'_>) {
+    let ShellState {
+        persistent,
+        rw_cwd: cwd,
+        rw_cwd_len: cwd_len,
+        ..
+    } = state;
+    let Some(fs) = persistent.as_deref_mut() else {
+        return;
+    };
+    let cwd_str = core::str::from_utf8(&cwd[..*cwd_len]).unwrap_or("/");
+    match command {
+        Command::Ramfs(_) | Command::Help | Command::Clear | Command::Meminfo => {
+            unreachable!("dispatched by execute()")
+        }
+        Command::Pwd => {
+            print_sanitized_text(cwd_str);
+            crate::kprintln!();
+        }
+        Command::Ls(path) => {
+            let target = path.unwrap_or(".");
+            let node = match rw_resolve(fs, cwd_str, target) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            match fs.metadata(node) {
+                Ok(metadata) if metadata.kind == RwfsNodeKind::File => {
+                    print_sanitized_text(rw_basename(target));
+                    crate::kprintln!(" ({} bytes)", metadata.size);
+                }
+                Ok(_) => {
+                    let mut count = 0;
+                    for ordinal in 0..rustix_kernel::rwfs::RWFS_MAX_INODES {
+                        match fs.directory_entry(node, ordinal, SHELL_CREDENTIALS) {
+                            Ok(Some(entry)) => {
+                                count += 1;
+                                let name = match core::str::from_utf8(&entry.name[..entry.name_len])
+                                {
+                                    Ok(name) => name,
+                                    Err(_) => {
+                                        crate::kprintln!(
+                                            "crabshell: directory contains an invalid name"
+                                        );
+                                        return;
+                                    }
+                                };
+                                if entry.metadata.kind == RwfsNodeKind::Directory {
+                                    print_sanitized_text(name);
+                                    crate::kprintln!("/");
+                                } else {
+                                    print_sanitized_text(name);
+                                    crate::kprintln!("  {} bytes", entry.metadata.size);
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                report_persistent_error(error);
+                                return;
+                            }
+                        }
+                    }
+                    if count == 0 {
+                        crate::kprintln!("(empty)");
+                    }
+                }
+                Err(error) => report_persistent_error(error),
+            }
+        }
+        Command::Cd(path) => {
+            let node = match rw_resolve(fs, cwd_str, path) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            match fs.metadata(node) {
+                Ok(metadata) if metadata.kind == RwfsNodeKind::Directory => {
+                    match rustix_kernel::process::normalize_cwd(cwd_str.as_bytes(), path.as_bytes())
+                    {
+                        Ok((buffer, len)) => {
+                            cwd[..len].copy_from_slice(&buffer[..len]);
+                            *cwd_len = len;
+                        }
+                        Err(_) => crate::kprintln!("crabshell: invalid path"),
+                    }
+                }
+                Ok(_) => report_persistent_error(CheckpointError::NotDirectory),
+                Err(error) => report_persistent_error(error),
+            }
+        }
+        Command::Mkdir(path) => match fs.resolve_parent(cwd_str, path, SHELL_CREDENTIALS) {
+            Ok((parent, name)) => {
+                if let Err(error) = fs.create_directory(parent, name, SHELL_CREDENTIALS, 0o022) {
+                    report_persistent_error(error);
+                }
+            }
+            Err(error) => report_persistent_error(error),
+        },
+        Command::Touch(path) => match rw_resolve(fs, cwd_str, path) {
+            Ok(node) => {
+                if fs
+                    .metadata(node)
+                    .is_ok_and(|metadata| metadata.kind == RwfsNodeKind::Directory)
+                {
+                    report_persistent_error(CheckpointError::IsDirectory);
+                }
+            }
+            Err(CheckpointError::NotFound) => {
+                match fs.resolve_parent(cwd_str, path, SHELL_CREDENTIALS) {
+                    Ok((parent, name)) => {
+                        if let Err(error) =
+                            fs.create_file(parent, name, SHELL_CREDENTIALS, 0o022, b"")
+                        {
+                            report_persistent_error(error);
+                        }
+                    }
+                    Err(error) => report_persistent_error(error),
+                }
+            }
+            Err(error) => report_persistent_error(error),
+        },
+        Command::Write { path, contents } => match rw_resolve(fs, cwd_str, path) {
+            // `replace_file` re-checks kind/access itself (IsDirectory for dirs).
+            Ok(node) => match fs.replace_file(node, SHELL_CREDENTIALS, contents.as_bytes()) {
+                Ok(()) => {
+                    print_sanitized_text(path);
+                    crate::kprintln!(" (persistent file written)");
+                }
+                Err(error) => report_persistent_error(error),
+            },
+            Err(CheckpointError::NotFound) => {
+                match fs.resolve_parent(cwd_str, path, SHELL_CREDENTIALS) {
+                    Ok((parent, name)) => match fs.create_file(
+                        parent,
+                        name,
+                        SHELL_CREDENTIALS,
+                        0o022,
+                        contents.as_bytes(),
+                    ) {
+                        Ok(_) => {
+                            print_sanitized_text(path);
+                            crate::kprintln!(" (persistent file written)");
+                        }
+                        Err(error) => report_persistent_error(error),
+                    },
+                    Err(error) => report_persistent_error(error),
+                }
+            }
+            Err(error) => report_persistent_error(error),
+        },
+        Command::Append { path, contents } => {
+            let node = match rw_resolve(fs, cwd_str, path) {
+                Ok(node) => node,
+                Err(CheckpointError::NotFound) => {
+                    // Append creates the file, like the RamFs backend.
+                    match fs.resolve_parent(cwd_str, path, SHELL_CREDENTIALS) {
+                        Ok((parent, name)) => match fs.create_file(
+                            parent,
+                            name,
+                            SHELL_CREDENTIALS,
+                            0o022,
+                            contents.as_bytes(),
+                        ) {
+                            Ok(_) => return,
+                            Err(error) => {
+                                report_persistent_error(error);
+                                return;
+                            }
+                        },
+                        Err(error) => {
+                            report_persistent_error(error);
+                            return;
+                        }
+                    }
+                }
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            let metadata = match rw_require_bounded_file(fs, node, "append", "-byte files") {
+                Some(metadata) => metadata,
+                None => return,
+            };
+            let (mut buffer, len) = match rw_read_limited(fs, node, metadata.size as usize) {
+                Ok(value) => value,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            if len + contents.len() > buffer.len() {
+                crate::kprintln!(
+                    "crabshell: append is limited to {}-byte files",
+                    RWFS_CAT_CAPACITY
+                );
+                return;
+            }
+            buffer[len..len + contents.len()].copy_from_slice(contents.as_bytes());
+            if let Err(error) =
+                fs.replace_file(node, SHELL_CREDENTIALS, &buffer[..len + contents.len()])
+            {
+                report_persistent_error(error);
+            }
+        }
+        Command::Cat(path) => {
+            let node = match rw_resolve(fs, cwd_str, path) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            let metadata = match rw_require_bounded_file(fs, node, "cat", " bytes") {
+                Some(metadata) => metadata,
+                None => return,
+            };
+            match rw_read_limited(fs, node, metadata.size as usize) {
+                Ok((buffer, len)) => match core::str::from_utf8(&buffer[..len]) {
+                    Ok(text) => print_file_contents(text),
+                    Err(_) => crate::kprintln!("crabshell: binary file display is not supported"),
+                },
+                Err(error) => report_persistent_error(error),
+            }
+        }
+        Command::Cp {
+            source,
+            destination,
+        } => {
+            let src = match rw_resolve(fs, cwd_str, source) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            let metadata = match rw_require_bounded_file(fs, src, "cp", "-byte files") {
+                Some(metadata) => metadata,
+                None => return,
+            };
+            let (buffer, len) = match rw_read_limited(fs, src, metadata.size as usize) {
+                Ok(value) => value,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            rw_write_path(
+                fs,
+                cwd_str,
+                destination,
+                rw_basename(source),
+                &buffer[..len],
+            );
+        }
+        Command::Mv {
+            source,
+            destination,
+        } => {
+            let src = match rw_resolve(fs, cwd_str, source) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            let metadata = match rw_require_bounded_file(fs, src, "mv", "-byte files") {
+                Some(metadata) => metadata,
+                None => return,
+            };
+            let dest_node = match rw_resolve(fs, cwd_str, destination) {
+                Ok(node) => Some(node),
+                Err(CheckpointError::NotFound) => None,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            if let Some(dest) = dest_node
+                && fs
+                    .metadata(dest)
+                    .is_ok_and(|metadata| metadata.kind == RwfsNodeKind::File)
+            {
+                report_persistent_error(CheckpointError::AlreadyExists);
+                return;
+            }
+            let (buffer, len) = match rw_read_limited(fs, src, metadata.size as usize) {
+                Ok(value) => value,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            if rw_write_path(
+                fs,
+                cwd_str,
+                destination,
+                rw_basename(source),
+                &buffer[..len],
+            ) {
+                if let Err(error) = fs.remove(src, SHELL_CREDENTIALS) {
+                    report_persistent_error(error);
+                }
+            }
+        }
+        Command::Rm(path) => {
+            let node = match rw_resolve(fs, cwd_str, path) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            match fs.metadata(node) {
+                Ok(metadata) if metadata.kind == RwfsNodeKind::File => {
+                    if let Err(error) = fs.remove(node, SHELL_CREDENTIALS) {
+                        report_persistent_error(error);
+                    }
+                }
+                Ok(_) => report_persistent_error(CheckpointError::IsDirectory),
+                Err(error) => report_persistent_error(error),
+            }
+        }
+        Command::Rmdir(path) => {
+            let node = match rw_resolve(fs, cwd_str, path) {
+                Ok(node) => node,
+                Err(error) => {
+                    report_persistent_error(error);
+                    return;
+                }
+            };
+            let normalized =
+                rustix_kernel::process::normalize_cwd(cwd_str.as_bytes(), path.as_bytes());
+            let is_cwd = normalized.as_ref().is_ok_and(|(_, len)| {
+                *len == *cwd_len && normalized.as_ref().unwrap().0[..*len] == cwd[..*cwd_len]
+            });
+            if is_cwd {
+                crate::kprintln!("crabshell: cannot remove the current directory");
+                return;
+            }
+            match fs.metadata(node) {
+                Ok(metadata) if metadata.kind == RwfsNodeKind::Directory => {
+                    if let Err(error) = fs.remove(node, SHELL_CREDENTIALS) {
+                        report_persistent_error(error);
+                    }
+                }
+                Ok(_) => report_persistent_error(CheckpointError::NotDirectory),
+                Err(error) => report_persistent_error(error),
+            }
+        }
+    }
+}
+
+/// Write `contents` to `destination` (creating or replacing), resolving a
+/// directory destination to `<destination>/<basename>`. Returns success.
+fn rw_write_path(
+    fs: &mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    cwd: &str,
+    destination: &str,
+    basename: &str,
+    contents: &[u8],
+) -> bool {
+    let mut joined = [0u8; 512];
+    let mut target: &[u8] = destination.as_bytes();
+    if let Ok(node) = rw_resolve(fs, cwd, destination)
+        && fs
+            .metadata(node)
+            .is_ok_and(|metadata| metadata.kind == RwfsNodeKind::Directory)
+    {
+        let Some(len) = rustix_kernel::process::join_path_into(
+            destination.as_bytes(),
+            basename.as_bytes(),
+            &mut joined,
+        ) else {
+            report_persistent_error(CheckpointError::InvalidName);
+            return false;
+        };
+        target = &joined[..len];
+    }
+    let Ok(target) = core::str::from_utf8(target) else {
+        report_persistent_error(CheckpointError::InvalidName);
+        return false;
+    };
+    match rw_resolve(fs, cwd, target) {
+        Ok(node) => match fs.replace_file(node, SHELL_CREDENTIALS, contents) {
+            Ok(()) => true,
+            Err(error) => {
+                report_persistent_error(error);
+                false
+            }
+        },
+        Err(CheckpointError::NotFound) => match fs.resolve_parent(cwd, target, SHELL_CREDENTIALS) {
+            Ok((parent, name)) => {
+                match fs.create_file(parent, name, SHELL_CREDENTIALS, 0o022, contents) {
+                    Ok(_) => true,
+                    Err(error) => {
+                        report_persistent_error(error);
+                        false
+                    }
+                }
+            }
+            Err(error) => {
+                report_persistent_error(error);
+                false
+            }
+        },
+        Err(error) => {
+            report_persistent_error(error);
+            false
+        }
     }
 }
 
@@ -366,163 +954,6 @@ fn remount_persistent(
             "crabshell: persistent RWFS remount failed (still stale): {:?}",
             error
         ),
-    }
-}
-
-fn execute_persistent_inner(
-    command: PersistentCommand<'_>,
-    filesystem: Option<&mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>>,
-) {
-    let Some(filesystem) = filesystem else {
-        crate::kprintln!("crabshell: persistent RWFS is unavailable (start with `just run` to attach the QEMU disk)");
-        return;
-    };
-    let credentials = Credentials {
-        uid: 0,
-        primary_gid: 0,
-    };
-    let root = filesystem.root_node();
-    match command {
-        PersistentCommand::Status => crate::kprintln!(
-            "persistent RWFS: mounted, generation {}, {}",
-            filesystem.generation(),
-            if filesystem.stale() {
-                "stale (remount required)"
-            } else if filesystem.writable() {
-                "writable"
-            } else {
-                "read-only recovery"
-            }
-        ),
-        PersistentCommand::Ls => {
-            let mut count = 0;
-            for ordinal in 0..rustix_kernel::rwfs::RWFS_MAX_INODES {
-                match filesystem.directory_entry(root, ordinal, credentials) {
-                    Ok(Some(entry)) => {
-                        count += 1;
-                        let name = match core::str::from_utf8(&entry.name[..entry.name_len]) {
-                            Ok(name) => name,
-                            Err(_) => {
-                                crate::kprintln!(
-                                    "crabshell: persistent directory contains an invalid name"
-                                );
-                                return;
-                            }
-                        };
-                        if entry.metadata.kind == RwfsNodeKind::Directory {
-                            print_sanitized_text(name);
-                            crate::kprintln!("/");
-                        } else {
-                            print_sanitized_text(name);
-                            crate::kprintln!("  {} bytes", entry.metadata.size);
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(error) => {
-                        report_persistent_error(error);
-                        return;
-                    }
-                }
-            }
-            if count == 0 {
-                crate::kprintln!("(empty)");
-            }
-        }
-        PersistentCommand::Cat(name) => {
-            let node = match filesystem.lookup(root, name, credentials) {
-                Ok(node) => node,
-                Err(error) => {
-                    report_persistent_error(error);
-                    return;
-                }
-            };
-            let metadata = match filesystem.metadata(node) {
-                Ok(metadata) if metadata.kind == RwfsNodeKind::File => metadata,
-                Ok(_) => {
-                    crate::kprintln!("crabshell: pfs cat requires a file");
-                    return;
-                }
-                Err(error) => {
-                    report_persistent_error(error);
-                    return;
-                }
-            };
-            const DISPLAY_CAPACITY: usize = 4096;
-            if metadata.size > DISPLAY_CAPACITY as u64 {
-                crate::kprintln!(
-                    "crabshell: pfs cat is limited to {} bytes",
-                    DISPLAY_CAPACITY
-                );
-                return;
-            }
-            let mut bytes = [0u8; DISPLAY_CAPACITY];
-            let read = match filesystem.read_file(node, credentials, 0, &mut bytes) {
-                Ok(read) => read,
-                Err(error) => {
-                    report_persistent_error(error);
-                    return;
-                }
-            };
-            match core::str::from_utf8(&bytes[..read]) {
-                Ok(text) => print_file_contents(text),
-                Err(_) => crate::kprintln!("crabshell: binary file display is not supported"),
-            }
-        }
-        PersistentCommand::Write { name, contents } => {
-            match filesystem.lookup(root, name, credentials) {
-                Ok(node) => match filesystem.replace_file(node, credentials, contents.as_bytes()) {
-                    Ok(()) => crate::kprintln!("persistent file replaced: {}", name),
-                    Err(error) => report_persistent_error(error),
-                },
-                Err(CheckpointError::NotFound) => match filesystem.create_file(
-                    root,
-                    name,
-                    credentials,
-                    0o022,
-                    contents.as_bytes(),
-                ) {
-                    Ok(_) => crate::kprintln!("persistent file created: {}", name),
-                    Err(error) => report_persistent_error(error),
-                },
-                Err(error) => report_persistent_error(error),
-            }
-        }
-        PersistentCommand::Mkdir(name) => {
-            match filesystem.create_directory(root, name, credentials, 0o022) {
-                Ok(_) => crate::kprintln!("persistent directory created: {}/", name),
-                Err(error) => report_persistent_error(error),
-            }
-        }
-        PersistentCommand::Rm(name) => {
-            remove_persistent_entry(filesystem, name, credentials, false)
-        }
-        PersistentCommand::Rmdir(name) => {
-            remove_persistent_entry(filesystem, name, credentials, true)
-        }
-    }
-}
-
-fn remove_persistent_entry(
-    filesystem: &mut Rwfs<crate::arch::x86_64::virtio_blk::VirtioBlkDevice>,
-    name: &str,
-    credentials: Credentials,
-    require_directory: bool,
-) {
-    let node = match filesystem.lookup(filesystem.root_node(), name, credentials) {
-        Ok(node) => node,
-        Err(error) => {
-            report_persistent_error(error);
-            return;
-        }
-    };
-    match filesystem.metadata(node) {
-        Ok(metadata) if (metadata.kind == RwfsNodeKind::Directory) == require_directory => {
-            if let Err(error) = filesystem.remove(node, credentials) {
-                report_persistent_error(error);
-            }
-        }
-        Ok(_) => crate::kprintln!("crabshell: pfs rm/rmdir operand has the wrong kind"),
-        Err(error) => report_persistent_error(error),
     }
 }
 
@@ -585,13 +1016,27 @@ fn print_file_contents(text: &str) {
     }
 }
 
-fn print_motd(filesystem: &RamFs, cwd: usize) {
-    if let Ok(node) = filesystem.resolve(cwd, "/etc/motd") {
-        if let Ok(bytes) = filesystem.read_file(node) {
-            if let Ok(text) = core::str::from_utf8(bytes) {
+fn print_motd(state: &mut ShellState<'_>) {
+    if let Some(fs) = state.persistent.as_deref_mut() {
+        if let Ok(node) = fs.resolve_path("/", "/etc/motd", SHELL_CREDENTIALS)
+            && let Ok(metadata) = fs.metadata(node)
+            && metadata.kind == RwfsNodeKind::File
+            && metadata.size <= RWFS_CAT_CAPACITY as u64
+        {
+            let mut buffer = [0u8; RWFS_CAT_CAPACITY];
+            if let Ok(len) = fs.read_file(node, SHELL_CREDENTIALS, 0, &mut buffer)
+                && let Ok(text) = core::str::from_utf8(&buffer[..len])
+            {
                 print_file_contents(text);
             }
         }
+        return;
+    }
+    if let Ok(node) = state.ram.resolve(state.ram_cwd, "/etc/motd")
+        && let Ok(bytes) = state.ram.read_file(node)
+        && let Ok(text) = core::str::from_utf8(bytes)
+    {
+        print_file_contents(text);
     }
 }
 
@@ -611,17 +1056,19 @@ fn print_help() {
     crate::kprintln!("  mv SOURCE DEST        move/rename; if DEST is a directory, move inside it");
     crate::kprintln!("  cat PATH              print a text file");
     crate::kprintln!("  rm PATH               remove a file");
-    crate::kprintln!("  rmdir PATH            remove an empty RAM directory");
-    crate::kprintln!("  pfs status|info       report persistent disk mount state");
-    crate::kprintln!("  pfs ls                list persistent volume root");
-    crate::kprintln!("  pfs cat NAME          print a persistent text file (up to 4096 bytes)");
-    crate::kprintln!("  pfs write NAME TEXT   create or atomically replace a persistent root file");
-    crate::kprintln!("  pfs mkdir NAME        create a persistent root directory");
-    crate::kprintln!("  pfs rm NAME           remove a persistent root file");
-    crate::kprintln!("  pfs rmdir NAME        remove an empty persistent root directory");
+    crate::kprintln!("  rmdir PATH            remove an empty directory");
+    crate::kprintln!("  ramfs status|info     report volatile RAM filesystem state");
+    crate::kprintln!("  ramfs ls              list the RAM root directory");
+    crate::kprintln!("  ramfs cat NAME        print a RAM text file");
+    crate::kprintln!("  ramfs write NAME TEXT create or replace a RAM root file");
+    crate::kprintln!("  ramfs mkdir NAME        create a RAM root directory");
+    crate::kprintln!("  ramfs rm NAME           remove a RAM root file");
+    crate::kprintln!("  ramfs rmdir NAME        remove an empty RAM root directory");
     crate::kprintln!("  write/append accept a quoted or unquoted text remainder.");
-    crate::kprintln!("  RAM filesystem: 31 entries plus root; files up to 1024 bytes.");
-    crate::kprintln!("  pfs volume: 64 inode slots; fixed 32-byte names; data is append-only.");
+    crate::kprintln!("  Ordinary paths are persistent RWFS when a disk is mounted; RAM filesystem: 31 entries plus root; files up to 1024 bytes.");
+    crate::kprintln!(
+        "  Persistent volume: 64 inode slots; fixed 32-byte names; data is append-only."
+    );
 }
 
 fn print_parse_error(error: ParseError) {
@@ -633,6 +1080,7 @@ fn print_parse_error(error: ParseError) {
         }
         ParseError::TooManyArguments => crate::kprintln!("crabshell: too many arguments"),
         ParseError::UnterminatedQuote => crate::kprintln!("crabshell: unterminated text quote"),
+        ParseError::WordTooLong => crate::kprintln!("crabshell: word too long"),
     }
 }
 

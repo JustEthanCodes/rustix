@@ -57,6 +57,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
+name = "rustix-cat"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-cp"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-echo"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-hello"
 version = "0.1.0"
 dependencies = [
@@ -73,8 +94,93 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-login"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-ls"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-mkdir"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-mv"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-reboot"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-rm"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-rmdir"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-shell"
+version = "0.1.0"
+dependencies = [
+ "crabshell",
+ "librustix",
+]
+
+[[package]]
+name = "rustix-shutdown"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-sudo"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
+name = "rustix-touch"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-user"
 version = "0.1.0"
+
+[[package]]
+name = "rustix-userctl"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
 
 [[package]]
 name = "syn"

@@ -1,0 +1,14 @@
+[package]
+name = "rustix-touch"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix touch utility: create empty files if missing"
+
+[[bin]]
+name = "rustix-touch"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }

@@ -1,0 +1,14 @@
+[package]
+name = "rustix-reboot"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix reboot utility: flush writable mounts and reboot via the FADT reset register (root or sudo)"
+
+[[bin]]
+name = "rustix-reboot"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }

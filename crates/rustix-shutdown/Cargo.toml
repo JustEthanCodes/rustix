@@ -1,0 +1,14 @@
+[package]
+name = "rustix-shutdown"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix shutdown utility: flush writable mounts and power off via ACPI S5 (root or sudo)"
+
+[[bin]]
+name = "rustix-shutdown"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }

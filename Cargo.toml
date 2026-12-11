@@ -4,6 +4,21 @@ members = [
     "crates/rustix-user",
     "crates/librustix",
     "crates/rustix-hello",
+    "crates/rustix-login",
+    "crates/rustix-userctl",
+    "crates/rustix-shell",
+    "crates/rustix-cat",
+    "crates/rustix-ls",
+    "crates/rustix-mkdir",
+    "crates/rustix-touch",
+    "crates/rustix-cp",
+    "crates/rustix-mv",
+    "crates/rustix-rm",
+    "crates/rustix-rmdir",
+    "crates/rustix-echo",
+    "crates/rustix-shutdown",
+    "crates/rustix-reboot",
+    "crates/rustix-sudo",
 ]
 resolver = "3"
 
@@ -45,6 +60,8 @@ probe-user-invalid-syscall-return = ["probe-user-process"]
 # Init payload variant that reads a line from descriptor 0; only the
 # interactive fd0-smoke workflow enables this (it supplies the input).
 probe-fd0-input = ["boot-userspace"]
+# Init payload variant that spawns the login program for the login smoke.
+probe-login = ["boot-userspace"]
 probe-active-mapping = []
 probe-kernel-threads = []
 # Include full CPU register dumps in the fatal exception path. Off by default:

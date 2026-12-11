@@ -1,7 +1,9 @@
 #![no_std]
 
+pub mod accounts;
 pub mod acpi;
 pub mod block;
+pub mod crypto;
 pub mod dma;
 pub mod elf;
 pub mod frame;

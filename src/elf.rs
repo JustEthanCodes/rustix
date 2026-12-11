@@ -9,7 +9,13 @@ pub const ELF64_HEADER_SIZE: usize = 64;
 pub const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
 pub const MAX_ELF_PROGRAM_HEADERS: usize = 64;
 pub const MAX_ELF_LOAD_SEGMENTS: usize = 16;
-pub const MAX_ELF_LOAD_PAGES: usize = 64;
+/// Total load-segment pages per image. Raised 64 → 96 → 128 → 192 as the
+/// bundled init payload (which embeds the diagnostic child images, the SDK
+/// sample variants, login/userctl/shell, and since Milestone 6b the twelve
+/// command utilities) kept growing (87, then 99, then ~151 pages at step 8); per-root
+/// mapping capacity is 256, so a max-size image plus its stack and anonymous
+/// regions is the tight bound to watch as more payloads are embedded.
+pub const MAX_ELF_LOAD_PAGES: usize = 192;
 pub const PAGE_SIZE: u64 = 4096;
 
 const ET_EXEC: u16 = 2;
@@ -1045,7 +1051,7 @@ mod tests {
             Elf64Image::parse(&valid_elf(), 47),
             Err(ElfError::InvalidAddressWidth)
         );
-        assert_eq!(MAX_ELF_LOAD_PAGES, 64);
+        assert_eq!(MAX_ELF_LOAD_PAGES, 192);
         let mut bytes = valid_elf();
         set_load_segment(
             &mut bytes,
@@ -1054,7 +1060,7 @@ mod tests {
             0x2000,
             0x4000_1000,
             128,
-            65 * 4096,
+            193 * 4096,
             0x1000,
         );
         assert_eq!(Elf64Image::parse(&bytes, 48), Err(ElfError::ImageTooLarge));

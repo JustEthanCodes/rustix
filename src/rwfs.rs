@@ -25,6 +25,10 @@ pub const RWFS_METADATA_A_LBA: u64 = 2;
 pub const RWFS_METADATA_B_LBA: u64 = RWFS_METADATA_A_LBA + RWFS_METADATA_BANK_SECTORS;
 pub const RWFS_DATA_START_LBA: u64 = RWFS_METADATA_B_LBA + RWFS_METADATA_BANK_SECTORS;
 pub const RWFS_METADATA_MAX_BYTES: usize = RWFS_METADATA_BANK_SECTORS as usize * RWFS_SECTOR_SIZE;
+/// Exact encoded snapshot size: header plus one record per inode. Commit
+/// paths buffer only this much (5152 B), not the whole 32 KiB bank.
+const ENCODED_METADATA_MAX_BYTES: usize =
+    FS_METADATA_HEADER_BYTES + RWFS_MAX_INODES * FS_INODE_RECORD_BYTES;
 
 const ROOT_MAGIC: &[u8; 8] = b"RUSTIXW1";
 const ROOT_VERSION: u16 = 1;
@@ -483,6 +487,29 @@ fn mount_checkpoint_validated<
     })
 }
 
+/// Read only the two root records and select the active checkpoint
+/// (no metadata-bank load). Used for the commit-time stale check.
+fn read_active_checkpoint<D: crate::block::WritableBlockDevice>(
+    device: &mut D,
+) -> Result<CheckpointMount, CheckpointError> {
+    if device.geometry().block_size() != RWFS_SECTOR_SIZE as u32 {
+        return Err(CheckpointError::InvalidGeometry);
+    }
+    let mut root_a_sector = [0u8; RWFS_SECTOR_SIZE];
+    let mut root_b_sector = [0u8; RWFS_SECTOR_SIZE];
+    read_blocks_checked(device, RWFS_ROOT_A_LBA, &mut root_a_sector)
+        .map_err(CheckpointError::BlockIo)?;
+    read_blocks_checked(device, RWFS_ROOT_B_LBA, &mut root_b_sector)
+        .map_err(CheckpointError::BlockIo)?;
+    let root_a = decode_root_record(0, &root_a_sector, device.geometry().block_count());
+    let root_b = decode_root_record(1, &root_b_sector, device.geometry().block_count());
+    let selection = select_recovery_root(root_a, root_b)?;
+    Ok(CheckpointMount {
+        active: selection.active,
+        writable: selection.writable && !device.is_write_protected() && device.supports_flush(),
+    })
+}
+
 /// Atomically publish a metadata snapshot using the inactive root slot.
 /// On any I/O error, callers must remount before attempting another write.
 pub fn commit_checkpoint<D: crate::block::WritableBlockDevice>(
@@ -522,8 +549,13 @@ pub fn commit_checkpoint<D: crate::block::WritableBlockDevice>(
     {
         return Err(CheckpointError::NoSpace);
     }
-    let mut current_metadata = [0u8; RWFS_METADATA_MAX_BYTES];
-    let latest = mount_checkpoint(device, &mut current_metadata)?;
+    // Lean stale check: compare only the selected root record (CRC-checked
+    // by decode), not a full metadata remount. The previous full validation
+    // allocated a second 32 KiB bank buffer per commit, which made the
+    // commit stack frame exceed the 96 KiB syscall-entry stack in QEMU.
+    // Bank corruption is still caught at next mount; a corrupt newest bank
+    // with a valid root record simply gets overwritten by this commit.
+    let latest = read_active_checkpoint(device)?;
     if latest.active != current.active || !latest.writable {
         return Err(CheckpointError::StaleCheckpoint);
     }
@@ -582,7 +614,7 @@ pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, Che
     }
 
     let metadata = RwfsMetadata::empty(geometry.block_count());
-    let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+    let mut encoded = [0; ENCODED_METADATA_MAX_BYTES];
     let metadata_len = encode_fs_metadata(&metadata, &mut encoded)?;
     let mut sector = [0; RWFS_SECTOR_SIZE];
     let sectors = metadata_len.div_ceil(RWFS_SECTOR_SIZE);
@@ -675,6 +707,14 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         self.device
     }
 
+    /// Flush the underlying device without a checkpoint commit. Commits
+    /// already flush internally; this exists for the platform power path
+    /// (`FlushBeforePower`), which must make every completed write durable
+    /// before a shutdown/reboot transition.
+    pub fn flush_device(&mut self) -> Result<(), crate::block::BlockIoError> {
+        self.device.flush()
+    }
+
     pub fn lookup(
         &self,
         directory: RwfsNode,
@@ -764,7 +804,8 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         if name.is_empty() || name == "." || name == ".." {
             return Err(CheckpointError::InvalidName);
         }
-        validate_component(name)?;
+        // Full component validation (length/NUL) happens in `prepare_child`
+        // on every create path that consumes this name.
         let parent = if parent_path.is_empty() {
             // No slash (relative to cwd) or a leading slash (`/name`).
             if path.starts_with('/') {
@@ -882,6 +923,26 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         }
         let mut candidate = self.metadata;
         candidate.inodes[node.0].mode = mode.bits();
+        self.commit_candidate(candidate, None)
+    }
+
+    /// Change an inode's owner/group. Root callers only (kernel account
+    /// provisioning/management); the root inode itself cannot change hands.
+    pub fn set_owner(
+        &mut self,
+        node: RwfsNode,
+        credentials: Credentials,
+        owner_uid: u32,
+        owner_gid: u32,
+    ) -> Result<(), CheckpointError> {
+        self.ensure_writable()?;
+        self.inode(node)?;
+        if credentials.uid != 0 || node.0 == 0 {
+            return Err(CheckpointError::PermissionDenied);
+        }
+        let mut candidate = self.metadata;
+        candidate.inodes[node.0].owner_uid = owner_uid;
+        candidate.inodes[node.0].owner_gid = owner_gid;
         self.commit_candidate(candidate, None)
     }
 
@@ -1158,7 +1219,7 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         candidate: RwfsMetadata,
         file_data: Option<(usize, &[u8])>,
     ) -> Result<(), CheckpointError> {
-        let mut encoded = [0; RWFS_METADATA_MAX_BYTES];
+        let mut encoded = [0; ENCODED_METADATA_MAX_BYTES];
         let metadata_len = encode_fs_metadata(&candidate, &mut encoded)?;
         if let Some((node, contents)) = file_data {
             let inode = candidate.inodes[node];
@@ -1245,7 +1306,7 @@ fn map_permission_error(error: PermissionError) -> CheckpointError {
 
 fn encode_fs_metadata(
     metadata: &RwfsMetadata,
-    output: &mut [u8; RWFS_METADATA_MAX_BYTES],
+    output: &mut [u8],
 ) -> Result<usize, CheckpointError> {
     validate_fs_metadata(metadata, true)?;
     let length = FS_METADATA_HEADER_BYTES
@@ -1463,11 +1524,8 @@ fn validate_fs_metadata(
 }
 
 fn validate_component(name: &str) -> Result<(), CheckpointError> {
-    validate_component_bytes(name.as_bytes())?;
-    if name.is_empty() || name.len() > 32 {
-        return Err(CheckpointError::InvalidName);
-    }
-    Ok(())
+    // `validate_component_bytes` already checks empty/length/`.`/`..`/slash/NUL.
+    validate_component_bytes(name.as_bytes())
 }
 
 fn validate_component_bytes(bytes: &[u8]) -> Result<(), CheckpointError> {

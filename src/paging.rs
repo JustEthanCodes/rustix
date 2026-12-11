@@ -1620,9 +1620,12 @@ pub fn validate_mapping_range(
 }
 
 /// Maximum number of physical pages held by a candidate hierarchy.
-pub const MAX_CANDIDATE_PAGE_TABLE_PAGES: usize = 32;
+/// Raised 32 → 64: the Limine clone (~24 tables) plus pre-created thread
+/// stack windows and heap-growth tables exhausted 32 in the OVMF login
+/// build (`TableCapacity` mapping the init task's entry stack).
+pub const MAX_CANDIDATE_PAGE_TABLE_PAGES: usize = 64;
 /// Maximum number of allocator-owned leaf frames tracked by a candidate hierarchy.
-pub const MAX_CANDIDATE_MAPPINGS: usize = 256;
+pub const MAX_CANDIDATE_MAPPINGS: usize = 512;
 
 const PTE_ADDRESS_FIELD_MASK: u64 = 0x000f_ffff_ffff_f000;
 const PTE_PAGE_SIZE: u64 = 1 << 7;
@@ -1862,11 +1865,22 @@ impl ProcessAddressSpaceHandle {
 }
 
 /// Maximum number of simultaneously retained process roots in the root manager.
-pub const MAX_PROCESS_ADDRESS_SPACES: usize = 4;
+/// Task slots remain four (`MAX_PROCESSES`); roots need headroom beyond the
+/// task count for two transient retentions observed in QEMU: an exec
+/// prepares its replacement root before destroying the old one, and an
+/// orphaned child's root is retained until the runtime drains. At cap 4 a
+/// shell-spawned `sudo` exec failed root creation with init + shell + sudo
+/// child + retained orphan already occupying every slot; 6 covers four
+/// tasks + one orphan + one exec transient.
+pub const MAX_PROCESS_ADDRESS_SPACES: usize = 6;
 /// Maximum private intermediate tables retained by one process root.
 pub const MAX_PROCESS_PRIVATE_TABLES: usize = MAX_CANDIDATE_PAGE_TABLE_PAGES - 1;
 /// Maximum allocator-owned user mappings retained by one process root.
-pub const MAX_PROCESS_MAPPINGS: usize = 64;
+/// Sized so a large bundled payload image (~151 load pages for init today,
+/// which embeds every diagnostic/SDK/login/shell/utility payload) plus its
+/// stack and several anonymous regions fits with headroom; embedding growth
+/// pushed init past each previous cap (64, then 128) in QEMU.
+pub const MAX_PROCESS_MAPPINGS: usize = 256;
 /// Copy helpers are bounded to one page of kernel scratch storage per call.
 pub const MAX_PROCESS_USER_COPY_BYTES: usize = PAGE_SIZE as usize;
 
@@ -4937,7 +4951,10 @@ mod tests {
     #[test]
     fn process_mapping_and_table_metadata_exhaustion_return_ownership_unchanged() {
         let config = four_level_walk_config();
-        let mut allocator = candidate_allocator(160);
+        // 512 frames: the mapping-capacity phase needs MAX_PROCESS_MAPPINGS
+        // (256) leaf frames plus clone/table overhead on top of the kernel
+        // hierarchy clone held across all phases.
+        let mut allocator = candidate_allocator(512);
         let initial_free_frames = allocator.free_frames();
         let mut kernel_memory = CandidateTestMemory::new();
         let mut kernel =
@@ -5024,7 +5041,7 @@ mod tests {
         let mut roots =
             ProcessAddressSpaceRoots::new(&shared, &mut process_memory, config).unwrap();
         let process = roots.create(&mut allocator).unwrap();
-        for index in 0..15u64 {
+        for index in 0..31u64 {
             let frame = allocator.allocate().unwrap();
             let address = 0x4000_0000 + index * (1u64 << 30);
             let (mapping, attributes) = candidate_mapping(
@@ -5044,7 +5061,7 @@ mod tests {
         let frame = allocator.allocate().unwrap();
         let (mapping, attributes) = candidate_mapping(
             &frame,
-            0x4000_0000 + 15 * (1u64 << 30),
+            0x4000_0000 + 31 * (1u64 << 30),
             PagePermissions {
                 writable: true,
                 executable: false,

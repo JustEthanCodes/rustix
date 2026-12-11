@@ -12,12 +12,71 @@ pub const MAX_PROCESS_DESCRIPTORS: usize = 8;
 pub struct ProcessId(u64);
 
 impl ProcessId {
-    pub const fn get(self) -> u64 {
+    pub const fn as_u64(self) -> u64 {
         self.0
+    }
+
+    /// Rebuild an ID from a raw syscall argument. Zero is the kernel
+    /// supervisor and never resolves to a user process record.
+    pub const fn from_raw(value: u64) -> Self {
+        Self(value)
     }
 }
 
 pub const KERNEL_PROCESS_ID: ProcessId = ProcessId(0);
+
+/// The whole v1 signal set accepted by `kill`. Every signal defaults to
+/// terminating the target; there are no handlers or masks yet. Mirrors
+/// the userspace `Signal` in `rustix-user` across the ABI boundary; the
+/// syscall decoder is the authority for which raw values arrive here.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Signal {
+    Interrupt = 2,
+    Kill = 9,
+    Terminate = 15,
+}
+
+impl Signal {
+    pub fn from_raw(value: u32) -> Option<Self> {
+        match value {
+            2 => Some(Self::Interrupt),
+            9 => Some(Self::Kill),
+            15 => Some(Self::Terminate),
+            _ => None,
+        }
+    }
+
+    pub const fn number(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Authorization for `kill`: root may signal anyone; anyone else may
+/// signal only a process running under their own uid.
+pub fn can_signal(
+    caller: crate::permissions::Credentials,
+    target: crate::permissions::Credentials,
+) -> bool {
+    caller.uid == 0 || caller.uid == target.uid
+}
+
+/// Join `dir` and `name` with a single `/` into `buffer`, returning the
+/// joined length. Pure byte arithmetic (host-testable); the caller owns
+/// the search policy (which directories, what counts as a match).
+pub fn join_path_into(dir: &[u8], name: &[u8], buffer: &mut [u8]) -> Option<usize> {
+    let slash = usize::from(!dir.is_empty() && dir[dir.len() - 1] != b'/');
+    let needed = dir.len() + slash + name.len();
+    if needed > buffer.len() {
+        return None;
+    }
+    buffer[..dir.len()].copy_from_slice(dir);
+    if slash == 1 {
+        buffer[dir.len()] = b'/';
+    }
+    buffer[dir.len() + slash..needed].copy_from_slice(name);
+    Some(needed)
+}
 
 pub const MAX_USER_REGIONS: usize = 32;
 pub const USER_ANONYMOUS_MAP_START: u64 = 0x0000_4000_0000_0000;
@@ -528,8 +587,9 @@ where
 /// zero-filled initial user stack. All limits are explicit and failures return
 /// any root or frame whose ownership could not be reclaimed. The initial
 /// stack carries an empty argv/environment layout (argc = envc = 0).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_user_program<M, U, F>(
+pub(crate) fn prepare_user_program<M, U, F>(
     roots: &mut crate::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
     allocator: &mut crate::frame::FrameAllocator,
     user_memory: &mut U,
@@ -888,6 +948,8 @@ pub enum ProcessTableError {
     InvalidFileMode,
     FileOffsetOverflow,
     InvalidCwdPath,
+    InvalidSignal,
+    PipeTableFull,
 }
 
 /// Storage backend an open file description refers to. Node IDs are opaque
@@ -897,6 +959,42 @@ pub enum ProcessTableError {
 pub enum FileBackend {
     Rwfs,
     RamFs,
+    /// Read end of a kernel pipe; `node` is the pipe slot index.
+    PipeRead,
+    /// Write end of a kernel pipe; `node` is the pipe slot index.
+    PipeWrite,
+}
+
+/// Maximum simultaneously live kernel pipes across all processes.
+pub const MAX_PIPES: usize = 4;
+/// Byte capacity of one pipe ring buffer. Nonblocking semantics (matching
+/// the serial terminal descriptors): reads return currently buffered bytes
+/// (`0` when empty, whether or not writers remain — EOF is not
+/// distinguishable in v1) and writes accept what fits (`0` when full).
+pub const PIPE_CAPACITY: usize = 4096;
+
+const _: () = assert!(PIPE_CAPACITY.is_power_of_two());
+
+/// One bounded kernel pipe: a byte ring plus live-description counts per
+/// end. A slot is freed when both counts reach zero (every write/read
+/// description closed, duplicated, inherited, or process-exited).
+#[derive(Clone, Copy)]
+struct PipeState {
+    buffer: [u8; PIPE_CAPACITY],
+    read_pos: usize,
+    len: usize,
+    read_refs: usize,
+    write_refs: usize,
+}
+
+impl PipeState {
+    const EMPTY: Self = Self {
+        buffer: [0; PIPE_CAPACITY],
+        read_pos: 0,
+        len: 0,
+        read_refs: 0,
+        write_refs: 0,
+    };
 }
 
 /// Snapshot of one open file description: the shared state behind every
@@ -935,8 +1033,8 @@ enum ProcessDescriptor {
 
 /// Normalized absolute current-directory path owned by one process record.
 /// Stored as bytes (not a backend node ID) so resolution stays
-/// backend-neutral; the future dispatcher resolves it against the default
-/// root filesystem at each relative-path syscall.
+/// backend-neutral; dispatchers resolve it against the default root
+/// filesystem at each relative-path syscall.
 #[derive(Clone, Copy)]
 struct ProcessCwd {
     path: [u8; MAX_PROCESS_CWD_BYTES + 1],
@@ -961,16 +1059,23 @@ impl ProcessCwd {
 
     /// Accept only an already-normalized absolute path: leading `/`, no NUL,
     /// no empty/`.`/`..` components, and no trailing slash except for `/`.
-    /// A future `chdir` dispatcher normalizes user input before calling this.
+    /// The `chdir` dispatcher normalizes user input before calling this.
     fn set(&mut self, path: &[u8]) -> Result<(), ProcessTableError> {
         validate_cwd_path(path)?;
+        self.set_normalized(path);
+        Ok(())
+    }
+
+    /// Store a path whose normalization `normalize_cwd` has already
+    /// post-validated, skipping the identical re-validation `set` runs.
+    fn set_normalized(&mut self, path: &[u8]) {
+        debug_assert!(validate_cwd_path(path).is_ok());
         let mut next = ProcessCwd {
             path: [0; MAX_PROCESS_CWD_BYTES + 1],
             len: path.len(),
         };
         next.path[..path.len()].copy_from_slice(path);
         *self = next;
-        Ok(())
     }
 }
 
@@ -1038,24 +1143,40 @@ pub fn normalize_cwd(
     Ok((out, out_len))
 }
 
-fn validate_cwd_path(path: &[u8]) -> Result<(), ProcessTableError> {
-    if path.is_empty() || path.len() > MAX_PROCESS_CWD_BYTES || path[0] != b'/' {
-        return Err(ProcessTableError::InvalidCwdPath);
+/// Shared rule for normalized absolute paths: non-empty, at most
+/// `max_len` bytes, leading `/`, no trailing slash except for `/`, and no
+/// empty/`.`/`..`/NUL components. Used for process cwds and account homes.
+pub(crate) fn validate_absolute_normalized_path(path: &[u8], max_len: usize) -> bool {
+    if path.is_empty() || path.len() > max_len || path[0] != b'/' {
+        return false;
     }
     if path == b"/" {
-        return Ok(());
+        return true;
     }
     if path.len() > 1 && path[path.len() - 1] == b'/' {
-        return Err(ProcessTableError::InvalidCwdPath);
+        return false;
     }
     for component in path[1..].split(|byte| *byte == b'/') {
         if component.is_empty() || component == b"." || component == b".." || component.contains(&0)
         {
-            return Err(ProcessTableError::InvalidCwdPath);
+            return false;
         }
     }
-    Ok(())
+    true
 }
+
+fn validate_cwd_path(path: &[u8]) -> Result<(), ProcessTableError> {
+    if validate_absolute_normalized_path(path, MAX_PROCESS_CWD_BYTES) {
+        Ok(())
+    } else {
+        Err(ProcessTableError::InvalidCwdPath)
+    }
+}
+
+/// Root credentials assigned to the kernel-created initial process until
+/// login/`sudo` dispatch reassigns a verified identity. Re-export of the
+/// single definition in `permissions`.
+pub use crate::permissions::ROOT_CREDENTIALS;
 
 #[derive(Clone, Copy)]
 struct ProcessRecord {
@@ -1064,6 +1185,11 @@ struct ProcessRecord {
     state: ProcessState,
     descriptors: [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS],
     cwd: ProcessCwd,
+    credentials: crate::permissions::Credentials,
+    /// Pending-signal bitmask (bit `s` = signal `s` awaiting delivery at
+    /// the process's next syscall boundary). All v1 signals default to
+    /// termination; there are no handlers or masks yet.
+    pending_signals: u32,
 }
 
 fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS] {
@@ -1083,13 +1209,15 @@ fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESC
 /// If a parent exits first, its children are reparented to the kernel supervisor
 /// so their exit records remain reapable. This table owns per-process
 /// descriptors (console streams and shared open file descriptions), each
-/// process's current directory, and descriptor reference counts; storage
+/// process's current directory and credentials, and descriptor reference
+/// counts; storage
 /// contents and address spaces live elsewhere. Callers opening files must
 /// have already resolved and validated the backend node — this layer tracks
 /// identity, mode, and offset only.
 pub struct ProcessTable {
     records: [Option<ProcessRecord>; MAX_PROCESSES],
     descriptions: [Option<OpenDescriptionRecord>; MAX_OPEN_FILE_DESCRIPTIONS],
+    pipes: [Option<PipeState>; MAX_PIPES],
     next_pid: Option<u64>,
 }
 
@@ -1098,6 +1226,7 @@ impl ProcessTable {
         Self {
             records: [None; MAX_PROCESSES],
             descriptions: [None; MAX_OPEN_FILE_DESCRIPTIONS],
+            pipes: [None; MAX_PIPES],
             next_pid: Some(1),
         }
     }
@@ -1116,6 +1245,7 @@ impl ProcessTable {
             KERNEL_PROCESS_ID,
             initial_console_descriptors(),
             ProcessCwd::new(),
+            ROOT_CREDENTIALS,
         )
     }
 
@@ -1127,7 +1257,12 @@ impl ProcessTable {
         if parent_record.state != ProcessState::Running {
             return Err(ProcessTableError::ParentExited);
         }
-        self.insert(parent, parent_record.descriptors, parent_record.cwd)
+        self.insert(
+            parent,
+            parent_record.descriptors,
+            parent_record.cwd,
+            parent_record.credentials,
+        )
     }
 
     /// Record an exit status without reclaiming the process identity.
@@ -1184,7 +1319,7 @@ impl ProcessTable {
         let mut running: Option<ProcessId> = None;
         let mut exited: Option<(ProcessId, i32)> = None;
         for record in self.records.iter().flatten().filter(|record| {
-            record.parent == parent && (child_pid == 0 || record.pid.get() == child_pid)
+            record.parent == parent && (child_pid == 0 || record.pid.as_u64() == child_pid)
         }) {
             found_child = true;
             match record.state {
@@ -1219,7 +1354,7 @@ impl ProcessTable {
         parent: ProcessId,
         child_pid: ProcessId,
     ) -> Result<WaitResult, ProcessTableError> {
-        let result = self.peek_wait(parent, child_pid.get())?;
+        let result = self.peek_wait(parent, child_pid.as_u64())?;
         let WaitResult::Exited { pid, status } = result else {
             return Err(ProcessTableError::ChildStillRunning);
         };
@@ -1344,6 +1479,144 @@ impl ProcessTable {
         Ok(fd_slot as u64)
     }
 
+    /// Create a kernel pipe as two new descriptors in the lowest free
+    /// slots at or above 3: returns `(read_fd, write_fd)`. All capacity
+    /// checks (pipe slots, descriptor slots, description slots) happen
+    /// before any mutation, so failure leaks nothing.
+    pub fn create_pipe(&mut self, pid: ProcessId) -> Result<(u64, u64), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let pipe_slot = self
+            .pipes
+            .iter()
+            .position(Option::is_none)
+            .ok_or(ProcessTableError::PipeTableFull)?;
+        let mut fd_slots = [usize::MAX; 2];
+        let mut desc_slots = [usize::MAX; 2];
+        {
+            let record = self.records[index].as_ref().expect("located record");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            let mut found = 0usize;
+            for (slot, descriptor) in record.descriptors.iter().enumerate().skip(3) {
+                if descriptor.is_none() {
+                    fd_slots[found] = slot;
+                    found += 1;
+                    if found == 2 {
+                        break;
+                    }
+                }
+            }
+            if found < 2 {
+                return Err(ProcessTableError::DescriptorTableFull);
+            }
+        }
+        {
+            let mut found = 0usize;
+            for (slot, description) in self.descriptions.iter().enumerate() {
+                if description.is_none() {
+                    desc_slots[found] = slot;
+                    found += 1;
+                    if found == 2 {
+                        break;
+                    }
+                }
+            }
+            if found < 2 {
+                return Err(ProcessTableError::DescriptorTableFull);
+            }
+        }
+        self.pipes[pipe_slot] = Some(PipeState {
+            read_refs: 1,
+            write_refs: 1,
+            ..PipeState::EMPTY
+        });
+        let node = pipe_slot as u64;
+        self.descriptions[desc_slots[0]] = Some(OpenDescriptionRecord {
+            description: OpenFileDescription {
+                backend: FileBackend::PipeRead,
+                node,
+                offset: 0,
+                readable: true,
+                writable: false,
+            },
+            references: 1,
+        });
+        self.descriptions[desc_slots[1]] = Some(OpenDescriptionRecord {
+            description: OpenFileDescription {
+                backend: FileBackend::PipeWrite,
+                node,
+                offset: 0,
+                readable: false,
+                writable: true,
+            },
+            references: 1,
+        });
+        let record = self.records[index].as_mut().expect("located record");
+        record.descriptors[fd_slots[0]] = Some(ProcessDescriptor::File(desc_slots[0]));
+        record.descriptors[fd_slots[1]] = Some(ProcessDescriptor::File(desc_slots[1]));
+        Ok((fd_slots[0] as u64, fd_slots[1] as u64))
+    }
+
+    /// Read up to `buffer.len()` bytes from a pipe read end without
+    /// blocking: returns the buffered count, `0` when empty. Wrong-end or
+    /// non-pipe descriptors are `BadFileDescriptor` at this layer.
+    pub fn pipe_read(
+        &mut self,
+        pid: ProcessId,
+        descriptor: u64,
+        buffer: &mut [u8],
+    ) -> Result<usize, ProcessTableError> {
+        let description = self
+            .file_description(pid, descriptor)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        if description.backend != FileBackend::PipeRead {
+            return Err(ProcessTableError::BadFileDescriptor);
+        }
+        let pipe = self
+            .pipes
+            .get_mut(description.node as usize)
+            .and_then(Option::as_mut)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        let count = buffer.len().min(pipe.len);
+        for (slot, out) in buffer.iter_mut().take(count).enumerate() {
+            *out = pipe.buffer[(pipe.read_pos + slot) & (PIPE_CAPACITY - 1)];
+        }
+        pipe.read_pos = (pipe.read_pos + count) & (PIPE_CAPACITY - 1);
+        pipe.len -= count;
+        Ok(count)
+    }
+
+    /// Write as much of `bytes` as fits in a pipe write end without
+    /// blocking: returns the accepted count, `0` when full. Wrong-end or
+    /// non-pipe descriptors are `BadFileDescriptor` at this layer.
+    pub fn pipe_write(
+        &mut self,
+        pid: ProcessId,
+        descriptor: u64,
+        bytes: &[u8],
+    ) -> Result<usize, ProcessTableError> {
+        let description = self
+            .file_description(pid, descriptor)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        if description.backend != FileBackend::PipeWrite {
+            return Err(ProcessTableError::BadFileDescriptor);
+        }
+        let pipe = self
+            .pipes
+            .get_mut(description.node as usize)
+            .and_then(Option::as_mut)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        let count = bytes.len().min(PIPE_CAPACITY - pipe.len);
+        for (slot, byte) in bytes.iter().take(count).enumerate() {
+            pipe.buffer[(pipe.read_pos + pipe.len + slot) & (PIPE_CAPACITY - 1)] = *byte;
+        }
+        pipe.len += count;
+        Ok(count)
+    }
+
     /// Advance the shared offset behind a file descriptor by `bytes` after a
     /// successful partial read/write, returning the new offset. Overflow
     /// fails without mutating the offset.
@@ -1371,6 +1644,30 @@ impl ProcessTable {
             .ok_or(ProcessTableError::FileOffsetOverflow)?;
         record.description.offset = next;
         Ok(next)
+    }
+
+    /// Set the shared offset behind a file descriptor to an absolute
+    /// position (the `seek` syscall computes whence-relative targets and
+    /// passes the result here). Returns the new offset.
+    pub fn set_file_offset(
+        &mut self,
+        pid: ProcessId,
+        descriptor: u64,
+        offset: u64,
+    ) -> Result<u64, ProcessTableError> {
+        let ProcessDescriptor::File(index) = self
+            .descriptor_entry(pid, descriptor)
+            .ok_or(ProcessTableError::BadFileDescriptor)?
+        else {
+            return Err(ProcessTableError::BadFileDescriptor);
+        };
+        let record = self
+            .descriptions
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or(ProcessTableError::BadFileDescriptor)?;
+        record.description.offset = offset;
+        Ok(offset)
     }
 
     /// Close one descriptor, dropping one reference to its stream or shared
@@ -1458,10 +1755,90 @@ impl ProcessTable {
         record.cwd.set(path)
     }
 
+    /// Replace the process's cwd with `normalize_cwd` output, skipping the
+    /// re-validation `set_cwd` runs (the normalizer already post-validates).
+    pub fn set_cwd_normalized(
+        &mut self,
+        pid: ProcessId,
+        path: &[u8],
+    ) -> Result<(), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let record = self.records[index].as_mut().expect("located record");
+        if record.state != ProcessState::Running {
+            return Err(ProcessTableError::AlreadyExited);
+        }
+        record.cwd.set_normalized(path);
+        Ok(())
+    }
+
     fn record_index(&self, pid: ProcessId) -> Option<usize> {
         self.records
             .iter()
             .position(|record| record.is_some_and(|record| record.pid == pid))
+    }
+
+    /// Credentials under which the process's filesystem operations run.
+    /// Retained for exited (zombie) records until reaped, like the PID
+    /// identity itself; `None` only for unknown/reaped PIDs.
+    pub fn credentials(&self, pid: ProcessId) -> Option<crate::permissions::Credentials> {
+        self.record(pid).map(|record| record.credentials)
+    }
+
+    /// Queue a signal for delivery at the target's next syscall boundary.
+    /// The caller (kernel dispatch) owns authorization (`can_signal`); this
+    /// layer only tracks the pending bit.
+    /// Exited targets reject with `AlreadyExited` so dispatch can report
+    /// them like missing processes.
+    pub fn send_signal(&mut self, pid: ProcessId, signal: Signal) -> Result<(), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let record = self.records[index].as_mut().expect("located record");
+        if record.state != ProcessState::Running {
+            return Err(ProcessTableError::AlreadyExited);
+        }
+        record.pending_signals |= 1u32 << signal.number();
+        Ok(())
+    }
+
+    /// Take the lowest-numbered pending signal for `pid`, clearing its
+    /// bit. `None` when nothing is pending (or the process is unknown or
+    /// no longer running). Delivery itself is dispatch's job.
+    pub fn take_pending_signal(&mut self, pid: ProcessId) -> Option<u32> {
+        let record = self
+            .records
+            .iter_mut()
+            .flatten()
+            .find(|record| record.pid == pid)?;
+        if record.state != ProcessState::Running || record.pending_signals == 0 {
+            return None;
+        }
+        let signal = record.pending_signals.trailing_zeros();
+        record.pending_signals &= !(1u32 << signal);
+        Some(signal)
+    }
+
+    /// Replace a running process's credentials. Kernel-dispatch use only
+    /// (login `verify_credentials`/`sudo_exec` establishment): there is deliberately
+    /// no syscall that lets a process change its own identity. Spawn copies
+    /// the parent's credentials; `exec` keeps the same record, so identity
+    /// survives image replacement unchanged.
+    pub fn set_credentials(
+        &mut self,
+        pid: ProcessId,
+        credentials: crate::permissions::Credentials,
+    ) -> Result<(), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        let record = self.records[index].as_mut().expect("located record");
+        if record.state != ProcessState::Running {
+            return Err(ProcessTableError::AlreadyExited);
+        }
+        record.credentials = credentials;
+        Ok(())
     }
 
     fn insert(
@@ -1469,6 +1846,7 @@ impl ProcessTable {
         parent: ProcessId,
         descriptors: [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS],
         cwd: ProcessCwd,
+        credentials: crate::permissions::Credentials,
     ) -> Result<ProcessId, ProcessTableError> {
         let slot = self
             .records
@@ -1491,6 +1869,8 @@ impl ProcessTable {
             state: ProcessState::Running,
             descriptors,
             cwd,
+            credentials,
+            pending_signals: 0,
         });
         Ok(pid)
     }
@@ -1515,10 +1895,34 @@ impl ProcessTable {
         };
         slot.references = slot.references.saturating_sub(1);
         if slot.references == 0 {
+            let finished = slot.description;
             *self
                 .descriptions
                 .get_mut(description)
                 .expect("checked slot") = None;
+            // A pipe end stays live while any description for it exists
+            // (dup/spawn share the description and its reference count);
+            // when the last description for both ends is gone the pipe
+            // slot is freed for reuse.
+            let pipe_slot = match finished.backend {
+                FileBackend::PipeRead | FileBackend::PipeWrite => Some(finished.node as usize),
+                _ => None,
+            };
+            if let Some(pipe_slot) = pipe_slot {
+                let free_pipe = {
+                    let Some(pipe) = self.pipes.get_mut(pipe_slot).and_then(Option::as_mut) else {
+                        return;
+                    };
+                    match finished.backend {
+                        FileBackend::PipeRead => pipe.read_refs = pipe.read_refs.saturating_sub(1),
+                        _ => pipe.write_refs = pipe.write_refs.saturating_sub(1),
+                    }
+                    pipe.read_refs == 0 && pipe.write_refs == 0
+                };
+                if free_pipe && let Some(slot) = self.pipes.get_mut(pipe_slot) {
+                    *slot = None;
+                }
+            }
         }
     }
 
@@ -1539,9 +1943,10 @@ impl Default for ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::{
-        FileBackend, OpenFileDescription, ProcessId, ProcessState, ProcessTable, ProcessTableError,
-        UserRegionError, UserRegionKind, UserRegionTable, WaitResult, KERNEL_PROCESS_ID,
-        MAX_PROCESSES, MAX_PROCESS_CWD_BYTES, MAX_PROCESS_DESCRIPTORS, USER_ANONYMOUS_MAP_START,
+        can_signal, join_path_into, FileBackend, OpenFileDescription, ProcessId, ProcessState,
+        ProcessTable, ProcessTableError, Signal, UserRegionError, UserRegionKind, UserRegionTable,
+        WaitResult, KERNEL_PROCESS_ID, MAX_PROCESSES, MAX_PROCESS_CWD_BYTES,
+        MAX_PROCESS_DESCRIPTORS, USER_ANONYMOUS_MAP_START,
     };
 
     #[test]
@@ -1551,13 +1956,13 @@ mod tests {
         let child = processes.spawn(init).unwrap();
 
         assert_eq!(
-            processes.try_wait(init, child.get()),
+            processes.try_wait(init, child.as_u64()),
             Ok(WaitResult::Running { pid: child })
         );
         processes.exit(child, -17).unwrap();
         assert_eq!(processes.state(child), Some(ProcessState::Exited(-17)));
         assert_eq!(
-            processes.try_wait(init, child.get()),
+            processes.try_wait(init, child.as_u64()),
             Ok(WaitResult::Exited {
                 pid: child,
                 status: -17,
@@ -1565,7 +1970,7 @@ mod tests {
         );
         assert_eq!(processes.state(child), None);
         assert_eq!(
-            processes.try_wait(init, child.get()),
+            processes.try_wait(init, child.as_u64()),
             Err(ProcessTableError::NoChild)
         );
     }
@@ -1578,7 +1983,7 @@ mod tests {
         processes.exit(child, 41).unwrap();
 
         assert_eq!(
-            processes.peek_wait(parent, child.get()),
+            processes.peek_wait(parent, child.as_u64()),
             Ok(WaitResult::Exited {
                 pid: child,
                 status: 41,
@@ -1649,7 +2054,7 @@ mod tests {
         );
         processes.exit(child, 7).unwrap();
         assert_eq!(
-            processes.try_wait(KERNEL_PROCESS_ID, child.get()),
+            processes.try_wait(KERNEL_PROCESS_ID, child.as_u64()),
             Ok(WaitResult::Exited {
                 pid: child,
                 status: 7,
@@ -1755,6 +2160,135 @@ mod tests {
         assert_eq!(
             processes.close_descriptor(process, u64::MAX),
             Err(ProcessTableError::BadFileDescriptor)
+        );
+    }
+
+    #[test]
+    fn pipe_round_trips_bytes_wraps_and_frees_its_slot() {
+        let mut processes = ProcessTable::new();
+        let process = processes.create_initial().unwrap();
+        let (read_fd, write_fd) = processes.create_pipe(process).unwrap();
+        assert_eq!((read_fd, write_fd), (3, 4));
+
+        // Empty read is a nonblocking 0; wrong ends are rejected.
+        let mut out = [0u8; 16];
+        assert_eq!(processes.pipe_read(process, read_fd, &mut out), Ok(0));
+        assert_eq!(
+            processes.pipe_read(process, write_fd, &mut out),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+        assert_eq!(
+            processes.pipe_write(process, read_fd, b"x"),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+
+        // Fill nearly the whole ring, drain part, then write across the
+        // wrap boundary and verify every byte comes back in order.
+        let chunk_a = [b'a'; 4000];
+        assert_eq!(processes.pipe_write(process, write_fd, &chunk_a), Ok(4000));
+        let mut drain = [0u8; 3000];
+        assert_eq!(processes.pipe_read(process, read_fd, &mut drain), Ok(3000));
+        assert!(drain.iter().all(|byte| *byte == b'a'));
+        let chunk_b = [b'b'; 3000];
+        assert_eq!(processes.pipe_write(process, write_fd, &chunk_b), Ok(3000));
+        // 1000 a's + 3000 b's buffered; 96 bytes of ring space remain.
+        let chunk_c = [b'c'; 96];
+        assert_eq!(processes.pipe_write(process, write_fd, &chunk_c), Ok(96));
+        // Ring full: a nonblocking write accepts nothing.
+        assert_eq!(processes.pipe_write(process, write_fd, b"z"), Ok(0));
+        let mut rest = [0u8; 4096];
+        assert_eq!(processes.pipe_read(process, read_fd, &mut rest), Ok(4096));
+        assert!(rest[..1000].iter().all(|byte| *byte == b'a'));
+        assert!(rest[1000..4000].iter().all(|byte| *byte == b'b'));
+        assert!(rest[4000..].iter().all(|byte| *byte == b'c'));
+        assert_eq!(processes.pipe_read(process, read_fd, &mut rest), Ok(0));
+
+        // Closing both ends frees the pipe slot for reuse.
+        processes.close_descriptor(process, read_fd).unwrap();
+        processes.close_descriptor(process, write_fd).unwrap();
+        assert_eq!(processes.create_pipe(process), Ok((3, 4)));
+    }
+
+    #[test]
+    fn pipe_survives_parent_close_via_inherited_description() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let (read_fd, write_fd) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+        // Parent drops both ends; the child's inherited descriptions keep
+        // the pipe (and its buffered byte) alive.
+        processes.close_descriptor(parent, write_fd).unwrap();
+        processes.pipe_write(child, write_fd, b"xy").unwrap();
+        let mut out = [0u8; 4];
+        assert_eq!(processes.pipe_read(child, read_fd, &mut out), Ok(2));
+        assert_eq!(&out[..2], b"xy");
+        // Child exit releases its copies; parent's read end is closed, so
+        // the slot frees and a fresh pipe reuses fds 3/4 there.
+        processes.exit(child, 0).unwrap();
+        processes.close_descriptor(parent, read_fd).unwrap();
+        assert_eq!(processes.create_pipe(parent), Ok((3, 4)));
+    }
+
+    #[test]
+    fn signals_queue_lowest_first_and_reject_exited_targets() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        assert_eq!(processes.take_pending_signal(child), None);
+        processes.send_signal(child, Signal::Terminate).unwrap();
+        processes.send_signal(child, Signal::Interrupt).unwrap();
+        // Lowest-numbered signal is delivered first.
+        assert_eq!(processes.take_pending_signal(child), Some(2));
+        assert_eq!(processes.take_pending_signal(child), Some(15));
+        assert_eq!(processes.take_pending_signal(child), None);
+
+        assert_eq!(Signal::from_raw(32), None);
+        assert_eq!(Signal::from_raw(2), Some(Signal::Interrupt));
+        assert_eq!(
+            processes.send_signal(ProcessId(999), Signal::Terminate),
+            Err(ProcessTableError::InvalidProcess)
+        );
+        processes.exit(child, 0).unwrap();
+        assert_eq!(
+            processes.send_signal(child, Signal::Terminate),
+            Err(ProcessTableError::AlreadyExited)
+        );
+        assert_eq!(processes.take_pending_signal(child), None);
+    }
+
+    #[test]
+    fn can_signal_allows_root_and_same_uid_only() {
+        let root = crate::permissions::Credentials {
+            uid: 0,
+            primary_gid: 0,
+        };
+        let alice = crate::permissions::Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let bob = crate::permissions::Credentials {
+            uid: 1001,
+            primary_gid: 1001,
+        };
+        assert!(can_signal(root, bob));
+        assert!(can_signal(alice, alice));
+        assert!(!can_signal(alice, bob));
+        assert!(!can_signal(alice, root));
+    }
+
+    #[test]
+    fn join_path_into_handles_slashes_and_overflow() {
+        let mut buffer = [0u8; 32];
+        let len = join_path_into(b"/usr/bin", b"cat", &mut buffer).unwrap();
+        assert_eq!(&buffer[..len], b"/usr/bin/cat");
+        let len = join_path_into(b"/usr/bin/", b"cat", &mut buffer).unwrap();
+        assert_eq!(&buffer[..len], b"/usr/bin/cat");
+        let len = join_path_into(b"", b"cat", &mut buffer).unwrap();
+        assert_eq!(&buffer[..len], b"cat");
+        assert_eq!(
+            join_path_into(b"/very/long/directory", b"cat", &mut [0u8; 8]),
+            None
         );
     }
 
@@ -1963,6 +2497,77 @@ mod tests {
         // Rejected updates leave the previous cwd intact.
         assert_eq!(processes.cwd(parent), Some(b"/home/rustix".as_slice()));
         assert_eq!(processes.cwd(ProcessId(u64::MAX)), None);
+    }
+
+    #[test]
+    fn set_file_offset_moves_shared_offset_and_rejects_console() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let fd = processes
+            .open_file(parent, FileBackend::Rwfs, 4, true, true)
+            .unwrap();
+        let duplicate = processes.duplicate_descriptor(parent, fd).unwrap();
+        assert_eq!(processes.set_file_offset(parent, duplicate, 42), Ok(42));
+        assert_eq!(processes.file_description(parent, fd).unwrap().offset, 42);
+        assert_eq!(
+            processes.set_file_offset(parent, 1, 0),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+        assert_eq!(
+            processes.set_file_offset(parent, 99, 0),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+    }
+
+    #[test]
+    fn credentials_start_as_root_inherit_on_spawn_and_set_only_while_running() {
+        use crate::permissions::Credentials;
+
+        let alice = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        assert_eq!(processes.credentials(parent), Some(super::ROOT_CREDENTIALS));
+
+        processes.set_credentials(parent, alice).unwrap();
+        assert_eq!(processes.credentials(parent), Some(alice));
+
+        // Children spawned afterwards inherit the parent's new identity;
+        // earlier siblings would keep the identity they were spawned with.
+        let child = processes.spawn(parent).unwrap();
+        assert_eq!(processes.credentials(child), Some(alice));
+
+        // Setting one process does not affect the other.
+        processes
+            .set_credentials(
+                child,
+                Credentials {
+                    uid: 1001,
+                    primary_gid: 1001,
+                },
+            )
+            .unwrap();
+        assert_eq!(processes.credentials(parent), Some(alice));
+
+        // Exited records keep their identity until reaped, but can no
+        // longer be changed; reaped PIDs forget it entirely.
+        processes.exit(child, 3).unwrap();
+        assert_eq!(
+            processes.credentials(child),
+            Some(Credentials {
+                uid: 1001,
+                primary_gid: 1001,
+            })
+        );
+        assert_eq!(
+            processes.set_credentials(child, alice),
+            Err(ProcessTableError::AlreadyExited)
+        );
+        processes.try_wait(parent, child.as_u64()).unwrap();
+        assert_eq!(processes.credentials(child), None);
+        assert_eq!(processes.credentials(ProcessId(u64::MAX)), None);
     }
 
     #[test]

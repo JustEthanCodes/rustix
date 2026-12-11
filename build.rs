@@ -64,6 +64,8 @@ fn build_payload(
         .arg("--check-cfg=cfg(rustix_invalid_syscall_return_probe)")
         .arg("--check-cfg=cfg(rustix_fd0_probe)")
         .arg("--check-cfg=cfg(rustix_hello_exec_probe)")
+        .arg("--check-cfg=cfg(rustix_hello_sudo_probe)")
+        .arg("--check-cfg=cfg(rustix_login_probe)")
         .arg("--crate-type=bin")
         .arg("--target=x86_64-unknown-none")
         .arg("-Cpanic=abort")
@@ -94,6 +96,46 @@ fn build_payload(
     assert!(status.success(), "failed to build {crate_name} ELF");
 }
 
+/// Compile one payload-support rlib with the shared freestanding flags.
+#[allow(clippy::too_many_arguments)]
+fn build_rlib(
+    rustc: &std::ffi::OsStr,
+    root: &Path,
+    crate_name: &str,
+    edition: &str,
+    source: &Path,
+    out_dir: &Path,
+    externs: &[(&str, &Path)],
+    what: &str,
+) {
+    let mut command = Command::new(rustc);
+    command
+        .current_dir(root)
+        .arg("--crate-name")
+        .arg(crate_name)
+        .arg(format!("--edition={edition}"))
+        .arg("--crate-type=rlib")
+        .arg("--target=x86_64-unknown-none")
+        .arg("-Cpanic=abort")
+        .arg("-Copt-level=2")
+        .arg("-Cdebuginfo=0")
+        .arg("-Ccode-model=small")
+        .arg("-Crelocation-model=static")
+        .arg("-Ctarget-feature=-avx,-avx2,-avx512f");
+    for (name, path) in externs {
+        command
+            .arg("--extern")
+            .arg(format!("{name}={}", path.display()));
+    }
+    let status = command
+        .arg(source)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .status()
+        .expect("failed to invoke rustc");
+    assert!(status.success(), "failed to build {what}");
+}
+
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
     let source = root.join("crates/rustix-init/src/main.rs");
@@ -105,6 +147,17 @@ fn main() {
     let hello_source = root.join("crates/rustix-hello/src/main.rs");
     let hello_manifest = root.join("crates/rustix-hello/Cargo.toml");
     let hello_linker_script = root.join("crates/rustix-hello/linker.ld");
+    let login_source = root.join("crates/rustix-login/src/main.rs");
+    let login_manifest = root.join("crates/rustix-login/Cargo.toml");
+    let login_linker_script = root.join("crates/rustix-login/linker.ld");
+    let userctl_source = root.join("crates/rustix-userctl/src/main.rs");
+    let userctl_manifest = root.join("crates/rustix-userctl/Cargo.toml");
+    let userctl_linker_script = root.join("crates/rustix-userctl/linker.ld");
+    let crabshell_source = root.join("crates/crabshell/src/lib.rs");
+    let crabshell_manifest = root.join("crates/crabshell/Cargo.toml");
+    let shell_source = root.join("crates/rustix-shell/src/main.rs");
+    let shell_manifest = root.join("crates/rustix-shell/Cargo.toml");
+    let shell_linker_script = root.join("crates/rustix-shell/linker.ld");
     println!("cargo:rerun-if-changed={}", source.display());
     println!("cargo:rerun-if-changed={}", linker_script.display());
     println!("cargo:rerun-if-changed={}", runtime_source.display());
@@ -114,6 +167,41 @@ fn main() {
     println!("cargo:rerun-if-changed={}", hello_source.display());
     println!("cargo:rerun-if-changed={}", hello_manifest.display());
     println!("cargo:rerun-if-changed={}", hello_linker_script.display());
+    println!("cargo:rerun-if-changed={}", login_source.display());
+    println!("cargo:rerun-if-changed={}", login_manifest.display());
+    println!("cargo:rerun-if-changed={}", login_linker_script.display());
+    println!("cargo:rerun-if-changed={}", userctl_source.display());
+    println!("cargo:rerun-if-changed={}", userctl_manifest.display());
+    println!("cargo:rerun-if-changed={}", userctl_linker_script.display());
+    println!("cargo:rerun-if-changed={}", shell_source.display());
+    println!("cargo:rerun-if-changed={}", shell_manifest.display());
+    println!("cargo:rerun-if-changed={}", shell_linker_script.display());
+    // Command utilities (Milestone 6b): each is a standalone librustix app
+    // built by the payload loop below and installed by init into /usr/bin.
+    const UTILITY_CRATES: [(&str, &str); 12] = [
+        ("rustix_cat", "rustix-cat"),
+        ("rustix_ls", "rustix-ls"),
+        ("rustix_mkdir", "rustix-mkdir"),
+        ("rustix_touch", "rustix-touch"),
+        ("rustix_cp", "rustix-cp"),
+        ("rustix_mv", "rustix-mv"),
+        ("rustix_rm", "rustix-rm"),
+        ("rustix_rmdir", "rustix-rmdir"),
+        ("rustix_echo", "rustix-echo"),
+        ("rustix_shutdown", "rustix-shutdown"),
+        ("rustix_reboot", "rustix-reboot"),
+        ("rustix_sudo", "rustix-sudo"),
+    ];
+    for (_, dir) in UTILITY_CRATES {
+        for file in ["src/main.rs", "Cargo.toml", "linker.ld"] {
+            println!(
+                "cargo:rerun-if-changed={}",
+                root.join("crates").join(dir).join(file).display()
+            );
+        }
+    }
+    println!("cargo:rerun-if-changed={}", crabshell_source.display());
+    println!("cargo:rerun-if-changed={}", crabshell_manifest.display());
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     // The fault-probe feature selection below branches on these env vars;
@@ -126,6 +214,7 @@ fn main() {
         "CARGO_FEATURE_PROBE_USER_DIVIDE_ERROR",
         "CARGO_FEATURE_PROBE_USER_INVALID_SYSCALL_RETURN",
         "CARGO_FEATURE_PROBE_FD0_INPUT",
+        "CARGO_FEATURE_PROBE_LOGIN",
     ] {
         println!("cargo:rerun-if-env-changed={feature_env}");
     }
@@ -141,27 +230,15 @@ fn main() {
     let rustc = env::var_os("RUSTC").expect("Cargo provides RUSTC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
     let runtime = out_dir.join("librustix_user.rlib");
-    let runtime_status = Command::new(&rustc)
-        .current_dir(&root)
-        .arg("--crate-name")
-        .arg("rustix_user")
-        .arg(format!("--edition={edition}"))
-        .arg("--crate-type=rlib")
-        .arg("--target=x86_64-unknown-none")
-        .arg("-Cpanic=abort")
-        .arg("-Copt-level=2")
-        .arg("-Cdebuginfo=0")
-        .arg("-Ccode-model=small")
-        .arg("-Crelocation-model=static")
-        .arg("-Ctarget-feature=-avx,-avx2,-avx512f")
-        .arg(&runtime_source)
-        .arg("--out-dir")
-        .arg(&out_dir)
-        .status()
-        .expect("failed to invoke rustc for the rustix-user runtime");
-    assert!(
-        runtime_status.success(),
-        "failed to build rustix-user runtime"
+    build_rlib(
+        &rustc,
+        &root,
+        "rustix_user",
+        &edition,
+        &runtime_source,
+        &out_dir,
+        &[],
+        "rustix-user runtime",
     );
 
     // The Milestone 6 SDK rlib layers on rustix-user the same way standalone
@@ -169,27 +246,31 @@ fn main() {
     // it through `--extern librustix`.
     let sdk_edition = manifest_edition(&sdk_manifest);
     let sdk = out_dir.join("liblibrustix.rlib");
-    let sdk_status = Command::new(&rustc)
-        .current_dir(&root)
-        .arg("--crate-name")
-        .arg("librustix")
-        .arg(format!("--edition={sdk_edition}"))
-        .arg("--crate-type=rlib")
-        .arg("--target=x86_64-unknown-none")
-        .arg("-Cpanic=abort")
-        .arg("-Copt-level=2")
-        .arg("-Cdebuginfo=0")
-        .arg("-Ccode-model=small")
-        .arg("-Crelocation-model=static")
-        .arg("-Ctarget-feature=-avx,-avx2,-avx512f")
-        .arg("--extern")
-        .arg(format!("rustix_user={}", runtime.display()))
-        .arg(&sdk_source)
-        .arg("--out-dir")
-        .arg(&out_dir)
-        .status()
-        .expect("failed to invoke rustc for the librustix SDK");
-    assert!(sdk_status.success(), "failed to build librustix SDK");
+    build_rlib(
+        &rustc,
+        &root,
+        "librustix",
+        &sdk_edition,
+        &sdk_source,
+        &out_dir,
+        &[("rustix_user", &runtime)],
+        "librustix SDK",
+    );
+
+    // The userspace shell links the Crabshell parser crate directly (the
+    // kernel and the shell share one grammar implementation).
+    let crabshell_edition = manifest_edition(&crabshell_manifest);
+    let crabshell_rlib = out_dir.join("libcrabshell.rlib");
+    build_rlib(
+        &rustc,
+        &root,
+        "crabshell",
+        &crabshell_edition,
+        &crabshell_source,
+        &out_dir,
+        &[],
+        "crabshell parser",
+    );
 
     // Payload build order respects embedded-image dependencies: the exec
     // tester embeds the exec target, the spawner embeds the plain child, and
@@ -242,6 +323,18 @@ fn main() {
         &["rustix_spawner_probe"],
         &edition,
     );
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime)],
+        &source,
+        &linker_script,
+        "rustix_pipe_probe",
+        &out_dir.join("rustix-pipe-probe.elf"),
+        &["rustix_pipe_probe"],
+        &edition,
+    );
 
     let fault_modes = [
         ("CARGO_FEATURE_PROBE_USER_FAULT", "rustix_user_fault_ud"),
@@ -278,6 +371,9 @@ fn main() {
     if env::var_os("CARGO_FEATURE_PROBE_FD0_INPUT").is_some() {
         init_cfgs.push("rustix_fd0_probe");
     }
+    if env::var_os("CARGO_FEATURE_PROBE_LOGIN").is_some() {
+        init_cfgs.push("rustix_login_probe");
+    }
     // Standalone SDK sample (Milestone 6 groundwork): built from the
     // `rustix-hello` crate source against the librustix rlib above, using the
     // crate's own linker script. The same source builds outside the kernel
@@ -310,6 +406,80 @@ fn main() {
         &["rustix_hello_exec_probe"],
         &hello_edition,
     );
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime), ("librustix", &sdk)],
+        &hello_source,
+        &hello_linker_script,
+        "rustix_hello_sudo",
+        &out_dir.join("rustix-hello-sudo.elf"),
+        &["rustix_hello_sudo_probe"],
+        &hello_edition,
+    );
+    let userctl_edition = manifest_edition(&userctl_manifest);
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime), ("librustix", &sdk)],
+        &userctl_source,
+        &userctl_linker_script,
+        "rustix_userctl",
+        &out_dir.join("rustix-userctl.elf"),
+        &[],
+        &userctl_edition,
+    );
+    let shell_edition = manifest_edition(&shell_manifest);
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[
+            ("rustix_user", &runtime),
+            ("librustix", &sdk),
+            ("crabshell", &crabshell_rlib),
+        ],
+        &shell_source,
+        &shell_linker_script,
+        "rustix_shell",
+        &out_dir.join("rustix-shell.elf"),
+        &[],
+        &shell_edition,
+    );
+    let login_edition = manifest_edition(&login_manifest);
+    build_payload(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime), ("librustix", &sdk)],
+        &login_source,
+        &login_linker_script,
+        "rustix_login",
+        &out_dir.join("rustix-login.elf"),
+        &[],
+        &login_edition,
+    );
+    // Command utilities: standalone librustix apps (cat/ls/mkdir/touch/cp/
+    // mv/rm/rmdir/echo/shutdown/reboot/sudo) that init installs into
+    // /usr/bin for PATH launch.
+    for (crate_name, dir) in UTILITY_CRATES {
+        let manifest = root.join("crates").join(dir).join("Cargo.toml");
+        let edition = manifest_edition(&manifest);
+        build_payload(
+            &rustc,
+            &root,
+            &out_dir,
+            &[("rustix_user", &runtime), ("librustix", &sdk)],
+            &root.join("crates").join(dir).join("src/main.rs"),
+            &root.join("crates").join(dir).join("linker.ld"),
+            crate_name,
+            &out_dir.join(format!("{}.elf", crate_name.replace('_', "-"))),
+            &[],
+            &edition,
+        );
+    }
     build_payload(
         &rustc,
         &root,

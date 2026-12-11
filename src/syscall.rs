@@ -10,8 +10,13 @@
 pub const ABI_MAJOR: u16 = 1;
 /// Minor 2 adds the implemented ABI v1.2 filesystem calls (12–15) and errors
 /// 13–17; minor 3 adds chdir/getcwd (16–17), argv launch (18–19), mkdir (20),
-/// and error 18. Earlier callers keep working because no meaning changed.
-pub const ABI_MINOR: u16 = 3;
+/// and error 18; minor 4 adds kernel-mediated credential verification
+/// (21–22); minor 5 adds account management and sudo (23–26); minor 6 adds
+/// unlink/rmdir/list_directory/stat/seek (27–31); minor 7 adds root-only
+/// power_control (32); minor 8 adds pipe/kill/try_wait (33–35); minor 9
+/// adds account_info (36). Earlier
+/// callers keep working because no meaning changed.
+pub const ABI_MINOR: u16 = 9;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -51,9 +56,8 @@ pub mod number {
     pub const MUNMAP_REGION: u64 = 9;
     pub const SPAWN: u64 = 10;
     pub const EXEC: u64 = 11;
-    // ABI v1.2 filesystem numbers. Decoding recognizes them now; the
-    // dispatcher returns `-ENOSYS` until the RWFS implementation lands and
-    // `ABI_MINOR` is bumped — they must never be repurposed meanwhile.
+    // ABI v1.2 filesystem numbers, implemented since v1.2. Unassigned
+    // future numbers return `-ENOSYS` and must never be repurposed.
     pub const OPEN: u64 = 12;
     pub const READ: u64 = 13;
     pub const SPAWN_PATH: u64 = 14;
@@ -63,7 +67,43 @@ pub mod number {
     pub const SPAWN_PATH_ARGV: u64 = 18;
     pub const EXEC_PATH_ARGV: u64 = 19;
     pub const MKDIR: u64 = 20;
+    pub const VERIFY_CREDENTIALS: u64 = 21;
+    pub const SET_PASSWORD: u64 = 22;
+    pub const CREATE_ACCOUNT: u64 = 23;
+    pub const REMOVE_ACCOUNT: u64 = 24;
+    pub const SET_ACCOUNT_ADMIN: u64 = 25;
+    pub const SUDO_EXEC: u64 = 26;
+    pub const UNLINK: u64 = 27;
+    pub const RMDIR: u64 = 28;
+    pub const LIST_DIRECTORY: u64 = 29;
+    pub const STAT: u64 = 30;
+    pub const SEEK: u64 = 31;
+    pub const POWER_CONTROL: u64 = 32;
+    pub const PIPE: u64 = 33;
+    pub const KILL: u64 = 34;
+    pub const TRY_WAIT: u64 = 35;
+    pub const ACCOUNT_INFO: u64 = 36;
 }
+
+/// Bytes per `list_directory` record: name[32], kind u8, reserved[7], size u64 LE.
+pub const DIRECTORY_RECORD_BYTES: usize = 48;
+/// Maximum `list_directory` buffer capacity.
+pub const MAX_DIRECTORY_BUFFER_BYTES: u64 = 8192;
+/// Bytes written by `stat`: size u64 LE, kind u8, reserved[7].
+pub const STAT_RESULT_BYTES: usize = 16;
+/// `seek` whences.
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
+/// `power_control` action: flush writable mounts, then ACPI S5 shutdown.
+pub const POWER_SHUTDOWN: u64 = 0;
+/// `power_control` action: flush writable mounts, then FADT reset reboot.
+pub const POWER_REBOOT: u64 = 1;
+/// Signals accepted by `kill` (the whole v1 signal set; every one defaults
+/// to terminating the target — there are no handlers or masks yet).
+pub const SIGINT: u64 = 2;
+pub const SIGKILL: u64 = 9;
+pub const SIGTERM: u64 = 15;
 
 /// Stable v1 error numbers. Syscall returns encode these as negative `i64`s.
 #[repr(i64)]
@@ -330,7 +370,79 @@ pub enum SyscallRequest {
     Mkdir {
         path_address: u64,
     },
+    VerifyCredentials {
+        username_address: u64,
+        password_address: u64,
+        result_address: u64,
+    },
+    SetPassword {
+        username_address: u64,
+        password_address: u64,
+    },
+    CreateAccount {
+        username_address: u64,
+        password_address: u64,
+        uid: u64,
+        administrator: u64,
+    },
+    RemoveAccount {
+        username_address: u64,
+    },
+    SetAccountAdmin {
+        username_address: u64,
+        administrator: u64,
+    },
+    SudoExec {
+        password_address: u64,
+        path_address: u64,
+        stack_pages: usize,
+        argv_address: u64,
+        envp_address: u64,
+    },
+    Unlink {
+        path_address: u64,
+    },
+    Rmdir {
+        path_address: u64,
+    },
+    ListDirectory {
+        path_address: u64,
+        user_buffer: u64,
+        capacity: usize,
+    },
+    Stat {
+        path_address: u64,
+        result_address: u64,
+    },
+    Seek {
+        fd: u64,
+        offset: i64,
+        whence: u64,
+    },
+    PowerControl {
+        action: u64,
+    },
+    Pipe,
+    Kill {
+        pid: u64,
+        signal: u64,
+    },
+    TryWait {
+        child_pid: u64,
+        status_address: Option<u64>,
+    },
+    AccountInfo {
+        username_address: u64,
+        result_address: u64,
+        capacity: usize,
+    },
 }
+
+/// Wire layout written by `verify_credentials` on success (12 bytes).
+pub const CREDENTIAL_RESULT_BYTES: usize = 12;
+/// Maximum `account_info` result capacity: 12-byte credential prefix plus
+/// the longest home (128 + NUL) and shell (64 + NUL) strings, rounded up.
+pub const ACCOUNT_INFO_MAX_BYTES: u64 = 512;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConsoleStream {
@@ -424,6 +536,10 @@ pub fn descriptor_error_to_syscall(error: crate::process::ProcessTableError) -> 
     match error {
         ProcessTableError::BadFileDescriptor => SyscallError::BadFileDescriptor,
         ProcessTableError::DescriptorTableFull => SyscallError::TooManyOpenFiles,
+        ProcessTableError::PipeTableFull => SyscallError::NoSpace,
+        ProcessTableError::AlreadyExited | ProcessTableError::InvalidProcess => {
+            SyscallError::NoChild
+        }
         _ => SyscallError::InvalidArgument,
     }
 }
@@ -453,6 +569,25 @@ pub fn rwfs_error_to_syscall(error: crate::rwfs::CheckpointError) -> SyscallErro
         | CheckpointError::IsRoot
         | CheckpointError::RenameCycle => SyscallError::InvalidArgument,
         _ => SyscallError::Io,
+    }
+}
+
+/// Map an account-store failure to its stable v1 syscall error.
+pub fn accounts_error_to_syscall(error: crate::accounts::AccountsError) -> SyscallError {
+    use crate::accounts::AccountsError;
+
+    match error {
+        AccountsError::Filesystem(error) => rwfs_error_to_syscall(error),
+        AccountsError::NoSuchAccount => SyscallError::NoSuchFileOrDirectory,
+        AccountsError::PermissionDenied => SyscallError::PermissionDenied,
+        AccountsError::InvalidPassword => SyscallError::InvalidArgument,
+        AccountsError::DuplicateAccount => SyscallError::AlreadyExists,
+        AccountsError::InvalidId => SyscallError::InvalidArgument,
+        AccountsError::BufferTooSmall => SyscallError::TooBig,
+        AccountsError::StoreTooLarge => SyscallError::Io,
+        AccountsError::AccountsFull => SyscallError::NoSpace,
+        AccountsError::InvalidPasswd | AccountsError::InvalidShadow => SyscallError::Io,
+        AccountsError::EntropyUnavailable => SyscallError::Io,
     }
 }
 
@@ -712,6 +847,154 @@ pub const fn decode_syscall(
                 path_address: arguments.rdi,
             })
         }
+        number::VERIFY_CREDENTIALS => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::VerifyCredentials {
+                username_address: arguments.rdi,
+                password_address: arguments.rsi,
+                result_address: arguments.rdx,
+            })
+        }
+        number::SET_PASSWORD => {
+            if arguments.rdi == 0 || arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SetPassword {
+                username_address: arguments.rdi,
+                password_address: arguments.rsi,
+            })
+        }
+        number::CREATE_ACCOUNT => {
+            if arguments.rdi == 0 || arguments.r10 > 1 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::CreateAccount {
+                username_address: arguments.rdi,
+                password_address: arguments.rsi,
+                uid: arguments.rdx,
+                administrator: arguments.r10,
+            })
+        }
+        number::REMOVE_ACCOUNT => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::RemoveAccount {
+                username_address: arguments.rdi,
+            })
+        }
+        number::SET_ACCOUNT_ADMIN => {
+            if arguments.rdi == 0 || arguments.rsi > 1 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SetAccountAdmin {
+                username_address: arguments.rdi,
+                administrator: arguments.rsi,
+            })
+        }
+        number::SUDO_EXEC => {
+            if arguments.rdi == 0
+                || arguments.rsi == 0
+                || arguments.rdx == 0
+                || arguments.rdx > MAX_SPAWN_STACK_PAGES
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SudoExec {
+                password_address: arguments.rdi,
+                path_address: arguments.rsi,
+                stack_pages: arguments.rdx as usize,
+                argv_address: arguments.r10,
+                envp_address: arguments.r8,
+            })
+        }
+        number::UNLINK | number::RMDIR => {
+            if arguments.rdi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(if syscall_number == number::UNLINK {
+                SyscallRequest::Unlink {
+                    path_address: arguments.rdi,
+                }
+            } else {
+                SyscallRequest::Rmdir {
+                    path_address: arguments.rdi,
+                }
+            })
+        }
+        number::LIST_DIRECTORY => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rdx > MAX_DIRECTORY_BUFFER_BYTES {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::ListDirectory {
+                path_address: arguments.rdi,
+                user_buffer: arguments.rsi,
+                capacity: arguments.rdx as usize,
+            })
+        }
+        number::STAT => {
+            if arguments.rdi == 0 || arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Stat {
+                path_address: arguments.rdi,
+                result_address: arguments.rsi,
+            })
+        }
+        number::SEEK => {
+            if arguments.rdx > SEEK_END {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Seek {
+                fd: arguments.rdi,
+                offset: arguments.rsi as i64,
+                whence: arguments.rdx,
+            })
+        }
+        number::POWER_CONTROL => {
+            if arguments.rdi > POWER_REBOOT {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::PowerControl {
+                action: arguments.rdi,
+            })
+        }
+        number::PIPE => Ok(SyscallRequest::Pipe),
+        number::KILL => {
+            if arguments.rdi == 0 || !matches!(arguments.rsi, SIGINT | SIGKILL | SIGTERM) {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::Kill {
+                pid: arguments.rdi,
+                signal: arguments.rsi,
+            })
+        }
+        number::TRY_WAIT => Ok(SyscallRequest::TryWait {
+            child_pid: arguments.rdi,
+            status_address: if arguments.rsi == 0 {
+                None
+            } else {
+                Some(arguments.rsi)
+            },
+        }),
+        number::ACCOUNT_INFO => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.rdx > ACCOUNT_INFO_MAX_BYTES {
+                return Err(SyscallError::TooBig);
+            }
+            Ok(SyscallRequest::AccountInfo {
+                username_address: arguments.rdi,
+                result_address: arguments.rsi,
+                capacity: arguments.rdx as usize,
+            })
+        }
         _ => Err(SyscallError::NoSys),
     }
 }
@@ -856,7 +1139,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_0003);
+        assert_eq!(ABI_VERSION, 0x0001_0009);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -878,6 +1161,22 @@ mod tests {
         assert_eq!(number::SPAWN_PATH_ARGV, 18);
         assert_eq!(number::EXEC_PATH_ARGV, 19);
         assert_eq!(number::MKDIR, 20);
+        assert_eq!(number::VERIFY_CREDENTIALS, 21);
+        assert_eq!(number::SET_PASSWORD, 22);
+        assert_eq!(number::CREATE_ACCOUNT, 23);
+        assert_eq!(number::REMOVE_ACCOUNT, 24);
+        assert_eq!(number::SET_ACCOUNT_ADMIN, 25);
+        assert_eq!(number::SUDO_EXEC, 26);
+        assert_eq!(number::UNLINK, 27);
+        assert_eq!(number::RMDIR, 28);
+        assert_eq!(number::LIST_DIRECTORY, 29);
+        assert_eq!(number::STAT, 30);
+        assert_eq!(number::SEEK, 31);
+        assert_eq!(number::POWER_CONTROL, 32);
+        assert_eq!(number::PIPE, 33);
+        assert_eq!(number::KILL, 34);
+        assert_eq!(number::TRY_WAIT, 35);
+        assert_eq!(number::ACCOUNT_INFO, 36);
         assert_eq!(
             decode_syscall(number::ABI_VERSION, EMPTY_ARGUMENTS),
             Ok(SyscallRequest::AbiVersion)
@@ -1476,6 +1775,393 @@ mod tests {
     }
 
     #[test]
+    fn credential_calls_decode_and_account_errors_map_stably() {
+        use crate::accounts::AccountsError;
+
+        assert_eq!(
+            decode_syscall(
+                number::VERIFY_CREDENTIALS,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: 0x6000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::VerifyCredentials {
+                username_address: 0x4000,
+                password_address: 0x5000,
+                result_address: 0x6000,
+            })
+        );
+        for arguments in [
+            SyscallArguments {
+                rsi: 0x5000,
+                rdx: 0x6000,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 0x4000,
+                rdx: 0x6000,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 0x4000,
+                rsi: 0x5000,
+                ..EMPTY_ARGUMENTS
+            },
+        ] {
+            assert_eq!(
+                decode_syscall(number::VERIFY_CREDENTIALS, arguments),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            decode_syscall(
+                number::SET_PASSWORD,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::SetPassword {
+                username_address: 0x4000,
+                password_address: 0x5000,
+            })
+        );
+        for (error, expected) in [
+            (
+                AccountsError::NoSuchAccount,
+                SyscallError::NoSuchFileOrDirectory,
+            ),
+            (
+                AccountsError::InvalidPassword,
+                SyscallError::InvalidArgument,
+            ),
+            (AccountsError::BufferTooSmall, SyscallError::TooBig),
+            (AccountsError::InvalidShadow, SyscallError::Io),
+            (AccountsError::EntropyUnavailable, SyscallError::Io),
+            (AccountsError::DuplicateAccount, SyscallError::AlreadyExists),
+            (AccountsError::InvalidId, SyscallError::InvalidArgument),
+            (AccountsError::StoreTooLarge, SyscallError::Io),
+            (AccountsError::AccountsFull, SyscallError::NoSpace),
+            (AccountsError::InvalidPasswd, SyscallError::Io),
+        ] {
+            assert_eq!(super::accounts_error_to_syscall(error), expected);
+        }
+    }
+
+    #[test]
+    fn account_management_and_sudo_decode_with_bounds() {
+        assert_eq!(
+            decode_syscall(
+                number::CREATE_ACCOUNT,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0,
+                    rdx: 0,
+                    r10: 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::CreateAccount {
+                username_address: 0x4000,
+                password_address: 0,
+                uid: 0,
+                administrator: 1,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::CREATE_ACCOUNT,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    r10: 2,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SET_ACCOUNT_ADMIN,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 2,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SUDO_EXEC,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: 2,
+                    r10: 0x6000,
+                    r8: 0,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::SudoExec {
+                password_address: 0x4000,
+                path_address: 0x5000,
+                stack_pages: 2,
+                argv_address: 0x6000,
+                envp_address: 0,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SUDO_EXEC,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: 0,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            super::accounts_error_to_syscall(crate::accounts::AccountsError::PermissionDenied),
+            SyscallError::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn shell_syscalls_decode_with_bounds() {
+        assert_eq!(
+            decode_syscall(
+                number::UNLINK,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Unlink {
+                path_address: 0x4000
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::LIST_DIRECTORY,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: super::MAX_DIRECTORY_BUFFER_BYTES,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::ListDirectory {
+                path_address: 0x4000,
+                user_buffer: 0x5000,
+                capacity: super::MAX_DIRECTORY_BUFFER_BYTES as usize,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::LIST_DIRECTORY,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: super::MAX_DIRECTORY_BUFFER_BYTES + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SEEK,
+                SyscallArguments {
+                    rdi: 3,
+                    rsi: u64::MAX,
+                    rdx: super::SEEK_CUR,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Seek {
+                fd: 3,
+                offset: -1,
+                whence: super::SEEK_CUR,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SEEK,
+                SyscallArguments {
+                    rdx: 3,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::POWER_CONTROL,
+                SyscallArguments {
+                    rdi: super::POWER_SHUTDOWN,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::PowerControl {
+                action: super::POWER_SHUTDOWN,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::POWER_CONTROL,
+                SyscallArguments {
+                    rdi: super::POWER_REBOOT,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::PowerControl {
+                action: super::POWER_REBOOT,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::POWER_CONTROL,
+                SyscallArguments {
+                    rdi: super::POWER_REBOOT + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            decode_syscall(number::PIPE, EMPTY_ARGUMENTS),
+            Ok(SyscallRequest::Pipe)
+        );
+        assert_eq!(
+            decode_syscall(
+                number::KILL,
+                SyscallArguments {
+                    rdi: 7,
+                    rsi: super::SIGTERM,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Kill {
+                pid: 7,
+                signal: super::SIGTERM,
+            })
+        );
+        for bad in [
+            SyscallArguments {
+                rdi: 0,
+                rsi: super::SIGTERM,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 7,
+                rsi: 1,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 7,
+                rsi: 16,
+                ..EMPTY_ARGUMENTS
+            },
+        ] {
+            assert_eq!(
+                decode_syscall(number::KILL, bad),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            decode_syscall(
+                number::TRY_WAIT,
+                SyscallArguments {
+                    rdi: 3,
+                    rsi: 0x5000,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::TryWait {
+                child_pid: 3,
+                status_address: Some(0x5000),
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::TRY_WAIT,
+                SyscallArguments {
+                    rdi: 0,
+                    rsi: 0,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::TryWait {
+                child_pid: 0,
+                status_address: None,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::ACCOUNT_INFO,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: 256,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::AccountInfo {
+                username_address: 0x4000,
+                result_address: 0x5000,
+                capacity: 256,
+            })
+        );
+        for bad in [
+            SyscallArguments {
+                rdi: 0,
+                rsi: 0x5000,
+                rdx: 256,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 0x4000,
+                rsi: 0,
+                rdx: 256,
+                ..EMPTY_ARGUMENTS
+            },
+            SyscallArguments {
+                rdi: 0x4000,
+                rsi: 0x5000,
+                rdx: 0,
+                ..EMPTY_ARGUMENTS
+            },
+        ] {
+            assert_eq!(
+                decode_syscall(number::ACCOUNT_INFO, bad),
+                Err(SyscallError::InvalidArgument)
+            );
+        }
+        assert_eq!(
+            decode_syscall(
+                number::ACCOUNT_INFO,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 0x5000,
+                    rdx: super::ACCOUNT_INFO_MAX_BYTES + 1,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            decode_syscall(number::ACCOUNT_INFO + 1, EMPTY_ARGUMENTS),
+            Err(SyscallError::NoSys)
+        );
+    }
+
+    #[test]
     fn user_iret_frame_checks_selectors_addresses_alignment_and_sanitizes_flags() {
         let mut frame = valid_iret_frame();
         let sanitized = sanitize_user_iret_frame(frame, 48).unwrap().into_raw();
@@ -1551,9 +2237,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–20 are assigned ABI v1.2/v1.3 numbers; 21 is unassigned.
+        // 12–36 are assigned ABI v1.2–v1.9 numbers; 37 is unassigned.
         assert_eq!(
-            decode_syscall(21, EMPTY_ARGUMENTS),
+            decode_syscall(37, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

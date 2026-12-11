@@ -23,7 +23,7 @@ import urllib.request
 import zipfile
 import zlib
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 # RUSTIX_TARGET_DIR isolates boot artifacts (ISO, serial logs, disk images,
@@ -298,10 +298,9 @@ def build_rofs_image(path: Path) -> None:
     print(f"Created deterministic read-only ROFS fixture: {display_path(path)}")
 
 
-def build_rwfs_image(path: Path) -> None:
+def build_rwfs_image(path: Path, sector_count: int = 2048) -> None:
     """Create a new blank volume; callers must never use this on an existing disk."""
     sector_size = 512
-    sector_count = 2048
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("xb") as image:
         image.write(bytes(sector_size * sector_count))
@@ -422,6 +421,7 @@ def smoke_test(
     additional_expected: tuple[str, ...] = (),
     device_arguments: tuple[str, ...] = (),
     uefi: bool = False,
+    cpu_model: str | None = None,
 ) -> None:
     qemu = require_tool("qemu-system-x86_64")
     if not ISO_PATH.is_file():
@@ -455,6 +455,8 @@ def smoke_test(
         "-no-reboot",
         "-no-shutdown",
     ]
+    if cpu_model is not None:
+        command.extend(["-cpu", cpu_model])
     command.extend(device_arguments)
     command.extend(firmware_arguments)
 
@@ -532,6 +534,7 @@ def uefi_smoke_test(
     timeout: int,
     extra_expected: tuple[str, ...] = (),
     device_arguments: tuple[str, ...] = (),
+    cpu_model: str | None = None,
 ) -> None:
     firmware, variables_template = find_ovmf_firmware()
     expected_madt = (
@@ -554,6 +557,7 @@ def uefi_smoke_test(
             ),
             device_arguments=device_arguments,
             uefi=True,
+            cpu_model=cpu_model,
         )
         return
 
@@ -578,6 +582,7 @@ def uefi_smoke_test(
             ),
             device_arguments=device_arguments,
             uefi=True,
+            cpu_model=cpu_model,
         )
 
 
@@ -1263,7 +1268,7 @@ def run_qemu_persistent_shell(
             decoded = output.decode("latin-1")
             for marker in (
                 "persistent RWFS mounted: generation",
-                "crabshell: ready (standard paths are volatile RAM; pfs uses persistent RWFS)",
+                "crabshell: ready (standard paths are persistent RWFS; ramfs uses volatile RAM)",
             ):
                 if marker not in decoded:
                     raise BuildError(f"normal boot missed {marker!r}:\n{decoded}")
@@ -1322,9 +1327,14 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
             firmware,
             variables_template,
             (
-                ("pfs write reboot-note.txt persistent-through-cold-restart", "persistent file created: reboot-note.txt"),
-                ("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),
-                ("pfs status", "persistent RWFS: mounted, generation"),
+                ("write reboot-note.txt persistent-through-cold-restart", "(persistent file written)"),
+                ("cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),
+                ("pwd", "/home/rustix\r\n"),
+                # The explicit ramfs namespace is the volatile backend: the
+                # file exists this boot, and must be gone after the restart
+                # below (contrast with the RWFS note above).
+                ("ramfs write volatile-note.txt gone-after-restart", "(ramfs file written)"),
+                ("ramfs cat volatile-note.txt", "gone-after-restart"),
             ),
             timeout,
         )
@@ -1332,7 +1342,10 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
             disk_image,
             firmware,
             variables_template,
-            (("pfs cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),),
+            (
+                ("ramfs cat volatile-note.txt", "crabshell: path not found"),
+                ("cat reboot-note.txt", "\r\npersistent-through-cold-restart\r\n"),
+            ),
             timeout,
         )
 
@@ -1357,7 +1370,7 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
             raise BuildError("normal boots did not report a mounted RWFS generation")
         if second_generation <= first_generation:
             raise BuildError("normal boot did not remount a newer RWFS generation after the shell write")
-        print("Normal Crabshell pfs write/read survived a cold QEMU process restart and RWFS remount.")
+        print("Normal Crabshell ordinary-path write/read survived a cold QEMU process restart and RWFS remount, while ramfs contents did not.")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
 
@@ -1495,7 +1508,9 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
     disk_image = TARGET_DIR / "rustix-sdk-fs-smoke.img"
     try:
         disk_image.unlink(missing_ok=True)
-        build_rwfs_image(disk_image)
+        # Chunked writes on append-only RWFS consume sectors quadratically;
+        # the small default volume fills before the shell install lands.
+        build_rwfs_image(disk_image, sector_count=8192)
         device_arguments = rwfs_device_arguments(disk_image)
         build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
         build_image()
@@ -1521,10 +1536,18 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
                 "rustix-hello: argv1=via-exec",
                 "rustix-init: SDK sample exec-by-path replacement verified",
                 "rustix-init: chdir/getcwd and relative open verified",
+                "rustix-init: userctl created account alice",
+                "rustix-hello-sudo: wrong password denied",
+                "rustix-hello: argv1=via-sudo",
+                "rustix-init: sudo exec verified",
+                "rustix-init: sudo audit log verified",
+                "rustix-init: pipe data path verified",
+                "rustix-init: signal delivery verified",
                 "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
                 "normal-boot userspace passed: init ran, exited, and was reaped before the shell",
             ),
             device_arguments,
+            cpu_model="max",
         )
         uefi_smoke_test(
             timeout,
@@ -1534,10 +1557,16 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
                 "rustix-init: SDK sample launched by executable search",
                 "rustix-init: SDK sample exec-by-path replacement verified",
                 "rustix-init: chdir/getcwd and relative open verified",
+                "rustix-init: userctl created account alice",
+                "rustix-init: sudo exec verified",
+                "rustix-init: sudo audit log verified",
+                "rustix-init: pipe data path verified",
+                "rustix-init: signal delivery verified",
                 "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
                 "normal-boot userspace passed: init ran, exited, and was reaped before the shell",
             ),
             device_arguments,
+            cpu_model="max",
         )
         print("QEMU SDK filesystem launch (open/write, spawn by path, cold-restart persistence) passed.")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
@@ -1560,6 +1589,158 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the SDK filesystem-launch test.")
 
 
+def reserve_socket_port() -> int:
+    """Reserve a loopback TCP port for QEMU's serial socket server.
+
+    The reservation socket is closed before QEMU binds the port, exactly
+    as the inline blocks this replaces did (TCP reservation is kept as-is;
+    a Unix-socket serial is out of scope without QEMU validation).
+    """
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        return reservation.getsockname()[1]
+
+
+def socket_serial_arguments(port: int) -> tuple[str, ...]:
+    return (
+        "-chardev",
+        f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
+        "-serial",
+        "chardev:serial0",
+    )
+
+
+def socket_serial_qemu_command(
+    qemu: str,
+    port: int,
+    firmware_arguments: tuple[str, ...],
+    device_arguments: tuple[str, ...] = (),
+    *,
+    cpu_max: bool = False,
+    no_reboot_no_shutdown: bool = True,
+) -> list[str]:
+    """QEMU argv for the serial-socket workflows, in the former inline order."""
+    command = [qemu, "-machine", "q35", "-m", "256M"]
+    if cpu_max:
+        # RDSEED for the kernel CSPRNG: set_password fails closed without
+        # entropy, as random-smoke already requires.
+        command.extend(["-cpu", "max"])
+    command.extend(
+        [
+            "-cdrom",
+            str(ISO_PATH),
+            "-boot",
+            "d",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            *socket_serial_arguments(port),
+        ]
+    )
+    if no_reboot_no_shutdown:
+        command.extend(["-no-reboot", "-no-shutdown"])
+    command.extend(device_arguments)
+    command.extend(firmware_arguments)
+    return command
+
+
+class SerialSession:
+    """One QEMU process's serial socket: connect poll, cursor waits, cleanup.
+
+    `wait_for` advances `search_offset` past each matched marker; the
+    login/power/login-delay workflows already behaved this way, and fd0
+    previously rescanned from offset 0 (which could stale-match an
+    earlier marker). `deadline` is the absolute session deadline the
+    former inline loops shared between connecting and every wait.
+    """
+
+    def __init__(self, process: subprocess.Popen[bytes], deadline: float) -> None:
+        self.process = process
+        self.deadline = deadline
+        self.connection: socket.socket | None = None
+        self.output = bytearray()
+        self.search_offset = 0
+
+    def connect(self, port: int) -> None:
+        while self.connection is None:
+            if self.process.poll() is not None:
+                raise BuildError(f"QEMU exited early with status {self.process.returncode}")
+            try:
+                self.connection = socket.create_connection(("127.0.0.1", port), timeout=0.25)
+            except OSError:
+                if time.monotonic() >= self.deadline:
+                    raise BuildError("timed out connecting to the QEMU serial socket")
+                time.sleep(0.05)
+        assert self.connection is not None
+        self.connection.settimeout(0.1)
+
+    def wait_for(self, marker: str) -> None:
+        assert self.connection is not None
+        encoded = marker.encode("latin-1")
+        while True:
+            found = self.output.find(encoded, self.search_offset)
+            if found >= 0:
+                self.search_offset = found + len(encoded)
+                return
+            if self.process.poll() is not None:
+                raise BuildError(
+                    f"QEMU exited while waiting for {marker!r} ({self.process.returncode}):\n"
+                    + self.output.decode("latin-1")
+                )
+            if time.monotonic() >= self.deadline:
+                raise BuildError(
+                    f"timed out waiting for {marker!r}:\n" + self.output.decode("latin-1")
+                )
+            try:
+                chunk = self.connection.recv(4096)
+            except TimeoutError:
+                continue
+            if chunk:
+                self.output.extend(chunk)
+
+    def send_line(self, line: str) -> None:
+        assert self.connection is not None
+        self.connection.sendall(line.encode("ascii") + b"\r")
+
+    def finish(self, log_path: Path) -> None:
+        """Former inline `finally` cleanup: close, terminate, write the log."""
+        if self.connection is not None:
+            self.connection.close()
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=3)
+        log_path.write_bytes(bytes(self.output))
+
+
+def run_with_ovmf_firmware(
+    firmware: Path,
+    variables_template: Path | None,
+    prefix: str,
+    run: Callable[[tuple[str, ...]], None],
+) -> None:
+    """Run `run` with `-bios` firmware, or a writable OVMF vars copy."""
+    if variables_template is None:
+        run(("-bios", str(firmware)))
+        return
+    TARGET_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=prefix, dir=TARGET_DIR) as directory:
+        variables_copy = Path(directory) / "OVMF_VARS.fd"
+        shutil.copyfile(variables_template, variables_copy)
+        run(
+            (
+                "-drive",
+                f"if=pflash,format=raw,readonly=on,file={firmware}",
+                "-drive",
+                f"if=pflash,format=raw,file={variables_copy}",
+            )
+        )
+
+
 def fd0_smoke_workflow(timeout: int) -> None:
     """Descriptor 0 terminal input: the probe-fd0-input init variant reads
     one line from fd0 and echoes it; this workflow supplies the line over
@@ -1569,83 +1750,25 @@ def fd0_smoke_workflow(timeout: int) -> None:
         build_kernel(("probe-fd0-input",))
         build_image()
         qemu = require_tool("qemu-system-x86_64")
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
-            reservation.bind(("127.0.0.1", 0))
-            port = reservation.getsockname()[1]
-        command = [
-            qemu,
-            "-machine",
-            "q35",
-            "-m",
-            "256M",
-            "-cdrom",
-            str(ISO_PATH),
-            "-boot",
-            "d",
-            "-display",
-            "none",
-            "-monitor",
-            "none",
-            "-chardev",
-            f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
-            "-serial",
-            "chardev:serial0",
-            "-no-reboot",
-            "-no-shutdown",
-        ]
+        port = reserve_socket_port()
+        command = socket_serial_qemu_command(qemu, port, ())
         process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        connection: socket.socket | None = None
-        output = bytearray()
+        session = SerialSession(process, time.monotonic() + timeout)
         try:
-            deadline = time.monotonic() + timeout
-            while connection is None:
-                if process.poll() is not None:
-                    raise BuildError(f"QEMU exited early with status {process.returncode}")
-                try:
-                    connection = socket.create_connection(("127.0.0.1", port), timeout=0.25)
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise BuildError("timed out connecting to the QEMU serial socket")
-                    time.sleep(0.05)
-            connection.settimeout(0.1)
-
-            def wait_for(marker: str) -> None:
-                encoded = marker.encode("latin-1")
-                while encoded not in output:
-                    if process.poll() is not None:
-                        raise BuildError(
-                            f"QEMU exited while waiting for {marker!r} ({process.returncode}):\n"
-                            + output.decode("latin-1")
-                        )
-                    if time.monotonic() >= deadline:
-                        raise BuildError(
-                            f"timed out waiting for {marker!r}:\n" + output.decode("latin-1")
-                        )
-                    try:
-                        chunk = connection.recv(4096)
-                    except TimeoutError:
-                        continue
-                    if chunk:
-                        output.extend(chunk)
+            session.connect(port)
+            connection = session.connection
+            output = session.output
+            wait_for = session.wait_for
 
             wait_for("rustix-init: reading terminal input on descriptor 0")
+            assert connection is not None
             connection.sendall(b"hello-fd0\r")
             wait_for("rustix-init: fd0 read: hello-fd0")
             wait_for("normal-boot userspace passed: init ran, exited, and was reaped before the shell")
             wait_for("root@rustix:/home/rustix# ")
             print("QEMU descriptor-0 terminal input read passed.")
         finally:
-            if connection is not None:
-                connection.close()
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=3)
-            serial_log = TARGET_DIR / "rustix-fd0-serial.log"
-            serial_log.write_bytes(bytes(output))
+            session.finish(TARGET_DIR / "rustix-fd0-serial.log")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
 
@@ -1664,6 +1787,410 @@ def fd0_smoke_workflow(timeout: int) -> None:
             f"descriptor-0 workflow failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after the descriptor-0 test.")
+
+
+def login_smoke_workflow(timeout: int) -> None:
+    """Kernel-mediated login: init sets the rustix password, spawns the
+    login program, and this workflow drives wrong-then-right passwords over
+    the serial socket; login verifies via the kernel, adopts uid 1000,
+    loses shadow access, and execs the installed SDK sample."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-login-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image, sector_count=8192)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+        build_kernel(("probe-login", "qemu-storage"))
+        build_image()
+        qemu = require_tool("qemu-system-x86_64")
+        firmware, variables_template = find_ovmf_firmware()
+
+        def run(firmware_arguments: tuple[str, ...]) -> None:
+            port = reserve_socket_port()
+            command = socket_serial_qemu_command(
+                qemu, port, firmware_arguments, device_arguments, cpu_max=True
+            )
+            process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            session = SerialSession(process, time.monotonic() + timeout)
+            try:
+                session.connect(port)
+                connection = session.connection
+                output = session.output
+                wait_for = session.wait_for
+                send_line = session.send_line
+
+                wait_for("rustix-init: account password set for rustix")
+                wait_for("rustix login: ")
+                send_line("rustix")
+                wait_for("Password: ")
+                send_line("wrong")
+                wait_for("login: incorrect password")
+                wait_for("rustix login: ")
+                send_line("rustix")
+                wait_for("Password: ")
+                send_line("rustix-dev")
+                wait_for("login: verified uid 1000")
+                wait_for("login: shadow read denied for uid 1000")
+                wait_for("rustix@rustix:/home/rustix# ")
+                send_line("pwd")
+                wait_for("\n/home/rustix\n")
+                wait_for("rustix@rustix:/home/rustix# ")
+                send_line("write demo.txt hello-shell")
+                wait_for("(persistent file written)")
+                wait_for("rustix@rustix:/home/rustix# ")
+                send_line("cat demo.txt")
+                wait_for("hello-shell")
+                wait_for("rustix@rustix:/home/rustix# ")
+                # Milestone 6b utilities: ls/cat/cp/mv/mkdir/touch/rm/rmdir/
+                # echo are external programs in /usr/bin found via PATH (the
+                # shell parses these names, then delegates to run_external).
+                # A prompt-only wait would miss a nonzero utility exit (the
+                # shell prints `rustix-shell: {program} exited {status}`),
+                # so expect_clean_prompt captures the segment since the
+                # command was sent (segment_start is session.search_offset
+                # taken just before send_line) and rejects any "exited"
+                # line in it; expect_failed_prompt is the inverse, used to
+                # prove removed paths are really gone after rm/rmdir.
+                def expect_clean_prompt(segment_start: int) -> None:
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    segment = bytes(
+                        session.output[segment_start : session.search_offset]
+                    ).decode("latin-1")
+                    if "exited" in segment:
+                        raise BuildError(
+                            "utility command exited nonzero:\n"
+                            + segment
+                            + "\nSerial output:\n"
+                            + session.output.decode("latin-1")
+                        )
+
+                def expect_failed_prompt(program: str, segment_start: int) -> None:
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    segment = bytes(
+                        session.output[segment_start : session.search_offset]
+                    ).decode("latin-1")
+                    if f"rustix-shell: {program} exited" not in segment:
+                        raise BuildError(
+                            f"expected {program} to fail for a removed path:\n"
+                            + segment
+                            + "\nSerial output:\n"
+                            + session.output.decode("latin-1")
+                        )
+
+                segment_start = session.search_offset
+                send_line("ls")
+                wait_for("demo.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("echo utility-ok")
+                wait_for("utility-ok")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("mkdir subdir")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cp demo.txt subdir/copied.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cat subdir/copied.txt")
+                wait_for("hello-shell")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("mv subdir/copied.txt moved.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("ls moved.txt")
+                wait_for("moved.txt (")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("rm moved.txt")
+                expect_clean_prompt(segment_start)
+                # Absence check: the removed file must really be gone.
+                segment_start = session.search_offset
+                send_line("cat moved.txt")
+                wait_for("cat: moved.txt:")
+                expect_failed_prompt("cat", segment_start)
+                segment_start = session.search_offset
+                send_line("rmdir subdir")
+                expect_clean_prompt(segment_start)
+                # Absence check: the removed directory must really be gone.
+                segment_start = session.search_offset
+                send_line("ls subdir")
+                wait_for("ls: subdir:")
+                expect_failed_prompt("ls", segment_start)
+                segment_start = session.search_offset
+                send_line("touch made.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("ls made.txt")
+                wait_for("made.txt (0 bytes)")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("rm made.txt")
+                expect_clean_prompt(segment_start)
+                # Absence check: the removed file must really be gone.
+                segment_start = session.search_offset
+                send_line("cat made.txt")
+                wait_for("cat: made.txt:")
+                expect_failed_prompt("cat", segment_start)
+                # Quoting: split_words groups "a b" as one argument, so echo
+                # prints `a b c` (unquoted splitting would print `"a b" c`).
+                segment_start = session.search_offset
+                send_line('echo "a b" c')
+                wait_for("a b c")
+                expect_clean_prompt(segment_start)
+                # History: Up-arrow recalls the previous line (`pwd`), and
+                # Enter re-executes it, producing the path a second time.
+                send_line("pwd")
+                wait_for("\n/home/rustix\n")
+                wait_for("rustix@rustix:/home/rustix# ")
+                assert connection is not None
+                connection.sendall(b"\x1b[A\r")
+                wait_for("\n/home/rustix\n")
+                wait_for("rustix@rustix:/home/rustix# ")
+                send_line("rustix-hello via-shell")
+                wait_for("rustix-hello: argv1=via-shell")
+                wait_for("rustix@rustix:/home/rustix# ")
+                send_line("exit")
+                wait_for("rustix-init: login verified identity and execed SDK sample")
+                wait_for("normal-boot userspace passed: init ran, exited, and was reaped before the shell")
+                wait_for("root@rustix:/home/rustix# ")
+                if "rustix-dev" in output.decode("latin-1").split("login: verified")[0].split("Password: ")[-1]:
+                    raise BuildError("password was echoed back on the terminal")
+                print("QEMU kernel-mediated login (wrong then correct password, uid adoption, shadow denial) passed.")
+            finally:
+                session.finish(TARGET_DIR / "rustix-login-serial.log")
+
+        run_with_ovmf_firmware(firmware, variables_template, "ovmf-login-", run)
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"login workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"login workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the login test.")
+
+
+def power_smoke_workflow(timeout: int) -> None:
+    """Root-only power_control (syscall 32) end to end: a uid-1000 login
+    session is denied a direct `shutdown`, then `sudo reboot` (password
+    re-verified in-kernel) flushes and resets the platform — proven by the
+    second boot reaching init again on the same socket — and a second run
+    proves `sudo shutdown` makes QEMU exit via ACPI S5."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-power-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        # Three boots share this disk (reboot phase boots twice); account
+        # rounds rewrite passwd/shadow per boot on append-only RWFS.
+        build_rwfs_image(disk_image, sector_count=16384)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+        build_kernel(("probe-login", "qemu-storage"))
+        build_image()
+        qemu = require_tool("qemu-system-x86_64")
+        firmware, variables_template = find_ovmf_firmware()
+
+        def run(firmware_arguments: tuple[str, ...], phase: str) -> None:
+            port = reserve_socket_port()
+            # No -no-reboot/-no-shutdown: the guest must be able to reset
+            # (phase "reboot") and to power off (phase "shutdown").
+            command = socket_serial_qemu_command(
+                qemu,
+                port,
+                firmware_arguments,
+                device_arguments,
+                cpu_max=True,
+                no_reboot_no_shutdown=False,
+            )
+            process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            session = SerialSession(process, time.monotonic() + timeout)
+            try:
+                session.connect(port)
+                connection = session.connection
+                output = session.output
+                wait_for = session.wait_for
+                send_line = session.send_line
+
+                def drive_login() -> None:
+                    wait_for("rustix-init: account password set for rustix")
+                    wait_for("rustix login: ")
+                    send_line("rustix")
+                    wait_for("Password: ")
+                    send_line("rustix-dev")
+                    wait_for("login: verified uid 1000")
+                    wait_for("rustix@rustix:/home/rustix# ")
+
+                drive_login()
+                if phase == "reboot":
+                    # Direct power control is root-only: uid 1000 is denied.
+                    send_line("shutdown")
+                    wait_for("shutdown: permission denied")
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    send_line("sudo reboot")
+                    wait_for("[sudo] password for rustix: ")
+                    send_line("rustix-dev")
+                    wait_for("power control: reboot requested by root")
+                    # The FADT reset restarts the guest on the same socket:
+                    # init's password-set marker appears a second time.
+                    wait_for("rustix-init: account password set for rustix")
+                elif phase == "shutdown":
+                    send_line("sudo shutdown")
+                    wait_for("[sudo] password for rustix: ")
+                    send_line("rustix-dev")
+                    wait_for("power control: shutdown requested by root")
+                    # ACPI S5 must make QEMU exit on its own.
+                    shutdown_deadline = time.monotonic() + 30
+                    while process.poll() is None:
+                        if time.monotonic() >= shutdown_deadline:
+                            raise BuildError(
+                                "QEMU did not exit after the shutdown request:\n"
+                                + output.decode("latin-1")
+                            )
+                        time.sleep(0.1)
+                    if process.returncode != 0:
+                        raise BuildError(
+                            f"QEMU exited with status {process.returncode} after the shutdown request"
+                        )
+                else:
+                    raise BuildError(f"unknown power-smoke phase {phase!r}")
+            finally:
+                session.finish(TARGET_DIR / f"rustix-power-{phase}-serial.log")
+
+        run_with_ovmf_firmware(
+            firmware, variables_template, "ovmf-power-", lambda fw_args: run(fw_args, "reboot")
+        )
+        run_with_ovmf_firmware(
+            firmware, variables_template, "ovmf-power-", lambda fw_args: run(fw_args, "shutdown")
+        )
+        print("QEMU root-only power control (denied direct shutdown, sudo reboot reset, sudo shutdown S5 exit) passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"power workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"power workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the power test.")
+
+
+def login_delay_smoke_workflow(timeout: int) -> None:
+    """Login-app attempt exhaustion and init fallback (not kernel delay timing).
+
+    Proves the login *app* exhausts its 3 attempts and init falls back to
+    the kernel shell: exactly three prompts, no verification success, then
+    init's failure path back to the kernel shell. The kernel escalating
+    delay policy is covered by host tests (LoginFailureTable in
+    src/accounts.rs), not by this smoke's timing (the delay is far shorter
+    than one PBKDF2 verification under emulation)."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-login-delay-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image, sector_count=8192)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+        build_kernel(("probe-login", "qemu-storage"))
+        build_image()
+        qemu = require_tool("qemu-system-x86_64")
+        firmware, variables_template = find_ovmf_firmware()
+
+        def run(firmware_arguments: tuple[str, ...]) -> None:
+            port = reserve_socket_port()
+            command = socket_serial_qemu_command(
+                qemu, port, firmware_arguments, device_arguments, cpu_max=True
+            )
+            process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            session = SerialSession(process, time.monotonic() + timeout)
+            try:
+                session.connect(port)
+                connection = session.connection
+                output = session.output
+                wait_for = session.wait_for
+                send_line = session.send_line
+
+                wait_for("rustix-init: account password set for rustix")
+                # Exactly three attempts: the login program exits after the
+                # third failure instead of prompting a fourth time. The
+                # cursor-advancing waits make each iteration consume the
+                # next prompt occurrence. This asserts attempt exhaustion
+                # and init fallback only, not kernel delay timing (see the
+                # workflow docstring).
+                for _attempt in range(3):
+                    wait_for("rustix login: ")
+                    send_line("rustix")
+                    wait_for("Password: ")
+                    send_line("wrong")
+                    wait_for("login: incorrect password")
+                # Login exited nonzero; init's wait validation fails and
+                # normal boot falls back to the kernel shell.
+                wait_for("normal-boot userspace launch failed")
+                wait_for("root@rustix:/home/rustix# ")
+                if "login: verified" in output.decode("latin-1"):
+                    raise BuildError("a wrong password was accepted during the delay test")
+                print("QEMU failed-login attempts (three attempts, then init fallback to the kernel shell) passed.")
+            finally:
+                session.finish(TARGET_DIR / "rustix-login-delay-serial.log")
+
+        run_with_ovmf_firmware(firmware, variables_template, "ovmf-login-delay-", run)
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"login-delay workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"login-delay workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the login-delay test.")
 
 
 def userspace_failure_smoke_workflow(timeout: int) -> None:
@@ -1880,6 +2407,9 @@ VERIFY_PARALLEL_JOBS = (
     "process-smoke",
     "sdk-fs-smoke",
     "fd0-smoke",
+    "login-smoke",
+    "power-smoke",
+    "login-delay-smoke",
     "userspace-failure-smoke",
     "user-fault-smoke",
     "acpi-shutdown-smoke",
@@ -2139,11 +2669,30 @@ def main() -> int:
     sdk_fs_smoke = subparsers.add_parser(
         "sdk-fs-smoke", help="verify ABI v1.2 open/write/spawn-by-path launch from persistent RWFS"
     )
-    sdk_fs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    # Account/sudo rounds run several 600k-iteration PBKDF2 hashes under
+    # TCG emulation; the usual 30s per-boot budget is too tight.
+    sdk_fs_smoke.add_argument("--timeout", type=int, default=90, help="per-boot QEMU time limit in seconds")
     fd0_smoke = subparsers.add_parser(
         "fd0-smoke", help="verify descriptor 0 terminal-input reads from a Ring 3 process"
     )
     fd0_smoke.add_argument("--timeout", type=int, default=30, help="QEMU time limit in seconds")
+    login_smoke = subparsers.add_parser(
+        "login-smoke", help="verify kernel-mediated login, credential adoption, and exec of the sample"
+    )
+    # 600k-iteration PBKDF2 x3 under TCG emulation needs well over the
+    # usual 30s smoke budget; the deadline covers the whole login boot.
+    login_smoke.add_argument("--timeout", type=int, default=120, help="per-boot QEMU time limit in seconds")
+    power_smoke = subparsers.add_parser(
+        "power-smoke", help="verify root-only power_control: denied direct shutdown, sudo reboot reset, sudo shutdown exit"
+    )
+    # Two boots with PBKDF2 logins plus a guest reset in between; the
+    # deadline covers each run's whole session.
+    power_smoke.add_argument("--timeout", type=int, default=180, help="per-run QEMU time limit in seconds")
+    login_delay_smoke = subparsers.add_parser(
+        "login-delay-smoke", help="verify login app exhausts three attempts, then init fallback to the kernel shell"
+    )
+    # Boot plus init rounds plus three PBKDF2 verifications under TCG.
+    login_delay_smoke.add_argument("--timeout", type=int, default=180, help="per-run QEMU time limit in seconds")
     userspace_failure_smoke = subparsers.add_parser(
         "userspace-failure-smoke",
         help="inject a normal-boot userspace launch failure and verify the shell fallback",
@@ -2228,6 +2777,18 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             fd0_smoke_workflow(args.timeout)
+        elif args.command == "login-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            login_smoke_workflow(args.timeout)
+        elif args.command == "power-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            power_smoke_workflow(args.timeout)
+        elif args.command == "login-delay-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            login_delay_smoke_workflow(args.timeout)
         elif args.command == "userspace-failure-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

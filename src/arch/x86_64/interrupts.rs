@@ -796,7 +796,23 @@ fn fallback_syscall_result(
             | SyscallRequest::Getcwd { .. }
             | SyscallRequest::SpawnPathArgv { .. }
             | SyscallRequest::ExecPathArgv { .. }
-            | SyscallRequest::Mkdir { .. },
+            | SyscallRequest::Mkdir { .. }
+            | SyscallRequest::VerifyCredentials { .. }
+            | SyscallRequest::SetPassword { .. }
+            | SyscallRequest::CreateAccount { .. }
+            | SyscallRequest::RemoveAccount { .. }
+            | SyscallRequest::SetAccountAdmin { .. }
+            | SyscallRequest::SudoExec { .. }
+            | SyscallRequest::Unlink { .. }
+            | SyscallRequest::Rmdir { .. }
+            | SyscallRequest::ListDirectory { .. }
+            | SyscallRequest::Stat { .. }
+            | SyscallRequest::Seek { .. }
+            | SyscallRequest::PowerControl { .. }
+            | SyscallRequest::Pipe
+            | SyscallRequest::Kill { .. }
+            | SyscallRequest::TryWait { .. }
+            | SyscallRequest::AccountInfo { .. },
         ) => SyscallError::NotSupported.return_value(),
         Err(error) => error.return_value(),
     }

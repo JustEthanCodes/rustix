@@ -24,18 +24,19 @@ use rustix_kernel::time::AtomicTickCounter;
 const MAX_THREADS: usize = rustix_kernel::process::MAX_PROCESSES;
 // Process scheduler stacks stay at four pages, while syscall-entry stacks
 // are 24 pages: the entry stack absorbs filesystem dispatch, whose RWFS
-// commit path frames exceed 64 KiB (by-value metadata copies plus the
-// 32 KiB checkpoint bank buffer) and overflowed four pages into the guard
-// as a double fault in QEMU. Entry stacks are split from scheduler stacks
-// because the candidate builder's 256-mapping budget cannot hold two
-// 32-page stacks per task. Reducing the entry size needs RWFS commit stack
-// slimming first, not just a smaller constant.
+// commit path once framed over 64 KiB (two stacked 32 KiB bank buffers;
+// slimmed in `rwfs` to a 5152-byte encode buffer plus a root-record-only
+// stale check) and overflowed four pages into the guard as a double fault
+// in QEMU. Entry stacks are split from scheduler stacks because the
+// candidate builder's 256-mapping budget cannot hold two 32-page stacks
+// per task.
 #[cfg(any(
     all(target_os = "none", feature = "boot-userspace"),
     feature = "probe-kernel-threads"
 ))]
 const PROCESS_STACK_PAGES: usize = 4;
 /// Per-task TSS.RSP0 syscall-entry stack size; see the note above.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
 const ENTRY_STACK_PAGES: usize = 24;
 const SHELL_STACK_PAGES: usize = 32;
 const THREAD_STACK_STRIDE: u64 = (SHELL_STACK_PAGES as u64 + 1) * PAGE_SIZE;

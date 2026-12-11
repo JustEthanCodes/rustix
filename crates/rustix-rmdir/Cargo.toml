@@ -1,0 +1,14 @@
+[package]
+name = "rustix-rmdir"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix rmdir utility: remove empty directories"
+
+[[bin]]
+name = "rustix-rmdir"
+path = "src/main.rs"
+
+[dependencies]
+librustix = { path = "../librustix" }
