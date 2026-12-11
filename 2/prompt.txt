@@ -1,0 +1,5 @@
+make a file tree of this project excuding target, node_modules and other build atefacts
+
+---
+
+include files too
