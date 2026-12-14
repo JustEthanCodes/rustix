@@ -9,6 +9,7 @@ description = "Rustix tail utility: print the last lines of files"
 [[bin]]
 name = "rustix-tail"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

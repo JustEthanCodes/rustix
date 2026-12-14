@@ -538,6 +538,29 @@ pub(crate) unsafe fn clear_user_syscall_handler() {
     unsafe { runtime.write(None) };
 }
 
+/// Point the assembly active-entry global back at `state` (the caller's
+/// own suspended entry record) before returning to user mode.
+///
+/// The active-entry chain is LIFO by activation, but scheduler
+/// park/resume is not: a task that parks mid-syscall (wait/sleep) can
+/// resume after a sibling that entered and exited in between, leaving
+/// the global naming the sibling's record. Restoring on resume keeps
+/// the next syscall/exception dispatch attributed to the right task.
+///
+/// # Safety
+/// Interrupts must be disabled, `state` must be the live entry record of
+/// the currently running task, and the caller must be about to return
+/// to that task's user mode (or dispatch on its behalf).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+pub(crate) unsafe fn restore_active_user_entry(state: *mut UserEntryState) {
+    // SAFETY: The caller guarantees `state` is the running task's live
+    // record; the assembly reads the global only during that task's
+    // Ring 3 activations.
+    unsafe {
+        core::ptr::addr_of_mut!(RUSTIX_ACTIVE_USER_ENTRY).write(state);
+    }
+}
+
 /// Request the syscall/exception assembly exit path after restoring the kernel root.
 ///
 /// # Safety
@@ -821,7 +844,11 @@ fn fallback_syscall_result(
             | SyscallRequest::ClockTime { .. }
             | SyscallRequest::ListProcesses { .. }
             | SyscallRequest::Sleep { .. }
-            | SyscallRequest::ListDirectoryFrom { .. },
+            | SyscallRequest::ListDirectoryFrom { .. }
+            | SyscallRequest::SetProcessGroup { .. }
+            | SyscallRequest::GetProcessGroup { .. }
+            | SyscallRequest::SpawnPathArgvRemap { .. }
+            | SyscallRequest::TerminalCtrlCPending,
         ) => SyscallError::NotSupported.return_value(),
         Err(error) => error.return_value(),
     }

@@ -11,6 +11,7 @@
 //! Installed as `/usr/bin/sudo`. This process is replaced by the target program on
 //! success (exec semantics), so exit status comes from the target.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_sudo_start);
@@ -60,6 +61,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

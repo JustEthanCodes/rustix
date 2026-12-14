@@ -9,6 +9,7 @@
 //! Installed as `/usr/bin/uname`; exit status is 0 on success, 1 on
 //! failure, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_uname_start);
@@ -82,6 +83,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     0
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -1,6 +1,6 @@
 //! A bounded kernel heap with a static bootstrap arena and optional frame-backed growth.
 //!
-//! The bootstrap arena is 256 KiB and tracks at most 128 allocations. An optional
+//! The bootstrap arena is 256 KiB and tracks at most 512 allocations. An optional
 //! extension maps pages on demand inside a caller-reserved virtual range, with
 //! its own fixed allocation table and a caller-supplied transactional mapper.
 //! Growth is bounded; allocation fails when either arena or metadata is full.
@@ -18,7 +18,7 @@ use core::ptr::NonNull;
 /// Fixed capacity of the initial BSS-backed kernel heap.
 pub const KERNEL_HEAP_CAPACITY: usize = 256 * 1024;
 /// Maximum number of live allocations tracked by the initial kernel heap.
-pub const KERNEL_HEAP_MAX_ALLOCATIONS: usize = 128;
+pub const KERNEL_HEAP_MAX_ALLOCATIONS: usize = 512;
 
 /// The statically allocated heap type used by the kernel binary.
 pub type KernelHeap = LockedHeap<KERNEL_HEAP_CAPACITY, KERNEL_HEAP_MAX_ALLOCATIONS>;

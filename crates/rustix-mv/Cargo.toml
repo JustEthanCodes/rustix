@@ -9,6 +9,7 @@ description = "Rustix mv utility: move a file by copy+unlink (never overwrites)"
 [[bin]]
 name = "rustix-mv"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

@@ -16,9 +16,12 @@ pub const ABI_MAJOR: u16 = 1;
 /// power_control (32); minor 8 adds pipe/kill/try_wait (33–35); minor 9
 /// adds account_info (36); minor 10 adds rename/chmod/getpid/get_credentials/
 /// metadata/clock_time/list_processes/sleep/list_directory_from (37–45) for
-/// the expanded command-utility set. Earlier callers keep working because
-/// no meaning changed.
-pub const ABI_MINOR: u16 = 10;
+/// the expanded command-utility set; minor 11 adds
+/// set_process_group/get_process_group (46–47), spawn_path_argv_remap
+/// (48), terminal_ctrl_c_pending (49), kill targeting a process group
+/// via a negative pid, and the `open` append flag. Earlier callers keep
+/// working because no meaning changed.
+pub const ABI_MINOR: u16 = 11;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -31,11 +34,18 @@ pub const OPEN_FLAG_WRITE: u64 = 1 << 0;
 pub const OPEN_FLAG_CREATE: u64 = 1 << 1;
 /// `open` flag: truncate an existing file (requires `OPEN_FLAG_WRITE`).
 pub const OPEN_FLAG_TRUNCATE: u64 = 1 << 2;
-pub const OPEN_FLAGS_MASK: u64 = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE;
+/// `open` flag: position at end-of-file and keep writes there (requires
+/// `OPEN_FLAG_WRITE`; combined with `OPEN_FLAG_TRUNCATE` is invalid).
+pub const OPEN_FLAG_APPEND: u64 = 1 << 3;
+pub const OPEN_FLAGS_MASK: u64 =
+    OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE | OPEN_FLAG_APPEND;
+/// Maximum `(source fd, target fd)` pairs `spawn_path_argv_remap`
+/// applies to the child. Mirrors `ProcessTable::MAX_FD_REMAPS`.
+pub const MAX_FD_REMAPS: usize = crate::process::ProcessTable::MAX_FD_REMAPS;
 pub const USER_ANONYMOUS_PAGE_BYTES: u64 = crate::paging::PAGE_SIZE;
 pub const MAX_USER_ANONYMOUS_REGION_BYTES: u64 = 1 << 20;
-pub const MAX_SPAWN_IMAGE_BYTES: u64 = 1 << 20;
-pub const MAX_SPAWN_STACK_PAGES: u64 = 16;
+pub const MAX_SPAWN_IMAGE_BYTES: u64 = 1 << 21;
+pub const MAX_SPAWN_STACK_PAGES: u64 = 32;
 pub const USER_SYSCALL_VECTOR: u8 = 0x80;
 pub const USER_DATA_SELECTOR: u16 = 0x2b;
 pub const USER_CODE_SELECTOR: u16 = 0x33;
@@ -96,6 +106,11 @@ pub mod number {
     pub const LIST_PROCESSES: u64 = 43;
     pub const SLEEP: u64 = 44;
     pub const LIST_DIRECTORY_FROM: u64 = 45;
+    // ABI v1.11 process-group / pipeline additions.
+    pub const SET_PROCESS_GROUP: u64 = 46;
+    pub const GET_PROCESS_GROUP: u64 = 47;
+    pub const SPAWN_PATH_ARGV_REMAP: u64 = 48;
+    pub const TERMINAL_CTRL_C_PENDING: u64 = 49;
 }
 
 /// Bytes per `list_directory` record: name[32], kind u8, reserved[7], size u64 LE.
@@ -171,6 +186,9 @@ pub enum SyscallError {
     NoSpace = 16,
     NotDirectory = 17,
     AlreadyExists = 18,
+    // Appended for ABI v1.11 pipe semantics; stable and never reused.
+    WouldBlock = 19,
+    BrokenPipe = 20,
 }
 
 impl SyscallError {
@@ -466,6 +484,9 @@ pub enum SyscallRequest {
         action: u64,
     },
     Pipe,
+    /// Raw signed target: positive is a pid, negative (two's complement
+    /// in the u64 register) is a process-group id (`-pgid`), zero is
+    /// rejected at decode.
     Kill {
         pid: u64,
         signal: u64,
@@ -511,6 +532,22 @@ pub enum SyscallRequest {
         capacity: usize,
         offset_records: u64,
     },
+    SetProcessGroup {
+        pid: u64,
+        pgid: u64,
+    },
+    GetProcessGroup {
+        pid: u64,
+    },
+    SpawnPathArgvRemap {
+        path_address: u64,
+        stack_pages: usize,
+        argv_address: u64,
+        envp_address: u64,
+        remap_address: u64,
+        remap_count: usize,
+    },
+    TerminalCtrlCPending,
 }
 
 /// Wire layout written by `verify_credentials` on success (12 bytes).
@@ -612,6 +649,8 @@ pub fn descriptor_error_to_syscall(error: crate::process::ProcessTableError) -> 
         ProcessTableError::BadFileDescriptor => SyscallError::BadFileDescriptor,
         ProcessTableError::DescriptorTableFull => SyscallError::TooManyOpenFiles,
         ProcessTableError::PipeTableFull => SyscallError::NoSpace,
+        ProcessTableError::PipeEmpty | ProcessTableError::PipeFull => SyscallError::WouldBlock,
+        ProcessTableError::PipeClosed => SyscallError::BrokenPipe,
         ProcessTableError::AlreadyExited | ProcessTableError::InvalidProcess => {
             SyscallError::NoChild
         }
@@ -836,6 +875,9 @@ pub const fn decode_syscall(
             if arguments.rdi == 0
                 || arguments.rsi & !OPEN_FLAGS_MASK != 0
                 || (arguments.rsi & OPEN_FLAG_TRUNCATE != 0 && arguments.rsi & OPEN_FLAG_WRITE == 0)
+                || (arguments.rsi & OPEN_FLAG_APPEND != 0
+                    && (arguments.rsi & OPEN_FLAG_WRITE == 0
+                        || arguments.rsi & OPEN_FLAG_TRUNCATE != 0))
             {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -1041,7 +1083,13 @@ pub const fn decode_syscall(
         }
         number::PIPE => Ok(SyscallRequest::Pipe),
         number::KILL => {
-            if arguments.rdi == 0 || !matches!(arguments.rsi, SIGINT | SIGKILL | SIGTERM) {
+            // Negative targets name a process group; i64::MIN has no
+            // representable positive magnitude and is rejected here.
+            let signed_target = arguments.rdi as i64;
+            if arguments.rdi == 0
+                || signed_target == i64::MIN
+                || !matches!(arguments.rsi, SIGINT | SIGKILL | SIGTERM)
+            {
                 return Err(SyscallError::InvalidArgument);
             }
             Ok(SyscallRequest::Kill {
@@ -1153,6 +1201,31 @@ pub const fn decode_syscall(
                 offset_records: arguments.r10,
             })
         }
+        number::SET_PROCESS_GROUP => Ok(SyscallRequest::SetProcessGroup {
+            pid: arguments.rdi,
+            pgid: arguments.rsi,
+        }),
+        number::GET_PROCESS_GROUP => Ok(SyscallRequest::GetProcessGroup { pid: arguments.rdi }),
+        number::SPAWN_PATH_ARGV_REMAP => {
+            if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
+                return Err(SyscallError::InvalidArgument);
+            }
+            if arguments.r9 > MAX_FD_REMAPS as u64 {
+                return Err(SyscallError::TooBig);
+            }
+            if arguments.r9 > 0 && arguments.rdx == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::SpawnPathArgvRemap {
+                path_address: arguments.rdi,
+                stack_pages: arguments.rsi as usize,
+                argv_address: arguments.r10,
+                envp_address: arguments.r8,
+                remap_address: arguments.rdx,
+                remap_count: arguments.r9 as usize,
+            })
+        }
+        number::TERMINAL_CTRL_C_PENDING => Ok(SyscallRequest::TerminalCtrlCPending),
         _ => Err(SyscallError::NoSys),
     }
 }
@@ -1297,7 +1370,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_000a);
+        assert_eq!(ABI_VERSION, 0x0001_000b);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -1344,6 +1417,10 @@ mod tests {
         assert_eq!(number::LIST_PROCESSES, 43);
         assert_eq!(number::SLEEP, 44);
         assert_eq!(number::LIST_DIRECTORY_FROM, 45);
+        assert_eq!(number::SET_PROCESS_GROUP, 46);
+        assert_eq!(number::GET_PROCESS_GROUP, 47);
+        assert_eq!(number::SPAWN_PATH_ARGV_REMAP, 48);
+        assert_eq!(number::TERMINAL_CTRL_C_PENDING, 49);
         assert_eq!(
             decode_syscall(number::ABI_VERSION, EMPTY_ARGUMENTS),
             Ok(SyscallRequest::AbiVersion)
@@ -1404,12 +1481,14 @@ mod tests {
 
     #[test]
     fn open_decoding_validates_flags_and_path_pointer() {
-        use super::{OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE, OPEN_FLAG_WRITE};
+        use super::{OPEN_FLAG_APPEND, OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE, OPEN_FLAG_WRITE};
         for flags in [
             0,
             OPEN_FLAG_WRITE,
             OPEN_FLAG_CREATE,
             OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE,
+            OPEN_FLAG_WRITE | OPEN_FLAG_APPEND,
+            OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_APPEND,
         ] {
             let arguments = SyscallArguments {
                 rdi: 0x4000,
@@ -1428,7 +1507,12 @@ mod tests {
             (0, 0),
             (0x4000, OPEN_FLAG_TRUNCATE),
             (0x4000, OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE),
-            (0x4000, 1 << 3),
+            (0x4000, OPEN_FLAG_APPEND),
+            (
+                0x4000,
+                OPEN_FLAG_WRITE | OPEN_FLAG_APPEND | OPEN_FLAG_TRUNCATE,
+            ),
+            (0x4000, 1 << 4),
             (0x4000, u64::MAX),
         ] {
             let arguments = SyscallArguments {
@@ -2219,6 +2303,116 @@ mod tests {
                 signal: super::SIGTERM,
             })
         );
+        // Negative targets are process groups (raw two's complement).
+        assert_eq!(
+            decode_syscall(
+                number::KILL,
+                SyscallArguments {
+                    rdi: (-9i64) as u64,
+                    rsi: super::SIGINT,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::Kill {
+                pid: (-9i64) as u64,
+                signal: super::SIGINT,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::KILL,
+                SyscallArguments {
+                    rdi: i64::MIN as u64,
+                    rsi: super::SIGINT,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Err(SyscallError::InvalidArgument)
+        );
+        // ABI 1.11 additions decode with their register layouts.
+        assert_eq!(
+            decode_syscall(
+                number::SET_PROCESS_GROUP,
+                SyscallArguments {
+                    rdi: 3,
+                    rsi: 0,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::SetProcessGroup { pid: 3, pgid: 0 })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::GET_PROCESS_GROUP,
+                SyscallArguments {
+                    rdi: 0,
+                    ..EMPTY_ARGUMENTS
+                }
+            ),
+            Ok(SyscallRequest::GetProcessGroup { pid: 0 })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SPAWN_PATH_ARGV_REMAP,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 4,
+                    rdx: 0x6000,
+                    r10: 0x5000,
+                    r8: 0,
+                    r9: super::MAX_FD_REMAPS as u64,
+                }
+            ),
+            Ok(SyscallRequest::SpawnPathArgvRemap {
+                path_address: 0x4000,
+                stack_pages: 4,
+                argv_address: 0x5000,
+                envp_address: 0,
+                remap_address: 0x6000,
+                remap_count: super::MAX_FD_REMAPS,
+            })
+        );
+        for (arguments, expected) in [
+            (
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 4,
+                    rdx: 0x6000,
+                    r9: super::MAX_FD_REMAPS as u64 + 1,
+                    ..EMPTY_ARGUMENTS
+                },
+                Err(SyscallError::TooBig),
+            ),
+            (
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 4,
+                    rdx: 0,
+                    r9: 1,
+                    ..EMPTY_ARGUMENTS
+                },
+                Err(SyscallError::InvalidArgument),
+            ),
+            (
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: super::MAX_SPAWN_STACK_PAGES + 1,
+                    rdx: 0x6000,
+                    r9: 0,
+                    ..EMPTY_ARGUMENTS
+                },
+                Err(SyscallError::InvalidArgument),
+            ),
+        ] {
+            assert_eq!(
+                decode_syscall(number::SPAWN_PATH_ARGV_REMAP, arguments),
+                expected
+            );
+        }
+        assert_eq!(
+            decode_syscall(number::TERMINAL_CTRL_C_PENDING, EMPTY_ARGUMENTS),
+            Ok(SyscallRequest::TerminalCtrlCPending)
+        );
         for bad in [
             SyscallArguments {
                 rdi: 0,
@@ -2323,7 +2517,7 @@ mod tests {
             Err(SyscallError::TooBig)
         );
         assert_eq!(
-            decode_syscall(number::LIST_DIRECTORY_FROM + 1, EMPTY_ARGUMENTS),
+            decode_syscall(number::TERMINAL_CTRL_C_PENDING + 1, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
     }
@@ -2594,9 +2788,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–45 are assigned ABI v1.2–v1.10 numbers; 46 is unassigned.
+        // 12–49 are assigned ABI v1.2–v1.11 numbers; 50 is unassigned.
         assert_eq!(
-            decode_syscall(46, EMPTY_ARGUMENTS),
+            decode_syscall(50, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

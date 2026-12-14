@@ -9,6 +9,7 @@ description = "Rustix id utility: print caller uid/gid and account name"
 [[bin]]
 name = "rustix-id"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

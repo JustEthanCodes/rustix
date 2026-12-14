@@ -93,7 +93,7 @@ successful RWFS mount (QEMU `qemu-storage` path):
    `/home/rustix` (0700) with the standard skeleton subdirectories
    `Apps`, `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`,
    `.bin`, `.config`, `.local` (all 0700), plus `/var/log` (0755) for the
-   sudo audit log — 18 of RWFS's 64 inodes.
+   sudo audit log — 18 of RWFS's 128 inodes.
 3. Every creation is an individual RWFS checkpoint commit, so an
    interrupted provisioning resumes by creating only what is missing
    (`ensure_dir`/`ensure_file` skip existing entries).
@@ -152,3 +152,29 @@ Note: the kernel (ring-0) shell intentionally runs as root
 the login-delay fallback to the kernel shell therefore lands as root. This
 is an explicit decision under the documented ring-0 non-isolation policy,
 not an authenticated login.
+
+## Account recovery policy (M6b decision; media mechanics are Milestone 12)
+
+The recovery design decided here, with the media mechanics deferred to
+the Milestone 12 installer/boot layout:
+
+- Designated, administrator-controlled recovery media boots a separate
+  recovery environment that mounts the RWFS volume and resets any local
+  account — including an administrator account — through the existing
+  root-only `set_password` primitive (syscall 22), run in the recovery
+  environment's trusted boot context the way init/login already run as
+  the trusted boot processes.
+- The initial design has **no separate recovery secret**: possession of
+  the media is the authority. Losing control of the media is therefore
+  equivalent to losing every account, by design.
+- Recovery media by itself does **not** protect against physical
+  attackers: anyone who can boot alternate media or read the disk
+  directly can read or replace files offline, and Rustix has no disk
+  encryption or secure boot yet (both are Milestone 12). The media must
+  be physically controlled like a root password written down.
+- There is deliberately **no recovery backdoor reachable from a normal
+  boot**: normal login still refuses direct root authentication and
+  `set_password` stays root-only, so no unauthenticated reset path
+  exists in the installed system. In particular, no boot-mode flag or
+  alternate-boot password bypass will be added until the installer
+  defines what booting the recovery environment physically means.

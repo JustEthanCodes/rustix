@@ -9,6 +9,7 @@ description = "Rustix userspace shell: Crabshell grammar over librustix syscalls
 [[bin]]
 name = "rustix-shell"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 crabshell = { path = "../crabshell" }

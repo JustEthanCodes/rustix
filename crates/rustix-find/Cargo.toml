@@ -9,6 +9,7 @@ description = "Rustix find utility: walk a directory tree"
 [[bin]]
 name = "rustix-find"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

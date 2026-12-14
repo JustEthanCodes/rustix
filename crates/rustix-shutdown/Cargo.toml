@@ -9,6 +9,7 @@ description = "Rustix shutdown utility: flush writable mounts and power off via 
 [[bin]]
 name = "rustix-shutdown"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

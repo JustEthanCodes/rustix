@@ -9,6 +9,7 @@ description = "Rustix rmdir utility: remove empty directories"
 [[bin]]
 name = "rustix-rmdir"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

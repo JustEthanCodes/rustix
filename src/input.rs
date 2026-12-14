@@ -74,6 +74,33 @@ impl<const CAPACITY: usize> ByteRing<CAPACITY> {
         Some(byte)
     }
 
+    /// Remove the first queued occurrence of `wanted`, preserving the
+    /// order of every other byte, and report whether one was present.
+    /// Used by the terminal `^C` poll: the byte is consumed as a signal
+    /// request without stealing the child's other queued input.
+    ///
+    /// Precondition: the caller is the sole consumer and the producer
+    /// cannot interleave (in the kernel this runs from IF-clear syscall
+    /// dispatch, the same quiescence the fd0 read path relies on). The
+    /// pop/repush is not safe against a concurrently pushing producer.
+    pub fn take_first_matching(&self, wanted: u8) -> bool {
+        let mut held = [0u8; CAPACITY];
+        let mut held_len = 0usize;
+        let mut found = false;
+        while let Some(byte) = self.try_pop() {
+            if !found && byte == wanted {
+                found = true;
+                continue;
+            }
+            held[held_len] = byte;
+            held_len += 1;
+        }
+        for byte in &held[..held_len] {
+            debug_assert!(self.try_push(*byte));
+        }
+        found
+    }
+
     pub fn overflow_count(&self) -> usize {
         self.overflows.load(Ordering::Acquire)
     }
@@ -144,6 +171,25 @@ mod tests {
         assert_eq!(queue.try_pop(), Some(b'c'));
         assert_eq!(queue.try_pop(), Some(b'd'));
         assert_eq!(queue.try_pop(), None);
+    }
+
+    #[test]
+    fn take_first_matching_removes_only_the_first_occurrence_in_order() {
+        let queue = ByteRing::<8>::new();
+        assert!(!queue.take_first_matching(3));
+        for byte in [b'a', 3, b'b', 3, b'c'] {
+            assert!(queue.try_push(byte));
+        }
+        assert!(queue.take_first_matching(3));
+        assert_eq!(queue.try_pop(), Some(b'a'));
+        assert_eq!(queue.try_pop(), Some(b'b'));
+        assert_eq!(queue.try_pop(), Some(3));
+        assert_eq!(queue.try_pop(), Some(b'c'));
+        assert_eq!(queue.try_pop(), None);
+        // Missing byte: queue untouched.
+        assert!(queue.try_push(b'x'));
+        assert!(!queue.take_first_matching(3));
+        assert_eq!(queue.try_pop(), Some(b'x'));
     }
 
     #[test]

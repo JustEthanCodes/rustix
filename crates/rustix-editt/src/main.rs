@@ -21,6 +21,7 @@
 //! Installed as `/usr/bin/editt`; exit status is 0 on clean exit, 1 on
 //! load failure, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_editt_start);
@@ -712,6 +713,7 @@ fn line_start_n(buffer: &[u8], line: usize, len: usize) -> usize {
     len
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

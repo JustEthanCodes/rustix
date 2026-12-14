@@ -9,6 +9,7 @@ description = "Rustix cat utility: stream files to stdout"
 [[bin]]
 name = "rustix-cat"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

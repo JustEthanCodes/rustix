@@ -1623,7 +1623,8 @@ pub fn validate_mapping_range(
 /// Raised 32 → 64: the Limine clone (~24 tables) plus pre-created thread
 /// stack windows and heap-growth tables exhausted 32 in the OVMF login
 /// build (`TableCapacity` mapping the init task's entry stack).
-pub const MAX_CANDIDATE_PAGE_TABLE_PAGES: usize = 64;
+/// Raised 64 → 128 alongside the other fixed-capacity raises.
+pub const MAX_CANDIDATE_PAGE_TABLE_PAGES: usize = 128;
 /// Maximum number of allocator-owned leaf frames tracked by a candidate hierarchy.
 pub const MAX_CANDIDATE_MAPPINGS: usize = 512;
 
@@ -5091,7 +5092,11 @@ mod tests {
         let mut roots =
             ProcessAddressSpaceRoots::new(&shared, &mut process_memory, config).unwrap();
         let process = roots.create(&mut allocator).unwrap();
-        for index in 0..31u64 {
+        // 1 GiB-spaced mappings: the first uses 3 private tables
+        // (L3/L2/L1), each later one 2 more (its own L2+L1), so this
+        // count exactly fills MAX_PROCESS_PRIVATE_TABLES.
+        let full_index = ((super::MAX_PROCESS_PRIVATE_TABLES - 3) / 2 + 1) as u64;
+        for index in 0..full_index {
             let frame = allocator.allocate().unwrap();
             let address = 0x4000_0000 + index * (1u64 << 30);
             let (mapping, attributes) = candidate_mapping(
@@ -5111,7 +5116,7 @@ mod tests {
         let frame = allocator.allocate().unwrap();
         let (mapping, attributes) = candidate_mapping(
             &frame,
-            0x4000_0000 + 31 * (1u64 << 30),
+            0x4000_0000 + full_index * (1u64 << 30),
             PagePermissions {
                 writable: true,
                 executable: false,
@@ -7380,7 +7385,11 @@ mod tests {
 
     #[test]
     fn candidate_release_failure_retains_owned_frames_for_retry() {
-        const TOTAL_FRAMES: usize = 513;
+        // One candidate root frame plus twice the free-range table
+        // capacity: freeing every other frame fragments the free ranges
+        // into exactly MAX_FRAME_RANGES entries, so the candidate's
+        // release has nowhere to return its root frame.
+        const TOTAL_FRAMES: usize = 2 * crate::frame::MAX_FRAME_RANGES + 1;
         let mut allocator = candidate_allocator(TOTAL_FRAMES);
         let mut memory = CandidateTestMemory::new();
         let candidate =

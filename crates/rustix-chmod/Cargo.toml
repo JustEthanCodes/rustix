@@ -9,6 +9,7 @@ description = "Rustix chmod utility: change file mode bits"
 [[bin]]
 name = "rustix-chmod"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

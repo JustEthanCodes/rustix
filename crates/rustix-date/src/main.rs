@@ -8,6 +8,7 @@
 //! than silently misformatted. Installed as `/usr/bin/date`; exit status
 //! is 0 on success, 1 when the clock is unavailable, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_date_start);
@@ -40,6 +41,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     0
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -9,6 +9,7 @@
 //! inode limits apply). Installed as `/usr/bin/find`; exit status is 0
 //! on success, 1 on failure, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_find_start);
@@ -110,6 +111,7 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     p == pattern.len()
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

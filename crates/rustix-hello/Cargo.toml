@@ -9,6 +9,7 @@ description = "Standalone librustix sample application for Rustix"
 [[bin]]
 name = "rustix-hello"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

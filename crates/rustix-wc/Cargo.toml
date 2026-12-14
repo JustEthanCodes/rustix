@@ -9,6 +9,7 @@ description = "Rustix wc utility: count lines, words, and bytes"
 [[bin]]
 name = "rustix-wc"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

@@ -9,6 +9,7 @@ description = "Rustix env utility: print the process environment"
 [[bin]]
 name = "rustix-env"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

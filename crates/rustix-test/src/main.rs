@@ -14,6 +14,7 @@
 //! a usage error. In `[` mode (argv[0] basename `[`) the last operand must
 //! be `]`. Installed as `/usr/bin/test` and `/usr/bin/[`.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_test_start);
@@ -122,6 +123,7 @@ fn parse_i64(text: &str) -> Option<i64> {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

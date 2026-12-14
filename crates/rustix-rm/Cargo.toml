@@ -9,6 +9,7 @@ description = "Rustix rm utility: remove files"
 [[bin]]
 name = "rustix-rm"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

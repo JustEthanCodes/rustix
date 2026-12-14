@@ -1113,7 +1113,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         release_candidate_after_probe_failure(candidate, &mut boot_info.frame_allocator);
     }
     #[cfg(any(
-        feature = "boot-userspace",
+        all(target_os = "none", feature = "boot-userspace"),
         feature = "probe-acpi-shutdown",
         feature = "probe-acpi-reboot"
     ))]
@@ -1159,7 +1159,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
                     control.reset_register()
                 );
                 #[cfg(any(
-                    feature = "boot-userspace",
+                    all(target_os = "none", feature = "boot-userspace"),
                     feature = "probe-acpi-shutdown",
                     feature = "probe-acpi-reboot"
                 ))]
@@ -2912,6 +2912,11 @@ struct ActiveUserProcessSyscallContext {
     process_cr3: u64,
     kernel_entry_stack_top: u64,
     runtime_pointer: *mut (),
+    /// This task's `UserEntryState` record (installed by
+    /// `run_user_process_task` before `enter_user`); restored into the
+    /// assembly active-entry global whenever the task resumes from a
+    /// mid-syscall park, whose activation order is not LIFO.
+    entry_state: *mut arch::x86_64::interrupts::UserEntryState,
     user_frame: rustix_kernel::syscall::ValidatedUserIretFrame,
     slots: *mut ProcessTaskSlot,
     task_slot: usize,
@@ -2952,10 +2957,6 @@ fn finish_active_user_process<M: rustix_kernel::paging::CandidatePageTableMemory
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
-    kprintln!(
-        "debug finish pid={} status={status}",
-        state.process_id.as_u64()
-    );
     // SAFETY: The process table remains live through this synchronous entry.
     if unsafe { &mut *state.process_table }
         .exit(state.process_id, status)
@@ -3187,6 +3188,25 @@ extern "C" fn dispatch_active_user_process_syscall(
             envp_address,
         );
     }
+    if let SyscallRequest::SpawnPathArgvRemap {
+        path_address,
+        stack_pages,
+        argv_address,
+        envp_address,
+        remap_address,
+        remap_count,
+    } = request
+    {
+        return dispatch_user_spawn_path_argv_remap(
+            state_ptr,
+            path_address,
+            stack_pages,
+            argv_address,
+            envp_address,
+            remap_address,
+            remap_count,
+        );
+    }
     if let SyscallRequest::ExecPathArgv {
         path_address,
         stack_pages,
@@ -3304,6 +3324,15 @@ extern "C" fn dispatch_active_user_process_syscall(
     }
     if let SyscallRequest::Kill { pid, signal } = request {
         return dispatch_user_kill(state_ptr, pid, signal);
+    }
+    if let SyscallRequest::SetProcessGroup { pid, pgid } = request {
+        return dispatch_user_set_process_group(state_ptr, pid, pgid);
+    }
+    if let SyscallRequest::GetProcessGroup { pid } = request {
+        return dispatch_user_get_process_group(state_ptr, pid);
+    }
+    if let SyscallRequest::TerminalCtrlCPending = request {
+        return dispatch_user_terminal_ctrl_c_pending(state_ptr);
     }
     if let SyscallRequest::PowerControl { action } = request {
         return dispatch_user_power_control(state_ptr, action);
@@ -3523,6 +3552,10 @@ extern "C" fn dispatch_active_user_process_syscall(
         | SyscallRequest::Chmod { .. }
         | SyscallRequest::Metadata { .. }
         | SyscallRequest::ListDirectoryFrom { .. }
+        | SyscallRequest::SetProcessGroup { .. }
+        | SyscallRequest::GetProcessGroup { .. }
+        | SyscallRequest::SpawnPathArgvRemap { .. }
+        | SyscallRequest::TerminalCtrlCPending
         | SyscallRequest::Sleep { .. } => {
             unreachable!("filesystem calls are dispatched before mutable borrows")
         }
@@ -3570,7 +3603,7 @@ fn dispatch_user_spawn(
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[]);
+    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[], &[]);
     switch_kernel_to_process_root(state, roots);
     match result {
         Ok(pid) => pid as i64,
@@ -3793,6 +3826,7 @@ fn open_on_fs(
     let writable = flags & rustix_kernel::syscall::OPEN_FLAG_WRITE != 0;
     let create = flags & rustix_kernel::syscall::OPEN_FLAG_CREATE != 0;
     let truncate = flags & rustix_kernel::syscall::OPEN_FLAG_TRUNCATE != 0;
+    let append = flags & rustix_kernel::syscall::OPEN_FLAG_APPEND != 0;
     let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
     let node = if create {
         let (parent, name) = fs
@@ -3830,15 +3864,30 @@ fn open_on_fs(
     // SAFETY: The process table remains live and IF is clear for this
     // synchronous single-vCPU dispatch.
     let table = unsafe { &mut *state.process_table };
-    table
-        .open_file(
-            state.process_id,
-            FileBackend::Rwfs,
-            node.index() as u64,
-            true,
-            writable,
-        )
-        .map_err(rustix_kernel::syscall::descriptor_error_to_syscall)
+    let fd = table.open_file(
+        state.process_id,
+        FileBackend::Rwfs,
+        node.index() as u64,
+        true,
+        writable,
+    );
+    let fd = match fd {
+        Ok(fd) => fd,
+        Err(error) => {
+            return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
+        }
+    };
+    // Append positioning: the fresh description starts at offset 0, so
+    // positioning at the size captured above places every write at EOF
+    // (decode rejects append+truncate, so `metadata.size` is current).
+    // Sequential writes then stay at EOF via the shared offset, which
+    // is exactly the RWFS append-extend fast path's precondition.
+    if append {
+        table
+            .advance_file_offset(state.process_id, fd, metadata.size)
+            .map_err(rustix_kernel::syscall::descriptor_error_to_syscall)?;
+    }
+    Ok(fd)
 }
 
 /// Open a file by path (syscall 12) on the default RWFS root.
@@ -4297,6 +4346,56 @@ fn copy_user_string_array(
         lens[index] = len;
     }
     Err(SyscallError::TooBig)
+}
+
+/// Copy a spawn-remap array of `(source fd, target fd)` u64 pairs from
+/// user memory. Count was decode-bounded to `MAX_FD_REMAPS`; the byte
+/// range is overflow-checked and each pair is preflighted by the copy.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn copy_user_fd_remaps(
+    state: &ActiveUserProcessSyscallContext,
+    array_address: u64,
+    count: usize,
+    storage: &mut [[u64; 2]; rustix_kernel::syscall::MAX_FD_REMAPS],
+) -> Result<usize, rustix_kernel::syscall::SyscallError> {
+    use rustix_kernel::syscall::SyscallError;
+
+    if count == 0 {
+        return Ok(0);
+    }
+    debug_assert!(count <= rustix_kernel::syscall::MAX_FD_REMAPS);
+    if array_address == 0
+        || array_address
+            .checked_add((count as u64).saturating_mul(16))
+            .is_none()
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let roots = active_roots(state);
+    let Some(user_memory) = active_user_memory(state) else {
+        return Err(SyscallError::Io);
+    };
+    for index in 0..count {
+        let mut pair = [0u8; 16];
+        // SAFETY: Destination is a kernel stack buffer; the array range
+        // was overflow-checked and the copy is preflighted whole.
+        match unsafe {
+            roots.copy_from_user(
+                state.process,
+                array_address + (index as u64) * 16,
+                &mut pair,
+                user_memory,
+            )
+        } {
+            Ok(16) => {}
+            _ => return Err(SyscallError::Fault),
+        }
+        storage[index] = [
+            u64::from_le_bytes(pair[0..8].try_into().unwrap()),
+            u64::from_le_bytes(pair[8..16].try_into().unwrap()),
+        ];
+    }
+    Ok(count)
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -4996,8 +5095,26 @@ fn dispatch_user_metadata(
 /// Park the calling process for `nanos` (syscall 44), converting to
 /// nominal 100 Hz PIT ticks (rounded up). Mirrors the blocking-wait
 /// pattern: switch to the kernel root, block on the timer queue, then
-/// restore the entry stack and the process root. A pending signal is
-/// delivered at the *next* syscall entry after the sleep completes.
+/// restore the entry stack and the process root. The park runs in
+/// 100 ms slices so a signal queued meanwhile wakes the sleep at the
+/// next slice boundary; delivery still happens at the *next* syscall
+/// entry after this call returns.
+/// Repoint the assembly active-entry global at this task's user-entry
+/// record after any park that let sibling tasks enter or exit (entry
+/// activation order is not LIFO). Every resume-from-park path must call
+/// this before returning to user mode; `entry_state` is null for tasks
+/// without a user entry record.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn restore_active_user_entry_for(state_ptr: *const ActiveUserProcessSyscallContext) {
+    // SAFETY: IF is clear and the caller's task record is live in its
+    // frame for the duration of the syscall dispatch.
+    let entry_state = unsafe { core::ptr::addr_of!((*state_ptr).entry_state).read() };
+    if !entry_state.is_null() {
+        // SAFETY: IF clear; this task's record is live in its frame.
+        unsafe { arch::x86_64::interrupts::restore_active_user_entry(entry_state) };
+    }
+}
+
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn dispatch_user_sleep(state_ptr: *mut ActiveUserProcessSyscallContext, nanos: u64) -> i64 {
     use rustix_kernel::syscall::SyscallError;
@@ -5030,17 +5147,27 @@ fn dispatch_user_sleep(state_ptr: *mut ActiveUserProcessSyscallContext, nanos: u
     let roots = unsafe { &mut *roots_ptr };
     let state = unsafe { &*state_ptr };
     switch_process_to_kernel_root(state, roots);
-    kprintln!(
-        "debug sleep park pid={} ticks={ticks}",
-        state.process_id.as_u64()
-    );
+    // Park in slices: each slice blocks on the timer queue, and between
+    // slices the pending-signal bit is rechecked so a queued signal
+    // (e.g. SIGINT from the shell's Ctrl+C poll) wakes the sleep
+    // promptly instead of at the full deadline. The kernel root stays
+    // active across slices; entry-stack/root restoration is final-only.
     // SAFETY: The runtime belongs to this pinned scheduler task set; this
     // syscall is IF-disabled and may suspend only the current task.
-    let slept = unsafe { crate::kernel_threads::sleep_current_for_ticks(runtime_pointer, ticks) };
-    kprintln!(
-        "debug sleep wake pid={} slept={slept}",
-        state.process_id.as_u64()
-    );
+    const SLEEP_SLICE_TICKS: u64 = 10; // 100 ms at nominal 100 Hz
+    let mut remaining = ticks;
+    let mut slept = true;
+    while remaining > 0 {
+        let slice = remaining.min(SLEEP_SLICE_TICKS);
+        slept = unsafe { crate::kernel_threads::sleep_current_for_ticks(runtime_pointer, slice) };
+        if !slept {
+            break;
+        }
+        remaining -= slice;
+        if unsafe { &*state.process_table }.has_pending_signal(state.process_id) {
+            break;
+        }
+    }
     if unsafe {
         arch::x86_64::interrupts::set_kernel_entry_stack(entry_stack_top, virtual_address_bits)
     }
@@ -5051,6 +5178,9 @@ fn dispatch_user_sleep(state_ptr: *mut ActiveUserProcessSyscallContext, nanos: u
     let roots = unsafe { &mut *roots_ptr };
     let state = unsafe { &*state_ptr };
     switch_kernel_to_process_root(state, roots);
+    // Resume-from-park: repoint the active-entry global at this task's
+    // record (a sibling may have entered/exited while parked).
+    restore_active_user_entry_for(state_ptr);
     if slept {
         0
     } else {
@@ -5207,6 +5337,30 @@ fn dispatch_user_kill(
     let Some(caller) = table.credentials(state.process_id) else {
         return SyscallError::Io.return_value();
     };
+    // Decode already restricts to the v1 signal set; this conversion is
+    // the typed boundary, not a re-validation. (Computed here so the
+    // group branch below shares it.)
+    let Some(signal) = rustix_kernel::process::Signal::from_raw(signal as u32) else {
+        return SyscallError::Io.return_value();
+    };
+    // Negative targets signal a whole process group (every member the
+    // caller may signal; -EACCES only when none are permitted).
+    let signed_target = pid as i64;
+    if signed_target < 0 {
+        let pgid = signed_target.unsigned_abs();
+        return match unsafe { &mut *state.process_table }.send_signal_to_group(
+            state.process_id,
+            pgid,
+            signal,
+        ) {
+            Ok(_) => 0,
+            Err(ProcessTableError::InvalidProcess) => SyscallError::NoChild.return_value(),
+            Err(ProcessTableError::PermissionDenied) => {
+                SyscallError::PermissionDenied.return_value()
+            }
+            Err(_) => SyscallError::Io.return_value(),
+        };
+    }
     let target_pid = rustix_kernel::process::ProcessId::from_raw(pid);
     let Some(target) = table.credentials(target_pid) else {
         return SyscallError::NoChild.return_value();
@@ -5214,11 +5368,6 @@ fn dispatch_user_kill(
     if !rustix_kernel::process::can_signal(caller, target) {
         return SyscallError::PermissionDenied.return_value();
     }
-    // Decode already restricts to the v1 signal set; this conversion is
-    // the typed boundary, not a re-validation.
-    let Some(signal) = rustix_kernel::process::Signal::from_raw(signal as u32) else {
-        return SyscallError::Io.return_value();
-    };
     match unsafe { &mut *state.process_table }.send_signal(target_pid, signal) {
         Ok(()) => 0,
         Err(ProcessTableError::AlreadyExited | ProcessTableError::InvalidProcess) => {
@@ -5226,6 +5375,79 @@ fn dispatch_user_kill(
         }
         Err(ProcessTableError::InvalidSignal) => SyscallError::InvalidArgument.return_value(),
         Err(_) => SyscallError::Io.return_value(),
+    }
+}
+
+/// Move a process into a process group (syscall 46): `pid == 0` is the
+/// caller, `pgid == 0` is the target's own pid (new group). The table
+/// enforces the v1 authorization/group rules; errors map like kill's.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_set_process_group(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    pid: u64,
+    pgid: u64,
+) -> i64 {
+    use rustix_kernel::process::ProcessTableError;
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let target = if pid == 0 {
+        state.process_id
+    } else {
+        rustix_kernel::process::ProcessId::from_raw(pid)
+    };
+    match unsafe { &mut *state.process_table }.set_process_group(state.process_id, target, pgid) {
+        Ok(resolved) => resolved as i64,
+        Err(ProcessTableError::PermissionDenied) => SyscallError::PermissionDenied.return_value(),
+        Err(ProcessTableError::InvalidProcessGroup) => SyscallError::InvalidArgument.return_value(),
+        Err(ProcessTableError::InvalidProcess | ProcessTableError::AlreadyExited) => {
+            SyscallError::NoChild.return_value()
+        }
+        Err(_) => SyscallError::Io.return_value(),
+    }
+}
+
+/// Report a process's group (syscall 47): `pid == 0` is the caller.
+/// Any process may query any other pid's group in v1 (like `ps`).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_get_process_group(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    pid: u64,
+) -> i64 {
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let target = if pid == 0 {
+        state.process_id
+    } else {
+        rustix_kernel::process::ProcessId::from_raw(pid)
+    };
+    match unsafe { &*state.process_table }.process_group(target) {
+        Some(pgid) => pgid as i64,
+        None => SyscallError::NoChild.return_value(),
+    }
+}
+
+/// Consume one queued terminal `^C` if present (syscall 49), returning
+/// 1 when a byte was taken. This is the foreground shell's Ctrl+C
+/// poll: it never touches other queued input, so a foreground child's
+/// stdin stays intact. Runs IF-clear like all dispatch, satisfying
+/// `ByteRing::take_first_matching`'s quiescence precondition. Bytes
+/// still in the UART hardware FIFO are only seen once the IRQ path
+/// has drained them into the queue.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_terminal_ctrl_c_pending(state_ptr: *mut ActiveUserProcessSyscallContext) -> i64 {
+    if unsafe { state_ptr.as_ref() }.is_none() {
+        return rustix_kernel::syscall::SyscallError::Io.return_value();
+    }
+    if rustix_kernel::input::UART_INPUT.take_first_matching(0x03) {
+        1
+    } else {
+        0
     }
 }
 
@@ -5988,8 +6210,9 @@ fn dispatch_user_sudo_exec(
 
 /// Resolve a launch path: paths containing `/` resolve normally against
 /// cwd; slash-less names use executable search over `/usr/bin`, then
-/// `/bin` (current directory is never searched). Directories found during
-/// search are skipped unless nothing else matches.
+/// `/bin` (current directory is never searched). Directories and
+/// not-executable files found during search are skipped unless nothing
+/// else matches (`-EACCES` outranks `-EISDIR`, which outranks `-ENOENT`).
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn resolve_spawn_target(
     fs: &rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
@@ -6005,6 +6228,7 @@ fn resolve_spawn_target(
             .map_err(rwfs_error_to_syscall);
     }
     let mut saw_directory = false;
+    let mut saw_nonexecutable = false;
     for directory in ["/usr/bin", "/bin"] {
         let mut candidate = [0u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
         let Some(len) = rustix_kernel::process::join_path_into(
@@ -6027,13 +6251,33 @@ fn resolve_spawn_target(
                     saw_directory = true;
                     continue;
                 }
-                return Ok(node);
+                // Execute permission decides launch candidacy during
+                // search (execvp-style): a found-but-not-executable
+                // candidate does not shadow later directories; if no
+                // candidate launches, -EACCES is reported below.
+                match fs.check_access(
+                    node,
+                    credentials,
+                    rustix_kernel::permissions::Access::Execute,
+                ) {
+                    Ok(()) => return Ok(node),
+                    Err(CheckpointError::PermissionDenied) => {
+                        saw_nonexecutable = true;
+                        continue;
+                    }
+                    Err(error) => return Err(rwfs_error_to_syscall(error)),
+                }
             }
             Err(CheckpointError::NotFound) => continue,
             Err(error) => return Err(rwfs_error_to_syscall(error)),
         }
     }
-    Err(if saw_directory {
+    // Precedence when nothing launched: a found-but-not-executable
+    // candidate (-EACCES) outranks a directory (-EISDIR), which
+    // outranks not-found (-ENOENT).
+    Err(if saw_nonexecutable {
+        SyscallError::PermissionDenied
+    } else if saw_directory {
         SyscallError::IsDirectory
     } else {
         SyscallError::NoSuchFileOrDirectory
@@ -6041,9 +6285,11 @@ fn resolve_spawn_target(
 }
 
 /// Load a named RWFS file into the spawn staging buffer with the kernel
-/// root active, returning its byte length. Execute permission is not
-/// enforced anywhere yet: no mode-setting syscall exists to set one, and
-/// neither this loader nor the userspace shell's PATH search checks it.
+/// root active, returning its byte length. The caller must hold execute
+/// permission on the file (root needs at least one execute bit; see
+/// `permissions::allows`): by-path launch requires it, and the loader's
+/// read additionally requires read permission, so non-root callers
+/// effectively need R+X. Spawn-from-memory takes no inode and is exempt.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn load_path_image(
     state: &mut ActiveUserProcessSyscallContext,
@@ -6065,6 +6311,12 @@ fn load_path_image(
     if metadata.size > rustix_kernel::syscall::MAX_SPAWN_IMAGE_BYTES {
         return Err(SyscallError::TooBig);
     }
+    fs.check_access(
+        node,
+        credentials,
+        rustix_kernel::permissions::Access::Execute,
+    )
+    .map_err(rwfs_error_to_syscall)?;
     let size = metadata.size as usize;
     // SAFETY: Staging is kernel-owned BSS sized for the spawn-image bound;
     // `size` was checked against it above.
@@ -6090,7 +6342,7 @@ fn dispatch_user_spawn_path(
     path_address: u64,
     stack_pages: usize,
 ) -> i64 {
-    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[])
+    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[], &[])
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -6129,6 +6381,62 @@ fn dispatch_user_spawn_path_argv(
         stack_pages,
         &argv[..argc],
         &envp[..envc],
+        &[],
+    )
+}
+
+/// Spawn by path with argv/env plus spawn-time descriptor remaps
+/// (syscall 48): the child's inherited descriptor table is adjusted
+/// by the copied `(source, target)` pairs before the task is
+/// published (see `ProcessTable::apply_descriptor_remap`).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+#[allow(clippy::too_many_arguments)]
+fn dispatch_user_spawn_path_argv_remap(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    path_address: u64,
+    stack_pages: usize,
+    argv_address: u64,
+    envp_address: u64,
+    remap_address: u64,
+    remap_count: usize,
+) -> i64 {
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let mut remap_storage = [[0u64; 2]; rustix_kernel::syscall::MAX_FD_REMAPS];
+    let remap_count =
+        match copy_user_fd_remaps(state, remap_address, remap_count, &mut remap_storage) {
+            Ok(count) => count,
+            Err(error) => return error.return_value(),
+        };
+    let mut argv_storage = [[0u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
+        rustix_kernel::process::MAX_INITIAL_ARGS];
+    let mut argv_lens = [0usize; rustix_kernel::process::MAX_INITIAL_ARGS];
+    let argc = match copy_user_string_array(state, argv_address, &mut argv_storage, &mut argv_lens)
+    {
+        Ok(count) => count,
+        Err(error) => return error.return_value(),
+    };
+    let mut env_storage = [[0u8; rustix_kernel::syscall::MAX_PATH_BYTES + 1];
+        rustix_kernel::process::MAX_INITIAL_ARGS];
+    let mut env_lens = [0usize; rustix_kernel::process::MAX_INITIAL_ARGS];
+    let envc = match copy_user_string_array(state, envp_address, &mut env_storage, &mut env_lens) {
+        Ok(count) => count,
+        Err(error) => return error.return_value(),
+    };
+    let argv = string_slices(&argv_storage, &argv_lens, argc);
+    let envp = string_slices(&env_storage, &env_lens, envc);
+    let pairs: [(u64, u64); rustix_kernel::syscall::MAX_FD_REMAPS] =
+        core::array::from_fn(|index| (remap_storage[index][0], remap_storage[index][1]));
+    dispatch_user_spawn_path_inner(
+        state_ptr,
+        path_address,
+        stack_pages,
+        &argv[..argc],
+        &envp[..envc],
+        &pairs[..remap_count],
     )
 }
 
@@ -6139,6 +6447,7 @@ fn dispatch_user_spawn_path_inner(
     stack_pages: usize,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    remaps: &[(u64, u64)],
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -6176,7 +6485,7 @@ fn dispatch_user_spawn_path_inner(
     let result = load_path_image(state, cwd, path).and_then(|image_length| {
         let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
         let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-        spawn_child_process(state, roots, image, stack_pages, argv, envp)
+        spawn_child_process(state, roots, image, stack_pages, argv, envp, remaps)
             .map(|pid| pid as i64)
             .map_err(|error| error)
     });
@@ -6515,6 +6824,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     stack_pages: usize,
     argv: &[&[u8]],
     envp: &[&[u8]],
+    remaps: &[(u64, u64)],
 ) -> Result<u64, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::paging::CachePolicy;
     use rustix_kernel::process::UserProgramPrepareErrorKind;
@@ -6545,6 +6855,15 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
         }
         Err(_) => return Err(SyscallError::InvalidArgument),
     };
+    // Spawn-time descriptor remaps run on the inherited child record
+    // before any task/root work; failure rolls the child record back
+    // exactly like a preparation failure below.
+    if !remaps.is_empty() {
+        if let Err(error) = process_table.apply_descriptor_remap(child_id, remaps) {
+            rollback_unstarted_child(process_table, state.process_id, child_id);
+            return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
+        }
+    }
     let mut select_cache = |mapping: rustix_kernel::paging::ValidatedMappingRange| {
         mapping
             .select_cache_attributes(
@@ -6708,6 +7027,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
                 process_cr3,
                 kernel_entry_stack_top: entry_stack_top,
                 runtime_pointer: core::ptr::null_mut(),
+                entry_state: core::ptr::null_mut(),
                 user_frame: program.user_frame,
                 slots: state.slots,
                 task_slot: slot_index,
@@ -6859,6 +7179,10 @@ fn dispatch_user_wait(
         let roots = unsafe { &mut *roots_ptr };
         let state = unsafe { &*state_ptr };
         switch_kernel_to_process_root(state, roots);
+        // Resume-from-park: repoint the active-entry global at this
+        // task's record (a sibling may have entered/exited while this
+        // task was parked; activation order is not LIFO).
+        restore_active_user_entry_for(state_ptr);
         if !woke {
             return SyscallError::Io.return_value();
         }
@@ -6990,6 +7314,10 @@ fn dispatch_user_wait(
     }
     child_slot.occupied = false;
     switch_kernel_to_process_root(state, roots);
+    // The reap phase above yields to other tasks, which may have moved
+    // the active-entry global; restore this task's record once more
+    // before returning to user mode.
+    restore_active_user_entry_for(state_ptr);
     pid.as_u64() as i64
 }
 
@@ -7039,6 +7367,12 @@ extern "C" fn run_user_process_task(runtime_pointer: *mut (), context: usize) {
         halt_forever();
     }
     let mut entry_state = arch::x86_64::interrupts::UserEntryState::new();
+    // Publish the record address for resume-from-park restoration. The
+    // record lives in this frame for the task's whole lifetime.
+    unsafe {
+        core::ptr::addr_of_mut!((*state_ptr).entry_state)
+            .write(core::ptr::addr_of_mut!(entry_state));
+    }
     // SAFETY: This task owns its unique entry state and callback context until
     // enter_user returns through the process's exit trampoline.
     if unsafe {
@@ -7481,13 +7815,14 @@ where
         rustix_kernel::paging::ValidatedMappingRange,
     ) -> Result<rustix_kernel::paging::SelectedCacheAttributes, &'static str>,
 {
-    // Stack pages for the boot-created init: 4 pages (16 KiB). One page
-    // left no headroom once init_main grew the utility-install table and
-    // its audit/pipe rounds (observed guard-page #PF). The caller's
-    // `stack_base` is the top page start (one page below the canonical
-    // end), so the effective stack base shifts down to keep the same
-    // initial stack pointer.
-    const BOOT_INIT_STACK_PAGES: u64 = 4;
+    // Stack pages for the boot-created init: 1 page. (A 4-page stack was
+    // tried when the utility table grew init_main's frame, but the
+    // page-fault probe expects its guard page immediately below this
+    // single stack page; the table now lives in an #[inline(never)]
+    // helper instead. The caller's `stack_base` is the top page start
+    // (one page below the canonical end), so the effective stack base
+    // shifts down to keep the same initial stack pointer.)
+    const BOOT_INIT_STACK_PAGES: u64 = 1;
     let effective_stack_base = stack_base + rustix_kernel::paging::PAGE_SIZE
         - BOOT_INIT_STACK_PAGES * rustix_kernel::paging::PAGE_SIZE;
     match rustix_kernel::process::prepare_user_program_with_args(
@@ -7757,6 +8092,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
                 process_cr3,
                 kernel_entry_stack_top: 0,
                 runtime_pointer: core::ptr::null_mut(),
+                entry_state: core::ptr::null_mut(),
                 user_frame,
                 slots: slots_pointer,
                 task_slot: 0,

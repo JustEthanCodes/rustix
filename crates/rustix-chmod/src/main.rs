@@ -8,6 +8,7 @@
 //! file (RWFS-enforced). Installed as `/usr/bin/chmod`; exit status is
 //! 0 on success, 1 if any operand failed, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_chmod_start);
@@ -32,6 +33,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     })
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

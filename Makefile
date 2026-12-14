@@ -8,7 +8,7 @@ KERNEL_TARGET ?= x86_64-unknown-none
 	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke user-fault-smoke thread-smoke \
 	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
 	storage-smoke storage-write-smoke storage-rwfs-smoke storage-boot-smoke \
-	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build
+	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build image-budget
 
 help:
 	@printf '%s\n' \
@@ -130,12 +130,17 @@ sdk-build:
 	RUSTFLAGS="-Ccode-model=small -Crelocation-model=static -Ctarget-feature=-avx,-avx2,-avx512f -Clink-arg=-T$(CURDIR)/crates/rustix-hello/linker.ld -Clink-arg=--build-id=none -Clink-arg=--strip-debug" $(CARGO) build --locked --release --target $(KERNEL_TARGET) -p rustix-hello --config 'profile.release.lto=false'
 	@ls -l target/$(KERNEL_TARGET)/release/rustix-hello
 
+# Report embedded payload and installed /usr/bin sizes against kernel budgets.
+image-budget: build
+	$(PYTHON) scripts/image-budget.py
+
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
 # Mirrors `just verify` exactly (fmt, test, check, then the 18 QEMU smokes).
 verify:
 	$(MAKE) fmt
 	$(MAKE) test
 	$(MAKE) check
+	$(MAKE) image-budget
 	$(MAKE) smoke
 	$(MAKE) uefi-smoke
 	$(MAKE) storage-smoke

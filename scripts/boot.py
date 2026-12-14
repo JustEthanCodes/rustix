@@ -22,8 +22,9 @@ import time
 import urllib.request
 import zipfile
 import zlib
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Callable
+from typing import BinaryIO
 
 ROOT = Path(__file__).resolve().parents[1]
 # RUSTIX_TARGET_DIR isolates boot artifacts (ISO, serial logs, disk images,
@@ -298,7 +299,11 @@ def build_rofs_image(path: Path) -> None:
     print(f"Created deterministic read-only ROFS fixture: {display_path(path)}")
 
 
-def build_rwfs_image(path: Path, sector_count: int = 2048) -> None:
+def build_rwfs_image(path: Path, sector_count: int = 8192) -> None:
+    # 8192 sectors (4 MiB) matches the login/power smokes: the embedded
+    # utility set init installs at first boot is ~1.4 MiB sector-rounded
+    # (see scripts/image-budget.py), which no longer fits a 1 MiB volume.
+    # Existing smaller images are never reformatted in place.
     """Create a new blank volume; callers must never use this on an existing disk."""
     sector_size = 512
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1757,7 +1762,6 @@ def fd0_smoke_workflow(timeout: int) -> None:
         try:
             session.connect(port)
             connection = session.connection
-            output = session.output
             wait_for = session.wait_for
 
             wait_for("rustix-init: reading terminal input on descriptor 0")
@@ -1958,6 +1962,262 @@ def login_smoke_workflow(timeout: int) -> None:
                 send_line("rustix-hello via-shell")
                 wait_for("rustix-hello: argv1=via-shell")
                 wait_for("rustix@rustix:/home/rustix# ")
+                # ABI 1.10 utility set: editt creates the multi-line fixture
+                # the file tools then operate on, followed by one round per
+                # new tool. Expected checksums are for the exact bytes
+                # "alpha\nbeta\ngamma\n" (17 bytes).
+                def segment_text(start: int) -> str:
+                    return bytes(session.output[start:session.search_offset]).decode("latin-1")
+
+                assert connection is not None
+                segment_start = session.search_offset
+                send_line("editt notes.txt")
+                wait_for("editt: notes.txt")
+                connection.sendall(b"alpha\r")
+                wait_for("alpha")
+                connection.sendall(b"beta\r")
+                wait_for("beta")
+                connection.sendall(b"gamma\r")
+                wait_for("gamma")
+                connection.sendall(b"\x13")  # ^S save
+                wait_for("saved")
+                connection.sendall(b"\x18")  # ^X exit (unmodified after save)
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cat notes.txt")
+                wait_for("alpha")
+                wait_for("gamma")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("head -n 2 notes.txt")
+                wait_for("beta")
+                expect_clean_prompt(segment_start)
+                if "gamma" in segment_text(segment_start):
+                    raise BuildError("head -n 2 printed past the second line")
+                segment_start = session.search_offset
+                send_line("tail -n 1 notes.txt")
+                wait_for("gamma")
+                expect_clean_prompt(segment_start)
+                if "alpha" in segment_text(segment_start):
+                    raise BuildError("tail -n 1 printed before the last line")
+                segment_start = session.search_offset
+                send_line("wc notes.txt")
+                wait_for("3 3 17 notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("grep beta notes.txt")
+                wait_for("beta")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("grep -n gamma notes.txt")
+                wait_for("3:gamma")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("grep -i BETA notes.txt")
+                wait_for("beta")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("grep zzz notes.txt")
+                expect_failed_prompt("grep", segment_start)
+                segment_start = session.search_offset
+                send_line("cksum notes.txt")
+                wait_for("1253032073 17 notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("sha256sum notes.txt")
+                wait_for("4fdbc441ea7b546100e086ac1e4fc5ae6749b7314311c99db05be450eca12996")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("base64 notes.txt")
+                wait_for("YWxwaGEKYmV0YQpnYW1tYQo=")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("write enc.txt YWxwaGEKYmV0YQpnYW1tYQo=")
+                wait_for("(persistent file written)")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("base64 -d enc.txt")
+                wait_for("alpha")
+                wait_for("gamma")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("mkdir tree")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("mkdir tree/sub")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("touch tree/sub/deep.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("find tree")
+                wait_for("tree/sub/deep.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("find tree -name deep.txt")
+                wait_for("tree/sub/deep.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("du tree")
+                wait_for("tree")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("stat notes.txt")
+                wait_for("size: 17 bytes")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("chmod 600 notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("stat notes.txt")
+                wait_for("0o600")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("chmod 644 notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("touch prot.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("chmod 000 prot.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cat prot.txt")
+                wait_for("cat: prot.txt:")
+                expect_failed_prompt("cat", segment_start)
+                segment_start = session.search_offset
+                send_line("chmod 644 prot.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("test -f notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("test -d notes.txt")
+                expect_failed_prompt("test", segment_start)
+                segment_start = session.search_offset
+                send_line("[ -f notes.txt ]")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("test -s notes.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("env")
+                wait_for("PATH=")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("printenv USER")
+                expect_clean_prompt(segment_start)
+                if "\nrustix\n" not in segment_text(segment_start):
+                    raise BuildError("printenv USER did not print rustix")
+                segment_start = session.search_offset
+                send_line("printenv NOPE_XYZ_1")
+                expect_failed_prompt("printenv", segment_start)
+                segment_start = session.search_offset
+                send_line("whoami")
+                expect_clean_prompt(segment_start)
+                if "\nrustix\n" not in segment_text(segment_start):
+                    raise BuildError("whoami did not print rustix")
+                segment_start = session.search_offset
+                send_line("id")
+                wait_for("uid=1000(rustix) gid=1000(rustix)")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("date")
+                wait_for("UTC")
+                expect_clean_prompt(segment_start)
+                if str(time.localtime().tm_year) not in segment_text(segment_start):
+                    raise BuildError("date did not print the current year")
+                segment_start = session.search_offset
+                send_line("date +%s")
+                expect_clean_prompt(segment_start)
+                if not any(
+                    line.isdigit() and len(line) >= 9
+                    for line in segment_text(segment_start).splitlines()
+                ):
+                    raise BuildError("date +%s did not print Unix seconds")
+                segment_start = session.search_offset
+                send_line("uname -a")
+                wait_for("Rustix rustix ")
+                expect_clean_prompt(segment_start)
+                # The release/version fields track the syscall ABI, which
+                # bumps independently of this script; require the shape
+                # (sysname nodename release cooperative-version machine)
+                # without pinning a version number.
+                uname_segment = segment_text(segment_start)
+                if "cooperative-" not in uname_segment or " x86_64" not in uname_segment:
+                    raise BuildError(f"uname -a printed an unexpected format:\n{uname_segment}")
+                segment_start = session.search_offset
+                send_line("ps")
+                wait_for("PID PPID STAT")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("true")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("false")
+                expect_failed_prompt("false", segment_start)
+                segment_start = session.search_offset
+                send_line("sleep 0")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("kill 999999")
+                wait_for("kill: 999999:")
+                expect_failed_prompt("kill", segment_start)
+                segment_start = session.search_offset
+                send_line("/usr/bin/pwd")
+                wait_for("\n/home/rustix\n")
+                expect_clean_prompt(segment_start)
+                # Directory move through the rename syscall (mv refused
+                # directories under the old copy+unlink implementation).
+                segment_start = session.search_offset
+                send_line("mkdir d1")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("mv d1 d2")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("ls d2")
+                wait_for("(empty)")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("rmdir d2")
+                expect_clean_prompt(segment_start)
+                # editt edit round: insert ZZ at the top, erase it, save,
+                # exit; the file must be byte-identical afterwards.
+                segment_start = session.search_offset
+                send_line("editt notes.txt")
+                wait_for("editt: notes.txt")
+                connection.sendall(b"ZZ")
+                wait_for("ZZ")
+                connection.sendall(b"\x7f")
+                wait_for("Zalpha")
+                connection.sendall(b"\x7f")
+                wait_for("alpha")
+                connection.sendall(b"\x13")
+                wait_for("saved")
+                connection.sendall(b"\x18")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cksum notes.txt")
+                wait_for("1253032073 17 notes.txt")
+                expect_clean_prompt(segment_start)
+                # editt unsaved-exit round: type Q, ^X, answer n; the file
+                # must not gain the Q.
+                segment_start = session.search_offset
+                send_line("editt notes.txt")
+                wait_for("editt: notes.txt")
+                connection.sendall(b"Q")
+                wait_for("Qalpha")
+                connection.sendall(b"\x18")
+                wait_for("Save modified buffer?")
+                connection.sendall(b"n")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cat notes.txt")
+                wait_for("alpha")
+                expect_clean_prompt(segment_start)
+                if "Qalpha" in segment_text(segment_start):
+                    raise BuildError("editt saved a discarded buffer")
                 send_line("exit")
                 wait_for("rustix-init: login verified identity and execed SDK sample")
                 wait_for("normal-boot userspace passed: init ran, exited, and was reaped before the shell")
@@ -2031,7 +2291,6 @@ def power_smoke_workflow(timeout: int) -> None:
             session = SerialSession(process, time.monotonic() + timeout)
             try:
                 session.connect(port)
-                connection = session.connection
                 output = session.output
                 wait_for = session.wait_for
                 send_line = session.send_line
@@ -2144,7 +2403,6 @@ def login_delay_smoke_workflow(timeout: int) -> None:
             session = SerialSession(process, time.monotonic() + timeout)
             try:
                 session.connect(port)
-                connection = session.connection
                 output = session.output
                 wait_for = session.wait_for
                 send_line = session.send_line

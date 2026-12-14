@@ -89,6 +89,36 @@ The volatile `RamFs` implements this interface as the first test backend. Its ba
 
 `ReadOnlyDescriptorTable` is a separate fixed 16-slot contract, reserving descriptor numbers 0–2 and opening files from 3 upward. Each open starts at offset zero; separate opens have independent offsets; `dup` shares the open-file description and offset; reads advance by the returned byte count; and close releases one descriptor reference. It has no seek, write, child-inheritance, console-stream integration, or syscall wiring. Crabshell's standard writable commands run on RWFS when a volume is mounted (RamFs as labelled fallback), plus the separate root-only-name `ramfs` interface to the volatile backend; process syscalls serve RWFS through the same mount, though the generic VFS router is still not involved. ROFS remains a read-only test image and is not wired into Crabshell. See [storage.md](storage.md) for the QEMU-only driver and provisioning constraints.
 
+## Terminal contract (v1)
+
+The v1 terminal is the serial console exposed as descriptors 0 (input),
+1 (stdout), and 2 (stderr). The contract, which later TTY/PTY work must
+preserve or explicitly version:
+
+- Descriptor 0 is a **nonblocking byte stream**: `read` returns queued
+  bytes or `0` when nothing is queued; there is no canonical mode, echo,
+  or signal generation in the kernel. PS/2 scancodes are not terminal
+  bytes and are not delivered on descriptor 0.
+- Descriptors 1 and 2 are byte streams to the same serial output;
+  writes may return short positive counts.
+- Line discipline is **userspace**: the userspace shell owns echo,
+  backspace/delete, escape-sequence parsing, the 16-entry history, and
+  interpretation of `^C` (byte `0x03`). While an external command runs
+  in the foreground, the shell polls descriptor 0 between
+  `try_wait`/`sleep` rounds and translates `^C` into `SIGINT` to the
+  child's process group (see the process-group syscalls in
+  `syscall-abi.md`); at the prompt, `^C` discards the current line.
+  Because descriptor 0 is shared between the shell's `^C` poll and the
+  foreground child's stdin reads, a `^C` byte can occasionally be
+  consumed as child input (or vice versa) — delivery is best-effort
+  until the TTY/PTY milestone adds a real line discipline.
+- A PTY master/slave pair is **not** implemented in v1. The GUI
+  milestone (M8) introduces PTYs behind the same descriptor contract
+  plus terminal-control calls; applications must use the SDK terminal
+  helpers (`read_terminal*`, console print macros) rather than assuming
+  descriptor 0 is a serial device, so the backing can change without
+  breaking them. Serial remains the headless recovery console.
+
 ## Tests and limitations
 
 Host-side tests cover path traversal, file create/write/append/copy/move/remove, entry kinds, path rendering, directory emptiness, capacity failures without namespace mutation, and the parser's syntax/arity. The read-only backend and mount router are tested for lookup errors, metadata, longest-prefix routing, normalized paths, mountpoint and capacity errors, bounded directory batches, partial reads/EOF, and stale node IDs after slot reuse. Descriptor tests cover table exhaustion, independent opens, shared duplicate offsets, close, and slot reuse. Tests also cover trailing-separator `ENOTDIR` semantics, `cp`/`mv` into existing directories, and cumulative-capacity prechecks on append. The automated QEMU smoke test checks that the serial shell reaches its prompt; `just input-smoke` additionally exercises UART/PS/2 IRQ wakeup and raw scancode reporting. A separate manual `just run` session exercised `help`, `ls`, `meminfo`, `mkdir`, `cd`, `touch`, `write`, `append`, `cat`, `cp`, `mv`, `rm`, `rmdir`, and `pwd`; `cat` returned the appended text, `cp` replaced an existing destination with source contents, `rmdir` refused a nonempty directory, and `pwd` returned to `/home/rustix` after cleanup. The unsupported `memtest` command produced the expected unknown-command response. These checks do not emulate reboot persistence, exhaustively test shell interactions, or prove isolation. Since the shell runs in ring 0, a parser or filesystem bug can panic the entire kernel. This implementation must not be presented as a secure or POSIX-compliant shell.

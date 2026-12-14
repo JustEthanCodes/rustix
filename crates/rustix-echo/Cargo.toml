@@ -9,6 +9,7 @@ description = "Rustix echo utility: print arguments joined by spaces"
 [[bin]]
 name = "rustix-echo"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

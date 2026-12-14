@@ -7,8 +7,8 @@ use core::convert::TryFrom;
 
 pub const ELF64_HEADER_SIZE: usize = 64;
 pub const ELF64_PROGRAM_HEADER_SIZE: usize = 56;
-pub const MAX_ELF_PROGRAM_HEADERS: usize = 64;
-pub const MAX_ELF_LOAD_SEGMENTS: usize = 16;
+pub const MAX_ELF_PROGRAM_HEADERS: usize = 128;
+pub const MAX_ELF_LOAD_SEGMENTS: usize = 32;
 /// Total load-segment pages per image. Raised 64 → 96 → 128 → 192 as the
 /// bundled init payload (which embeds the diagnostic child images, the SDK
 /// sample variants, login/userctl/shell, and since Milestone 6b the twelve

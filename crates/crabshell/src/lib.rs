@@ -7,7 +7,7 @@
 //! or a userspace process without coupling it to the current serial console.
 
 /// The longest command line accepted by the bootstrap shell, excluding its NUL.
-pub const MAX_LINE_LENGTH: usize = 256;
+pub const MAX_LINE_LENGTH: usize = 512;
 
 /// Parsed shell operations. The command borrows its path and text from the input
 /// line, so parsing needs no allocator and the caller controls all I/O.
@@ -71,7 +71,7 @@ pub enum ParseError {
 }
 
 /// Maximum words [`split_words`] returns.
-pub const MAX_WORDS: usize = 16;
+pub const MAX_WORDS: usize = 32;
 /// Maximum bytes in one word returned by [`split_words`].
 pub const MAX_WORD_BYTES: usize = 64;
 
@@ -87,6 +87,27 @@ pub const MAX_WORD_BYTES: usize = 64;
 pub fn split_words<'a>(
     line: &str,
     storage: &'a mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
+) -> Result<([&'a str; MAX_WORDS], usize), ParseError> {
+    split_words_inner(line, storage, None)
+}
+
+/// [`split_words`] plus, per word, whether any segment of the word was
+/// quoted (`'...'` or `"..."`). Shell-operator recognition (pipes,
+/// redirection) must only trigger on unquoted words, so pipelines are
+/// recognized over this tagged split. Backslash-escaped bytes do not
+/// count as quoted.
+pub fn split_words_tagged<'a>(
+    line: &str,
+    storage: &'a mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
+    quoted: &mut [bool; MAX_WORDS],
+) -> Result<([&'a str; MAX_WORDS], usize), ParseError> {
+    split_words_inner(line, storage, Some(quoted))
+}
+
+fn split_words_inner<'a>(
+    line: &str,
+    storage: &'a mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
+    mut quoted: Option<&mut [bool; MAX_WORDS]>,
 ) -> Result<([&'a str; MAX_WORDS], usize), ParseError> {
     fn push_byte(
         storage: &mut [[u8; MAX_WORD_BYTES]; MAX_WORDS],
@@ -120,10 +141,12 @@ pub fn split_words<'a>(
             return Err(ParseError::TooManyArguments);
         }
         let mut len = 0usize;
+        let mut word_quoted = false;
         while index < bytes.len() {
             match bytes[index] {
                 b' ' | b'\t' => break,
                 b'\'' => {
+                    word_quoted = true;
                     index += 1;
                     loop {
                         if index >= bytes.len() {
@@ -138,6 +161,7 @@ pub fn split_words<'a>(
                     }
                 }
                 b'"' => {
+                    word_quoted = true;
                     index += 1;
                     loop {
                         if index >= bytes.len() {
@@ -172,6 +196,9 @@ pub fn split_words<'a>(
             }
         }
         word_lens[count] = len;
+        if let Some(quoted) = quoted.as_deref_mut() {
+            quoted[count] = word_quoted;
+        }
         count += 1;
     }
     let mut words: [&str; MAX_WORDS] = [""; MAX_WORDS];
@@ -459,8 +486,25 @@ mod tests {
         assert_eq!(&words[..count], ["a\"b", "a\\b", "c\\d"]);
 
         let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
-        let (words, count) = super::split_words("  \t ", &mut storage).unwrap();
+        let (_, count) = super::split_words("  \t ", &mut storage).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn split_words_tagged_marks_only_quoted_segments() {
+        let mut storage = [[0u8; super::MAX_WORD_BYTES]; super::MAX_WORDS];
+        let mut quoted = [false; super::MAX_WORDS];
+        let (words, count) = super::split_words_tagged(
+            "cat \"a | b\" | grep 'x>y' a\\|b",
+            &mut storage,
+            &mut quoted,
+        )
+        .unwrap();
+        assert_eq!(&words[..count], ["cat", "a | b", "|", "grep", "x>y", "a|b"]);
+        // Only genuinely quoted segments are tagged; the bare `|` that
+        // pipeline recognition looks for is not, and neither is the
+        // backslash-escaped pipe (it is data, not an operator).
+        assert_eq!(&quoted[..count], [false, true, false, false, true, false]);
     }
 
     #[test]

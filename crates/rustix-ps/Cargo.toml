@@ -9,6 +9,7 @@ description = "Rustix ps utility: list live processes"
 [[bin]]
 name = "rustix-ps"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

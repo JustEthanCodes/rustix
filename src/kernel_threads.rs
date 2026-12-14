@@ -23,13 +23,16 @@ use rustix_kernel::time::AtomicTickCounter;
 
 const MAX_THREADS: usize = rustix_kernel::process::MAX_PROCESSES;
 // Process scheduler stacks stay at four pages, while syscall-entry stacks
-// are 24 pages: the entry stack absorbs filesystem dispatch, whose RWFS
+// are 32 pages: the entry stack absorbs filesystem dispatch, whose RWFS
 // commit path once framed over 64 KiB (two stacked 32 KiB bank buffers;
 // slimmed in `rwfs` to a 5152-byte encode buffer plus a root-record-only
 // stale check) and overflowed four pages into the guard as a double fault
-// in QEMU. Entry stacks are split from scheduler stacks because the
-// candidate builder's 256-mapping budget cannot hold two 32-page stacks
-// per task.
+// in QEMU. Entry stacks are split from scheduler stacks in their own
+// window; 32 pages is the prepare-time maximum (`SHELL_STACK_PAGES`) and
+// exactly fills the per-slot stride (guard + 32). Raised 24 → 32 when the
+// account tables doubled to 32 entries and RWFS grew to 256 inodes: the
+// account-create dispatch chain (tables + file buffers + RWFS commit
+// metadata copies) overflowed 24 pages in the login smoke.
 #[cfg(any(
     all(target_os = "none", feature = "boot-userspace"),
     feature = "probe-kernel-threads"
@@ -37,7 +40,7 @@ const MAX_THREADS: usize = rustix_kernel::process::MAX_PROCESSES;
 const PROCESS_STACK_PAGES: usize = 4;
 /// Per-task TSS.RSP0 syscall-entry stack size; see the note above.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
-const ENTRY_STACK_PAGES: usize = 24;
+const ENTRY_STACK_PAGES: usize = 32;
 const SHELL_STACK_PAGES: usize = 32;
 const THREAD_STACK_STRIDE: u64 = (SHELL_STACK_PAGES as u64 + 1) * PAGE_SIZE;
 const THREAD_STACK_VIRTUAL_BASE: u64 = 0xffff_c400_0000_0000;

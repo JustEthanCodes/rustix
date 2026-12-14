@@ -8,7 +8,7 @@
 /// Root directory node identifier.
 pub const ROOT_NODE: usize = 0;
 /// Maximum number of nodes, including the root directory.
-pub const MAX_NODES: usize = 32;
+pub const MAX_NODES: usize = 64;
 /// Maximum UTF-8 bytes in one path component.
 pub const NAME_CAPACITY: usize = 31;
 /// Maximum bytes in one file.
@@ -1284,15 +1284,12 @@ mod tests {
             Err(FsError::NotFound)
         );
 
-        let names = [
-            "entry-00", "entry-01", "entry-02", "entry-03", "entry-04", "entry-05", "entry-06",
-            "entry-07", "entry-08", "entry-09", "entry-10", "entry-11", "entry-12", "entry-13",
-            "entry-14", "entry-15", "entry-16", "entry-17", "entry-18", "entry-19", "entry-20",
-            "entry-21", "entry-22", "entry-23", "entry-24", "entry-25", "entry-26", "entry-27",
-            "entry-28", "entry-29", "entry-30",
-        ];
-        assert_eq!(names.len(), MAX_NODES - 1);
-        for name in names {
+        for index in 0..(MAX_NODES - 1) {
+            let mut name = [0u8; 16];
+            name[..6].copy_from_slice(b"entry-");
+            name[6] = b'0' + (index / 10) as u8;
+            name[7] = b'0' + (index % 10) as u8;
+            let name = core::str::from_utf8(&name[..8]).unwrap();
             fs.create_file(ROOT_NODE, name).unwrap();
         }
         assert_eq!(fs.create_file(ROOT_NODE, "full"), Err(FsError::NoSpace));

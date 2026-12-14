@@ -8,6 +8,7 @@
 //! operand failed, 2 on usage errors. There is no stdin mode (`-` is a
 //! literal path): descriptor 0 has no EOF signal in the current ABI.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_head_start);
@@ -112,6 +113,7 @@ fn head_file(path: &str, limit: usize) -> Result<(), librustix::Error> {
     result
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

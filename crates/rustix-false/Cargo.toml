@@ -9,6 +9,7 @@ description = "Rustix false utility: exit with status 1"
 [[bin]]
 name = "rustix-false"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

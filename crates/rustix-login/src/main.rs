@@ -11,6 +11,7 @@
 //! login environment.
 //! Password characters are never echoed.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_login_start);
@@ -133,6 +134,7 @@ fn join_env_path<'a>(buffer: &'a mut [u8], home: &str) -> Option<&'a str> {
     join_env(buffer, "", value)
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

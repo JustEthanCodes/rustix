@@ -7,6 +7,7 @@
 //! supervisor (pid 0) is not listed. Installed as `/usr/bin/ps`; exit
 //! status is 0 on success, 1 on failure.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_ps_start);
@@ -39,6 +40,7 @@ fn app_main(_args: librustix::process::InitialArgs<'_>) -> i32 {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

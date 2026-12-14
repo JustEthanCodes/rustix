@@ -7,6 +7,7 @@
 //! lookups and are omitted when unknown. Installed as `/usr/bin/id`;
 //! exit status is 0 on success, 1 on lookup failure, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_id_start);
@@ -143,6 +144,7 @@ fn line_account(
     Some(name.len())
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

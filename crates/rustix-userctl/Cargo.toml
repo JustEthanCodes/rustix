@@ -9,6 +9,7 @@ description = "Rustix account administration tool (create/passwd/remove/admin)"
 [[bin]]
 name = "rustix-userctl"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

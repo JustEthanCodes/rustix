@@ -9,6 +9,7 @@ description = "Rustix sha256sum utility: print SHA-256 checksums"
 [[bin]]
 name = "rustix-sha256sum"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

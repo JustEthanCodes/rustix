@@ -9,6 +9,7 @@ description = "Rustix base64 utility: encode or decode base64"
 [[bin]]
 name = "rustix-base64"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

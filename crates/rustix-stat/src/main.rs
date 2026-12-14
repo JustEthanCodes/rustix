@@ -6,6 +6,7 @@
 //! Installed as `/usr/bin/stat`; exit status is 0 on success, 1 if any
 //! operand failed, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_stat_start);
@@ -60,6 +61,7 @@ fn mode_string(mode: u16, is_directory: bool) -> [u8; 10] {
     out
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -9,6 +9,7 @@ description = "Rustix mkdir utility: create directories"
 [[bin]]
 name = "rustix-mkdir"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

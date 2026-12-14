@@ -9,6 +9,7 @@ description = "Rustix head utility: print the first lines of files"
 [[bin]]
 name = "rustix-head"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

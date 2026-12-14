@@ -12,10 +12,12 @@ use crate::permissions::{
 
 pub const RWFS_SECTOR_SIZE: usize = 512;
 /// Inode-table capacity. The encoded length derives from the stored
-/// `inode_count` (never from this cap) and the 64-sector metadata bank
-/// holds 128 records, so volumes formatted with a smaller cap mount
-/// unchanged; the cap only bounds how far `inode_count` may grow.
-pub const RWFS_MAX_INODES: usize = 128;
+/// `inode_count` (never from this cap), so volumes formatted with a
+/// smaller cap mount unchanged; the cap only bounds how far
+/// `inode_count` may grow. The 64-sector (32 KiB) metadata bank holds
+/// at most 409 records — raising this cap past 409 would move
+/// `RWFS_DATA_START_LBA` and break the on-disk layout.
+pub const RWFS_MAX_INODES: usize = 256;
 const FS_METADATA_MAGIC: &[u8; 8] = b"RWMETA01";
 const FS_METADATA_VERSION: u16 = 2;
 const FS_METADATA_VERSION_INITIAL: u16 = 1;
@@ -30,7 +32,7 @@ pub const RWFS_METADATA_B_LBA: u64 = RWFS_METADATA_A_LBA + RWFS_METADATA_BANK_SE
 pub const RWFS_DATA_START_LBA: u64 = RWFS_METADATA_B_LBA + RWFS_METADATA_BANK_SECTORS;
 pub const RWFS_METADATA_MAX_BYTES: usize = RWFS_METADATA_BANK_SECTORS as usize * RWFS_SECTOR_SIZE;
 /// Exact encoded snapshot size: header plus one record per inode. Commit
-/// paths buffer only this much (10272 B at the 128-inode cap), not the
+/// paths buffer only this much (20512 B at the 256-inode cap), not the
 /// whole 32 KiB bank.
 const ENCODED_METADATA_MAX_BYTES: usize =
     FS_METADATA_HEADER_BYTES + RWFS_MAX_INODES * FS_INODE_RECORD_BYTES;
@@ -1066,13 +1068,14 @@ impl<D: WritableBlockDevice> Rwfs<D> {
         let extent_start = if old_sectors == 0 {
             candidate.next_free_lba
         } else {
-            let end = u64::from(inode.data_lba)
+            let end = inode
+                .data_lba
                 .checked_add(old_sectors)
                 .ok_or(CheckpointError::NoSpace)?;
             if end != candidate.next_free_lba {
                 return Err(CheckpointError::ExtentNotContiguous);
             }
-            u64::from(inode.data_lba)
+            inode.data_lba
         };
         let additional = new_sectors - old_sectors;
         let frontier_end = candidate
@@ -2586,7 +2589,7 @@ mod tests {
         let scratch = filesystem
             .create_directory(root_node, "tmp", root, 0)
             .unwrap();
-        let mut read_back = |filesystem: &mut Rwfs<MemoryDisk>| {
+        let read_back = |filesystem: &mut Rwfs<MemoryDisk>| {
             let node = filesystem.lookup(scratch, "data", root).unwrap();
             let mut contents = [0u8; 600];
             let read = filesystem.read_file(node, root, 0, &mut contents).unwrap();

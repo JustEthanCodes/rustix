@@ -7,6 +7,7 @@
 //! Installed as `/usr/bin/base64`; exit status is 0 on success, 1 if any
 //! operand failed or input was invalid, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_base64_start);
@@ -270,6 +271,7 @@ fn decode_value(byte: u8) -> Option<i32> {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

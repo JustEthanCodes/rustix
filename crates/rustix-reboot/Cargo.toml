@@ -9,6 +9,7 @@ description = "Rustix reboot utility: flush writable mounts and reboot via the F
 [[bin]]
 name = "rustix-reboot"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

@@ -5,7 +5,7 @@
 //! state change; a `Running` result means a syscall caller still has to block.
 
 pub const MAX_PROCESSES: usize = 4;
-pub const MAX_PROCESS_DESCRIPTORS: usize = 8;
+pub const MAX_PROCESS_DESCRIPTORS: usize = 16;
 
 /// ID zero belongs to the kernel supervisor and is never assigned to userspace.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -354,7 +354,7 @@ impl Default for UserRegionTable {
 }
 
 /// Maximum number of pages accepted for a process's initial user stack.
-pub const MAX_INITIAL_USER_STACK_PAGES: u64 = 16;
+pub const MAX_INITIAL_USER_STACK_PAGES: u64 = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UserProgramPrepareErrorKind {
@@ -950,6 +950,21 @@ pub enum ProcessTableError {
     InvalidCwdPath,
     InvalidSignal,
     PipeTableFull,
+    /// The named process group does not exist or is not led by the
+    /// named leader process.
+    InvalidProcessGroup,
+    /// The caller may not act on the target (not a child/self, or may
+    /// not signal any member of the group).
+    PermissionDenied,
+    /// A pipe read found the ring empty while write descriptions
+    /// remain: data may arrive later (maps to `-EAGAIN`).
+    PipeEmpty,
+    /// A pipe write found no ring space while read descriptions
+    /// remain: space may free later (maps to `-EAGAIN`).
+    PipeFull,
+    /// A pipe write found no read descriptions remain (maps to
+    /// `-EPIPE`).
+    PipeClosed,
 }
 
 /// Storage backend an open file description refers to. Node IDs are opaque
@@ -966,11 +981,12 @@ pub enum FileBackend {
 }
 
 /// Maximum simultaneously live kernel pipes across all processes.
-pub const MAX_PIPES: usize = 4;
-/// Byte capacity of one pipe ring buffer. Nonblocking semantics (matching
-/// the serial terminal descriptors): reads return currently buffered bytes
-/// (`0` when empty, whether or not writers remain — EOF is not
-/// distinguishable in v1) and writes accept what fits (`0` when full).
+pub const MAX_PIPES: usize = 8;
+/// Byte capacity of one pipe ring buffer. Nonblocking semantics: reads
+/// return currently buffered bytes, `0` only at true EOF (every write
+/// description closed), and `PipeEmpty` while writers remain;
+/// writes accept what fits, `PipeFull` when the ring has no space,
+/// and `PipeClosed` once no read descriptions remain.
 pub const PIPE_CAPACITY: usize = 4096;
 
 const _: () = assert!(PIPE_CAPACITY.is_power_of_two());
@@ -1011,7 +1027,7 @@ pub struct OpenFileDescription {
 /// Maximum simultaneously live open file descriptions across all processes.
 /// Descriptors are capped at `MAX_PROCESSES * MAX_PROCESS_DESCRIPTORS`, so
 /// this bound can only be hit through a reference leak, never legitimately.
-pub const MAX_OPEN_FILE_DESCRIPTIONS: usize = 32;
+pub const MAX_OPEN_FILE_DESCRIPTIONS: usize = 64;
 
 /// Maximum byte length of a per-process current-directory path, excluding NUL.
 pub const MAX_PROCESS_CWD_BYTES: usize = 255;
@@ -1199,6 +1215,9 @@ struct ProcessRecord {
     /// the process's next syscall boundary). All v1 signals default to
     /// termination; there are no handlers or masks yet.
     pending_signals: u32,
+    /// Process-group leader's pid. Spawn inherits the parent's group;
+    /// a process leads its own group when this equals its pid.
+    process_group: u64,
 }
 
 fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS] {
@@ -1255,6 +1274,7 @@ impl ProcessTable {
             initial_console_descriptors(),
             ProcessCwd::new(),
             ROOT_CREDENTIALS,
+            None,
         )
     }
 
@@ -1271,6 +1291,7 @@ impl ProcessTable {
             parent_record.descriptors,
             parent_record.cwd,
             parent_record.credentials,
+            Some(parent_record.process_group),
         )
     }
 
@@ -1590,8 +1611,10 @@ impl ProcessTable {
     }
 
     /// Read up to `buffer.len()` bytes from a pipe read end without
-    /// blocking: returns the buffered count, `0` when empty. Wrong-end or
-    /// non-pipe descriptors are `BadFileDescriptor` at this layer.
+    /// blocking: returns the buffered count, `0` at true EOF (no write
+    /// descriptions remain), `PipeEmpty` while writers remain but the
+    /// ring is empty. Wrong-end or non-pipe descriptors are
+    /// `BadFileDescriptor` at this layer.
     pub fn pipe_read(
         &mut self,
         pid: ProcessId,
@@ -1604,12 +1627,22 @@ impl ProcessTable {
         if description.backend != FileBackend::PipeRead {
             return Err(ProcessTableError::BadFileDescriptor);
         }
+        if buffer.is_empty() {
+            return Ok(0);
+        }
         let pipe = self
             .pipes
             .get_mut(description.node as usize)
             .and_then(Option::as_mut)
             .ok_or(ProcessTableError::BadFileDescriptor)?;
         let count = buffer.len().min(pipe.len);
+        if count == 0 {
+            return if pipe.write_refs == 0 {
+                Ok(0)
+            } else {
+                Err(ProcessTableError::PipeEmpty)
+            };
+        }
         for (slot, out) in buffer.iter_mut().take(count).enumerate() {
             *out = pipe.buffer[(pipe.read_pos + slot) & (PIPE_CAPACITY - 1)];
         }
@@ -1619,8 +1652,10 @@ impl ProcessTable {
     }
 
     /// Write as much of `bytes` as fits in a pipe write end without
-    /// blocking: returns the accepted count, `0` when full. Wrong-end or
-    /// non-pipe descriptors are `BadFileDescriptor` at this layer.
+    /// blocking: returns the accepted count, `PipeFull` when the ring
+    /// has no space, `PipeClosed` once no read descriptions remain.
+    /// Wrong-end or non-pipe descriptors are `BadFileDescriptor` at
+    /// this layer.
     pub fn pipe_write(
         &mut self,
         pid: ProcessId,
@@ -1633,12 +1668,21 @@ impl ProcessTable {
         if description.backend != FileBackend::PipeWrite {
             return Err(ProcessTableError::BadFileDescriptor);
         }
+        if bytes.is_empty() {
+            return Ok(0);
+        }
         let pipe = self
             .pipes
             .get_mut(description.node as usize)
             .and_then(Option::as_mut)
             .ok_or(ProcessTableError::BadFileDescriptor)?;
+        if pipe.read_refs == 0 {
+            return Err(ProcessTableError::PipeClosed);
+        }
         let count = bytes.len().min(PIPE_CAPACITY - pipe.len);
+        if count == 0 {
+            return Err(ProcessTableError::PipeFull);
+        }
         for (slot, byte) in bytes.iter().take(count).enumerate() {
             pipe.buffer[(pipe.read_pos + pipe.len + slot) & (PIPE_CAPACITY - 1)] = *byte;
         }
@@ -1832,6 +1876,14 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Whether any signal is queued for `pid` (used by the sleep
+    /// dispatch to wake early; delivery still happens only through
+    /// `take_pending_signal` at the next syscall boundary).
+    pub fn has_pending_signal(&self, pid: ProcessId) -> bool {
+        self.record(pid)
+            .is_some_and(|record| record.pending_signals != 0)
+    }
+
     /// Take the lowest-numbered pending signal for `pid`, clearing its
     /// bit. `None` when nothing is pending (or the process is unknown or
     /// no longer running). Delivery itself is dispatch's job.
@@ -1847,6 +1899,176 @@ impl ProcessTable {
         let signal = record.pending_signals.trailing_zeros();
         record.pending_signals &= !(1u32 << signal);
         Some(signal)
+    }
+
+    /// The process group `pid` belongs to (its leader's pid), if the
+    /// process record exists.
+    pub fn process_group(&self, pid: ProcessId) -> Option<u64> {
+        self.record(pid).map(|record| record.process_group)
+    }
+
+    /// Move `target` into process group `pgid`, returning the resolved
+    /// group. V1 rules, enforced here: the caller may move only itself
+    /// or its own children; `pgid == 0` means the target's own pid (it
+    /// becomes a group leader); any other `pgid` must name a running
+    /// group leader that is also the caller's child (so a shell can
+    /// group its pipeline stages under the first stage's group but a
+    /// process cannot join a stranger's group). Exited targets reject
+    /// with `AlreadyExited`.
+    pub fn set_process_group(
+        &mut self,
+        caller: ProcessId,
+        target: ProcessId,
+        pgid: u64,
+    ) -> Result<u64, ProcessTableError> {
+        let caller_record = self
+            .record(caller)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        if caller_record.state != ProcessState::Running {
+            return Err(ProcessTableError::AlreadyExited);
+        }
+        let target_record = self
+            .record(target)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        if target_record.state != ProcessState::Running {
+            return Err(ProcessTableError::AlreadyExited);
+        }
+        if target != caller && target_record.parent != caller {
+            return Err(ProcessTableError::PermissionDenied);
+        }
+        let resolved = if pgid == 0 { target.as_u64() } else { pgid };
+        if resolved != target.as_u64() {
+            let leader = self
+                .records
+                .iter()
+                .flatten()
+                .find(|record| record.pid.as_u64() == resolved)
+                .ok_or(ProcessTableError::InvalidProcessGroup)?;
+            if leader.state != ProcessState::Running
+                || leader.process_group != leader.pid.as_u64()
+                || leader.parent != caller
+            {
+                return Err(ProcessTableError::InvalidProcessGroup);
+            }
+        }
+        let record = self
+            .records
+            .iter_mut()
+            .flatten()
+            .find(|record| record.pid == target)
+            .expect("located target record");
+        record.process_group = resolved;
+        Ok(resolved)
+    }
+
+    /// Queue `signal` for every running member of process group `pgid`
+    /// the caller may signal (`can_signal`: root, or same uid). Returns
+    /// the number of members signalled. No running members is
+    /// `InvalidProcess`; members existing but none permitted is
+    /// `PermissionDenied` (and nothing is queued in that case).
+    pub fn send_signal_to_group(
+        &mut self,
+        caller: ProcessId,
+        pgid: u64,
+        signal: Signal,
+    ) -> Result<usize, ProcessTableError> {
+        let caller_credentials = self
+            .record(caller)
+            .ok_or(ProcessTableError::InvalidProcess)?
+            .credentials;
+        let mut members = 0usize;
+        let mut signalled = 0usize;
+        for record in self.records.iter().flatten() {
+            if record.process_group != pgid || record.state != ProcessState::Running {
+                continue;
+            }
+            members += 1;
+            if can_signal(caller_credentials, record.credentials) {
+                signalled += 1;
+            }
+        }
+        if members == 0 {
+            return Err(ProcessTableError::InvalidProcess);
+        }
+        if signalled == 0 {
+            return Err(ProcessTableError::PermissionDenied);
+        }
+        for record in self.records.iter_mut().flatten() {
+            if record.process_group != pgid || record.state != ProcessState::Running {
+                continue;
+            }
+            if can_signal(caller_credentials, record.credentials) {
+                record.pending_signals |= 1u32 << signal.number();
+            }
+        }
+        Ok(signalled)
+    }
+
+    /// Maximum source→target descriptor remaps one spawn may apply.
+    pub const MAX_FD_REMAPS: usize = 8;
+
+    /// Apply spawn-time descriptor remaps to a freshly spawned child:
+    /// each `(source, target)` pair makes the child's `target`
+    /// descriptor refer to whatever its inherited `source` descriptor
+    /// refers to (releasing the target's previous file description).
+    /// All sources are validated before any mutation, so a bad pair
+    /// leaves the child unchanged; pairs apply in order, so a later
+    /// pair wins when targets repeat. This is the fd-remapping
+    /// primitive shell pipelines/redirection build on: the parent's
+    /// descriptors are already inherited (and reference-counted) by
+    /// the child record this runs on.
+    pub fn apply_descriptor_remap(
+        &mut self,
+        pid: ProcessId,
+        remaps: &[(u64, u64)],
+    ) -> Result<(), ProcessTableError> {
+        let index = self
+            .record_index(pid)
+            .ok_or(ProcessTableError::InvalidProcess)?;
+        {
+            let record = self.records[index].as_mut().expect("located record");
+            if record.state != ProcessState::Running {
+                return Err(ProcessTableError::AlreadyExited);
+            }
+            for &(source, target) in remaps {
+                let source = usize::try_from(source)
+                    .ok()
+                    .filter(|source| *source < MAX_PROCESS_DESCRIPTORS)
+                    .ok_or(ProcessTableError::BadFileDescriptor)?;
+                let target = usize::try_from(target)
+                    .ok()
+                    .filter(|target| *target < MAX_PROCESS_DESCRIPTORS)
+                    .ok_or(ProcessTableError::BadFileDescriptor)?;
+                if source != target && record.descriptors[source].is_none() {
+                    return Err(ProcessTableError::BadFileDescriptor);
+                }
+            }
+        }
+        for &(source, target) in remaps {
+            let (source, target) = (source as usize, target as usize);
+            if source == target {
+                continue;
+            }
+            let source_descriptor = self.records[index]
+                .as_ref()
+                .expect("located record")
+                .descriptors[source];
+            if let Some(ProcessDescriptor::File(previous)) = self.records[index]
+                .as_ref()
+                .expect("located record")
+                .descriptors[target]
+            {
+                self.release_description(previous);
+            }
+            if let Some(ProcessDescriptor::File(description)) = source_descriptor {
+                self.acquire_description(description);
+            }
+            self.records[index]
+                .as_mut()
+                .expect("located record")
+                .descriptors[target] = source_descriptor;
+        }
+        Ok(())
     }
 
     /// Replace a running process's credentials. Kernel-dispatch use only
@@ -1876,6 +2098,7 @@ impl ProcessTable {
         descriptors: [Option<ProcessDescriptor>; MAX_PROCESS_DESCRIPTORS],
         cwd: ProcessCwd,
         credentials: crate::permissions::Credentials,
+        process_group: Option<u64>,
     ) -> Result<ProcessId, ProcessTableError> {
         let slot = self
             .records
@@ -1900,6 +2123,7 @@ impl ProcessTable {
             cwd,
             credentials,
             pending_signals: 0,
+            process_group: process_group.unwrap_or(pid.as_u64()),
         });
         Ok(pid)
     }
@@ -2179,7 +2403,7 @@ mod tests {
         processes.close_descriptor(process, first).unwrap();
         assert_eq!(processes.descriptor_stream(process, first), None);
         assert_eq!(processes.duplicate_descriptor(process, 2), Ok(first));
-        for descriptor in [4, 5, 6, 7] {
+        for descriptor in 4..MAX_PROCESS_DESCRIPTORS as u64 {
             assert_eq!(processes.duplicate_descriptor(process, 1), Ok(descriptor));
         }
         assert_eq!(
@@ -2199,9 +2423,13 @@ mod tests {
         let (read_fd, write_fd) = processes.create_pipe(process).unwrap();
         assert_eq!((read_fd, write_fd), (3, 4));
 
-        // Empty read is a nonblocking 0; wrong ends are rejected.
+        // Empty read with a live writer is PipeEmpty (would-block), not
+        // EOF; wrong ends are rejected.
         let mut out = [0u8; 16];
-        assert_eq!(processes.pipe_read(process, read_fd, &mut out), Ok(0));
+        assert_eq!(
+            processes.pipe_read(process, read_fd, &mut out),
+            Err(ProcessTableError::PipeEmpty)
+        );
         assert_eq!(
             processes.pipe_read(process, write_fd, &mut out),
             Err(ProcessTableError::BadFileDescriptor)
@@ -2224,16 +2452,41 @@ mod tests {
         let chunk_c = [b'c'; 96];
         assert_eq!(processes.pipe_write(process, write_fd, &chunk_c), Ok(96));
         // Ring full: a nonblocking write accepts nothing.
-        assert_eq!(processes.pipe_write(process, write_fd, b"z"), Ok(0));
+        assert_eq!(
+            processes.pipe_write(process, write_fd, b"z"),
+            Err(ProcessTableError::PipeFull)
+        );
         let mut rest = [0u8; 4096];
         assert_eq!(processes.pipe_read(process, read_fd, &mut rest), Ok(4096));
         assert!(rest[..1000].iter().all(|byte| *byte == b'a'));
         assert!(rest[1000..4000].iter().all(|byte| *byte == b'b'));
         assert!(rest[4000..].iter().all(|byte| *byte == b'c'));
+        // Drained but the write end is still open: still PipeEmpty,
+        // not EOF. Closing the write end makes the next read return 0.
+        assert_eq!(
+            processes.pipe_read(process, read_fd, &mut rest),
+            Err(ProcessTableError::PipeEmpty)
+        );
+        processes.close_descriptor(process, write_fd).unwrap();
         assert_eq!(processes.pipe_read(process, read_fd, &mut rest), Ok(0));
 
         // Closing both ends frees the pipe slot for reuse.
         processes.close_descriptor(process, read_fd).unwrap();
+        assert_eq!(processes.create_pipe(process), Ok((3, 4)));
+    }
+
+    #[test]
+    fn pipe_write_fails_once_no_read_end_remains() {
+        let mut processes = ProcessTable::new();
+        let process = processes.create_initial().unwrap();
+        let (read_fd, write_fd) = processes.create_pipe(process).unwrap();
+        processes.close_descriptor(process, read_fd).unwrap();
+        // The write end alone keeps the slot alive, but writes fail
+        // instead of buffering into the void.
+        assert_eq!(
+            processes.pipe_write(process, write_fd, b"x"),
+            Err(ProcessTableError::PipeClosed)
+        );
         processes.close_descriptor(process, write_fd).unwrap();
         assert_eq!(processes.create_pipe(process), Ok((3, 4)));
     }
@@ -2467,10 +2720,11 @@ mod tests {
             u64::MAX
         );
 
-        // Fill descriptors 4..=7, then dup and open both report EMFILE-class
-        // exhaustion; closing one slot must make open succeed again, proving
-        // the failed attempts leaked no description slot.
-        for _ in 0..4 {
+        // Fill descriptors 4..MAX_PROCESS_DESCRIPTORS, then dup and open
+        // both report EMFILE-class exhaustion; closing one slot must make
+        // open succeed again, proving the failed attempts leaked no
+        // description slot.
+        for _ in 0..(MAX_PROCESS_DESCRIPTORS - 4) {
             processes.duplicate_descriptor(parent, 1).unwrap();
         }
         assert_eq!(
@@ -2481,10 +2735,132 @@ mod tests {
             processes.open_file(parent, FileBackend::Rwfs, 2, true, false),
             Err(ProcessTableError::DescriptorTableFull)
         );
-        processes.close_descriptor(parent, 7).unwrap();
+        let last = MAX_PROCESS_DESCRIPTORS as u64 - 1;
+        processes.close_descriptor(parent, last).unwrap();
         assert_eq!(
             processes.open_file(parent, FileBackend::Rwfs, 2, true, false),
-            Ok(7)
+            Ok(last)
+        );
+    }
+
+    #[test]
+    fn process_groups_inherit_set_and_signal_by_group() {
+        let mut processes = ProcessTable::new();
+        let root = processes.create_initial().unwrap();
+        let first_stage = processes.spawn(root).unwrap();
+        let second_stage = processes.spawn(root).unwrap();
+        // Spawn inherits the parent's group (the initial process leads its own).
+        assert_eq!(processes.process_group(first_stage), Some(root.as_u64()));
+        // First stage becomes its own group leader.
+        assert_eq!(
+            processes.set_process_group(first_stage, first_stage, 0),
+            Ok(first_stage.as_u64())
+        );
+        // A sibling may not move another process that is not its child.
+        assert_eq!(
+            processes.set_process_group(second_stage, first_stage, 0),
+            Err(ProcessTableError::PermissionDenied)
+        );
+        // The common parent groups the second stage under the first.
+        assert_eq!(
+            processes.set_process_group(root, second_stage, first_stage.as_u64()),
+            Ok(first_stage.as_u64())
+        );
+        assert_eq!(
+            processes.process_group(second_stage),
+            Some(first_stage.as_u64())
+        );
+        // Joining a group led outside the caller's children, or a
+        // missing group, is rejected.
+        assert_eq!(
+            processes.set_process_group(root, second_stage, root.as_u64()),
+            Err(ProcessTableError::InvalidProcessGroup)
+        );
+        assert_eq!(
+            processes.set_process_group(root, second_stage, 9999),
+            Err(ProcessTableError::InvalidProcessGroup)
+        );
+        // Group signalling queues the signal for every permitted member.
+        assert_eq!(
+            processes.send_signal_to_group(root, first_stage.as_u64(), Signal::Interrupt),
+            Ok(2)
+        );
+        for pid in [first_stage, second_stage] {
+            assert_eq!(processes.take_pending_signal(pid), Some(2));
+        }
+        // Unknown group has no members.
+        assert_eq!(
+            processes.send_signal_to_group(root, 4242, Signal::Kill),
+            Err(ProcessTableError::InvalidProcess)
+        );
+        // A non-root outsider may signal nobody in a root-owned group.
+        let outsider = processes.spawn(root).unwrap();
+        processes
+            .set_credentials(
+                outsider,
+                crate::permissions::Credentials {
+                    uid: 1000,
+                    primary_gid: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            processes.send_signal_to_group(outsider, first_stage.as_u64(), Signal::Kill),
+            Err(ProcessTableError::PermissionDenied)
+        );
+        assert_eq!(processes.take_pending_signal(first_stage), None);
+    }
+
+    #[test]
+    fn descriptor_remap_redirects_child_streams_and_validates_first() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let file_fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        assert_eq!(file_fd, 3);
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        assert_eq!((pipe_read, pipe_write), (4, 5));
+        let child = processes.spawn(parent).unwrap();
+
+        // Bad sources validate before mutation: child fd 1 stays stdout.
+        assert_eq!(
+            processes.apply_descriptor_remap(child, &[(9, 1)]),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+        assert_eq!(
+            processes.descriptor_stream(child, 1),
+            Some(crate::syscall::ConsoleStream::Stdout)
+        );
+
+        // File -> stdin, pipe write end -> stdout. The shared offset is
+        // the inherited description's, so child writes advance the
+        // parent's view of the same file.
+        processes
+            .apply_descriptor_remap(child, &[(file_fd, 0), (pipe_write, 1)])
+            .unwrap();
+        processes.advance_file_offset(child, 0, 5).unwrap();
+        assert_eq!(
+            processes.file_description(parent, file_fd).unwrap().offset,
+            5
+        );
+        processes.pipe_write(child, 1, b"via-pipe").unwrap();
+        let mut out = [0u8; 8];
+        assert_eq!(processes.pipe_read(parent, pipe_read, &mut out), Ok(8));
+        assert_eq!(&out, b"via-pipe");
+
+        // Remapping away from an inherited file releases only the
+        // child's reference; the parent keeps its description live.
+        processes
+            .apply_descriptor_remap(child, &[(pipe_read, file_fd)])
+            .unwrap();
+        assert!(processes.file_description(parent, file_fd).is_some());
+        let mut out = [0u8; 4];
+        // The remapped pipe read end is empty but writers remain, so
+        // this is PipeEmpty (would-block), not EOF.
+        assert_eq!(
+            processes.pipe_read(child, file_fd, &mut out),
+            Err(ProcessTableError::PipeEmpty)
         );
     }
 

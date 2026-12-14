@@ -9,6 +9,7 @@ description = "Rustix pwd utility: print the current directory"
 [[bin]]
 name = "rustix-pwd"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

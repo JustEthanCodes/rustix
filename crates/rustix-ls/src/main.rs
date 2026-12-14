@@ -8,6 +8,7 @@
 //! full-metadata syscall (directories keep the `/` suffix). Installed as
 //! `/usr/bin/ls`; exit status is 0 on success, 1 if any operand failed.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_ls_start);
@@ -155,6 +156,7 @@ fn mode_string(mode: u16, is_directory: bool) -> [u8; 10] {
     out
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

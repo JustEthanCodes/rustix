@@ -9,6 +9,7 @@ description = "Rustix date utility: print the RTC wall clock in UTC"
 [[bin]]
 name = "rustix-date"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

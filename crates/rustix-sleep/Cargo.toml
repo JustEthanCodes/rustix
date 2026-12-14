@@ -9,6 +9,7 @@ description = "Rustix sleep utility: park for a duration"
 [[bin]]
 name = "rustix-sleep"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

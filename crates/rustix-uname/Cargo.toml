@@ -9,6 +9,7 @@ description = "Rustix uname utility: print system information"
 [[bin]]
 name = "rustix-uname"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

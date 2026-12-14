@@ -7,6 +7,7 @@
 //! correct even without a login-provided `USER`. Installed as
 //! `/usr/bin/whoami`; exit status is 0 on success, 1 on failure.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_whoami_start);
@@ -88,6 +89,7 @@ fn line_account(line: &[u8], uid: u32, out: &mut [u8; 32]) -> Option<usize> {
     Some(name.len())
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

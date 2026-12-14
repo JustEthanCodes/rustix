@@ -9,6 +9,7 @@ description = "Rustix printenv utility: print one environment variable"
 [[bin]]
 name = "rustix-printenv"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

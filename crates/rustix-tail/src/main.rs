@@ -9,6 +9,7 @@
 //! failed, 2 on usage errors. There is no stdin mode (`-` is a literal
 //! path): descriptor 0 has no EOF signal in the current ABI.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_tail_start);
@@ -141,6 +142,7 @@ fn tail_start(
     Ok(0)
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

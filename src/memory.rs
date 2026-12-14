@@ -3,7 +3,7 @@
 /// Limine's memory-map type for ordinary usable RAM.
 pub const MEMORY_MAP_USABLE: u64 = 0;
 /// Maximum number of memory regions retained in the boot snapshot.
-pub const MAX_MEMORY_REGIONS: usize = 256;
+pub const MAX_MEMORY_REGIONS: usize = 512;
 /// Minimum x86_64 initial stack size guaranteed by the Limine protocol.
 pub const LIMINE_X86_64_MIN_STACK_SIZE: u64 = 64 * 1024;
 

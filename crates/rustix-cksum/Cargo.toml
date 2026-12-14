@@ -9,6 +9,7 @@ description = "Rustix cksum utility: print POSIX CRC checksums"
 [[bin]]
 name = "rustix-cksum"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

@@ -9,6 +9,7 @@ description = "Rustix kill utility: send a signal to a process"
 [[bin]]
 name = "rustix-kill"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

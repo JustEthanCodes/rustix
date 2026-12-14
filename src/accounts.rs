@@ -14,7 +14,15 @@ use crate::crypto::{constant_time_eq, pbkdf2_hmac_sha256};
 use crate::permissions::{Credentials, ROOT_CREDENTIALS};
 use crate::rwfs::{CheckpointError, Rwfs, RwfsNode, RwfsNodeKind};
 
-pub const MAX_ACCOUNTS: usize = 16;
+pub const MAX_ACCOUNTS: usize = 32;
+/// Bounded size of one whole `/etc/passwd` file. A worst-case line is
+/// 32 (name) + 10 (uid) + 10 (gid) + 1 (admin) + 128 (home) + 64 (shell)
+/// + separators/placeholder/LF = 253 bytes; budget 256 per account.
+pub const ACCOUNT_FILE_CAPACITY: usize = MAX_ACCOUNTS * 256;
+/// Bounded size of one whole `/etc/shadow` file. A worst-case line is
+/// 32 (name) + 3 (state) + 32 (salt hex) + 64 (hash hex) + separators/LF
+/// = 137 bytes; budget 144 per account.
+pub const SHADOW_FILE_CAPACITY: usize = MAX_ACCOUNTS * 144;
 pub const MAX_ACCOUNT_NAME_BYTES: usize = 32;
 pub const MAX_ACCOUNT_HOME_BYTES: usize = 128;
 pub const MAX_ACCOUNT_SHELL_BYTES: usize = 64;
@@ -216,6 +224,17 @@ impl AccountTable {
 
     pub fn parse(contents: &[u8]) -> Result<Self, AccountsError> {
         let mut table = Self::empty();
+        table.parse_into(contents)?;
+        Ok(table)
+    }
+
+    /// Parse into caller-provided storage, resetting the table first.
+    /// Kernel dispatch uses this instead of [`Self::parse`] so the
+    /// table is not also materialized as a second stack frame inside
+    /// `parse` (the entry-stack overflow in the login smoke).
+    pub fn parse_into(&mut self, contents: &[u8]) -> Result<(), AccountsError> {
+        *self = Self::empty();
+        let table = self;
         for line in contents.split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
@@ -252,7 +271,7 @@ impl AccountTable {
             table.accounts[table.count] = account;
             table.count += 1;
         }
-        Ok(table)
+        Ok(())
     }
 
     pub fn len(&self) -> usize {
@@ -349,6 +368,15 @@ impl ShadowTable {
 
     pub fn parse(contents: &[u8]) -> Result<Self, AccountsError> {
         let mut table = Self::empty();
+        table.parse_into(contents)?;
+        Ok(table)
+    }
+
+    /// Parse into caller-provided storage, resetting the table first.
+    /// See `AccountTable::parse_into` for why dispatch avoids `parse`.
+    pub fn parse_into(&mut self, contents: &[u8]) -> Result<(), AccountsError> {
+        *self = Self::empty();
+        let table = self;
         for line in contents.split(|byte| *byte == b'\n') {
             if line.is_empty() {
                 continue;
@@ -385,7 +413,7 @@ impl ShadowTable {
             table.entries[table.count] = entry;
             table.count += 1;
         }
-        Ok(table)
+        Ok(())
     }
 
     pub fn entries(&self) -> &[ShadowEntry] {
@@ -577,6 +605,11 @@ pub fn ensure_default_accounts<D: crate::block::WritableBlockDevice>(
     }
     let etc = ensure_dir(fs, root, "etc", 0o022)?;
     let home_root = ensure_dir(fs, root, "home", 0o022)?;
+    // System directories are root-owned 0755: normal users may read and
+    // execute from them but cannot write (RWFS permission checks).
+    let usr = ensure_dir(fs, root, "usr", 0o022)?;
+    let _usr_bin = ensure_dir(fs, usr, "bin", 0o022)?;
+    let _usr_apps = ensure_dir(fs, usr, "Apps", 0o022)?;
     let _root_home = ensure_dir(fs, root, "root", 0o077)?;
     let var = ensure_dir(fs, root, "var", 0o022)?;
     let _log = ensure_dir(fs, var, "log", 0o022)?;
@@ -616,6 +649,26 @@ fn ensure_dir<D: crate::block::WritableBlockDevice>(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Ensure `/home/Public` exists as a root-owned sticky shared directory
+/// (mode 01777): every user may read and add files, and RWFS sticky
+/// semantics restrict removal/rename to the entry owner or root.
+/// Created when the second regular account is added.
+fn ensure_public_directory<D: crate::block::WritableBlockDevice>(
+    fs: &mut Rwfs<D>,
+    home_root: RwfsNode,
+) -> Result<RwfsNode, AccountsError> {
+    let node = ensure_dir(fs, home_root, "Public", 0o022)?;
+    let identity = fs.metadata(node)?.identity;
+    if identity.mode.bits() != 0o1777 || identity.owner_uid != 0 || identity.owner_gid != 0 {
+        // 0o1777 is within the accepted mask, so construction cannot fail.
+        let mode =
+            crate::permissions::FileMode::new(0o1777).map_err(|_| AccountsError::InvalidPasswd)?;
+        fs.set_mode(node, ROOT_CREDENTIALS, mode)?;
+        fs.set_owner(node, ROOT_CREDENTIALS, 0, 0)?;
+    }
+    Ok(node)
 }
 
 fn ensure_file<D: crate::block::WritableBlockDevice>(
@@ -920,11 +973,11 @@ pub fn read_account_tables<D: crate::block::WritableBlockDevice>(
     let shadow_node = fs
         .lookup(etc, "shadow", ROOT_CREDENTIALS)
         .map_err(missing_or_fs)?;
-    let mut passwd_bytes = [0u8; 4096];
+    let mut passwd_bytes = [0u8; ACCOUNT_FILE_CAPACITY];
     let passwd_len = fs
         .read_file(passwd_node, ROOT_CREDENTIALS, 0, &mut passwd_bytes)
         .map_err(AccountsError::Filesystem)?;
-    let mut shadow_bytes = [0u8; 4096];
+    let mut shadow_bytes = [0u8; SHADOW_FILE_CAPACITY];
     let shadow_len = fs
         .read_file(shadow_node, ROOT_CREDENTIALS, 0, &mut shadow_bytes)
         .map_err(AccountsError::Filesystem)?;
@@ -933,12 +986,14 @@ pub fn read_account_tables<D: crate::block::WritableBlockDevice>(
     if passwd_len == passwd_bytes.len() || shadow_len == shadow_bytes.len() {
         return Err(AccountsError::StoreTooLarge);
     }
-    Ok((
-        AccountTable::parse(&passwd_bytes[..passwd_len])?,
-        ShadowTable::parse(&shadow_bytes[..shadow_len])?,
-        passwd_node,
-        shadow_node,
-    ))
+    // Parse into locals (not via `parse`, which would materialize a
+    // second full table frame) — this runs on the bounded syscall
+    // entry stack.
+    let mut passwd_table = AccountTable::empty();
+    passwd_table.parse_into(&passwd_bytes[..passwd_len])?;
+    let mut shadow_table = ShadowTable::empty();
+    shadow_table.parse_into(&shadow_bytes[..shadow_len])?;
+    Ok((passwd_table, shadow_table, passwd_node, shadow_node))
 }
 
 /// Set `name`'s password on the mounted volume (root credentials; the
@@ -973,7 +1028,7 @@ fn set_shadow_password_iterations<D: crate::block::WritableBlockDevice>(
         return Err(AccountsError::NoSuchAccount);
     };
     set_password_iterations(entry, password, salt, iterations)?;
-    let mut contents = [0u8; 1024];
+    let mut contents = [0u8; SHADOW_FILE_CAPACITY];
     let len = format_shadow(&shadow.entries[..shadow.count], &mut contents)?;
     fs.replace_file(shadow_node, ROOT_CREDENTIALS, &contents[..len])
         .map_err(AccountsError::Filesystem)
@@ -1000,10 +1055,13 @@ fn ensure_home_skeleton<D: crate::block::WritableBlockDevice>(
 /// Create an account on the mounted volume (root credentials; the caller
 /// authorizes). `uid == 0` requests automatic allocation at the lowest
 /// free regular ID; explicit UIDs below `FIRST_REGULAR_ID` are reserved
-/// and rejected. `password == None` creates a disabled account. Writes
-/// passwd first, then shadow, then the home skeleton; every step is an
-/// individual RWFS commit, and any interruption fails closed (a passwd
-/// entry without shadow cannot authenticate).
+/// and rejected. `password == None` creates a disabled account. Creates
+/// the home skeleton first (an inode-exhaustion failure then leaves only
+/// orphan directories, never a half-created account), then writes passwd,
+/// then shadow; every step is an individual RWFS commit, and any
+/// interruption fails closed (a passwd entry without shadow cannot
+/// authenticate). Adding the second regular account also creates
+/// `/home/Public` (see `ensure_public_directory`).
 pub fn create_account_on_fs<D: crate::block::WritableBlockDevice>(
     fs: &mut Rwfs<D>,
     name: &str,
@@ -1072,9 +1130,21 @@ fn create_account_iterations<D: crate::block::WritableBlockDevice>(
     if passwd.count >= MAX_ACCOUNTS || shadow.count >= MAX_ACCOUNTS {
         return Err(AccountsError::AccountsFull);
     }
+    // Skeleton first: creating ~11 inodes is the step that can run the
+    // volume out of inodes, and it must fail before any account record
+    // exists. An orphan skeleton from a later failure is harmless —
+    // creation is idempotent and a retry reuses it.
+    let home_root = ensure_dir(fs, fs.root_node(), "home", 0o022)?;
+    ensure_home_skeleton(fs, home_root, name, uid, uid)?;
+    let creates_second_regular = passwd.accounts[..passwd.count]
+        .iter()
+        .any(|existing| existing.uid != 0);
+    if creates_second_regular {
+        ensure_public_directory(fs, home_root)?;
+    }
     passwd.accounts[passwd.count] = account;
     passwd.count += 1;
-    let mut contents = [0u8; 4096];
+    let mut contents = [0u8; ACCOUNT_FILE_CAPACITY];
     let len = format_passwd(&passwd.accounts[..passwd.count], &mut contents)?;
     fs.replace_file(passwd_node, ROOT_CREDENTIALS, &contents[..len])
         .map_err(AccountsError::Filesystem)?;
@@ -1083,8 +1153,6 @@ fn create_account_iterations<D: crate::block::WritableBlockDevice>(
     let len = format_shadow(&shadow.entries[..shadow.count], &mut contents)?;
     fs.replace_file(shadow_node, ROOT_CREDENTIALS, &contents[..len])
         .map_err(AccountsError::Filesystem)?;
-    let home_root = ensure_dir(fs, fs.root_node(), "home", 0o022)?;
-    ensure_home_skeleton(fs, home_root, name, uid, uid)?;
     Ok(account)
 }
 
@@ -1114,7 +1182,7 @@ pub fn remove_account_on_fs<D: crate::block::WritableBlockDevice>(
             remaining_count += 1;
         }
     }
-    let mut contents = [0u8; 4096];
+    let mut contents = [0u8; ACCOUNT_FILE_CAPACITY];
     let len = format_passwd(&remaining_passwd[..remaining_count], &mut contents)?;
     fs.replace_file(passwd_node, ROOT_CREDENTIALS, &contents[..len])
         .map_err(AccountsError::Filesystem)?;
@@ -1147,7 +1215,7 @@ pub fn set_account_admin_on_fs<D: crate::block::WritableBlockDevice>(
         return Err(AccountsError::NoSuchAccount);
     };
     account.administrator = administrator;
-    let mut contents = [0u8; 4096];
+    let mut contents = [0u8; ACCOUNT_FILE_CAPACITY];
     let len = format_passwd(&passwd.accounts[..passwd.count], &mut contents)?;
     fs.replace_file(passwd_node, ROOT_CREDENTIALS, &contents[..len])
         .map_err(AccountsError::Filesystem)
@@ -1536,6 +1604,75 @@ mod tests {
     }
 
     #[test]
+    fn public_directory_appears_with_second_account_sticky_and_system_dirs_root_owned() {
+        let mut fs = crate::rwfs::format_rwfs(empty_disk()).unwrap();
+        ensure_default_accounts(&mut fs).unwrap();
+        let rustix_creds = Credentials {
+            uid: 1000,
+            primary_gid: 1000,
+        };
+        // Fresh provisioning: no /home/Public yet (only root + rustix),
+        // but /usr, /usr/bin, /usr/Apps exist root-owned 0755 and a
+        // normal user cannot write into /usr/bin or /etc.
+        assert_eq!(
+            fs.resolve_path("/", "/home/Public", ROOT_CREDENTIALS),
+            Err(CheckpointError::NotFound)
+        );
+        for dir in ["/usr", "/usr/bin", "/usr/Apps", "/etc"] {
+            let node = fs.resolve_path("/", dir, ROOT_CREDENTIALS).unwrap();
+            let identity = fs.metadata(node).unwrap().identity;
+            assert_eq!(identity.mode.bits(), 0o755, "{dir}");
+            assert_eq!(identity.owner_uid, 0, "{dir}");
+        }
+        let usr_bin = fs.resolve_path("/", "/usr/bin", ROOT_CREDENTIALS).unwrap();
+        assert_eq!(
+            fs.create_file(usr_bin, "evil", rustix_creds, 0o022, b"x"),
+            Err(CheckpointError::PermissionDenied)
+        );
+        let etc = fs.resolve_path("/", "/etc", ROOT_CREDENTIALS).unwrap();
+        assert_eq!(
+            fs.create_file(etc, "evil", rustix_creds, 0o022, b"x"),
+            Err(CheckpointError::PermissionDenied)
+        );
+
+        // Second regular account (alice) creates /home/Public 01777 root.
+        create_account_iterations(&mut fs, "alice", None, 0, false, [3u8; 16], 2).unwrap();
+        let public = fs
+            .resolve_path("/", "/home/Public", ROOT_CREDENTIALS)
+            .unwrap();
+        let identity = fs.metadata(public).unwrap().identity;
+        assert_eq!(identity.mode.bits(), 0o1777);
+        assert_eq!(identity.owner_uid, 0);
+        assert_eq!(identity.owner_gid, 0);
+
+        // Any user may add a file; sticky semantics bar other users
+        // from removing it, while the owner (and root) may.
+        let alice_creds = Credentials {
+            uid: 1001,
+            primary_gid: 1001,
+        };
+        let note = fs
+            .create_file(public, "note", rustix_creds, 0o022, b"hello")
+            .unwrap();
+        assert_eq!(
+            fs.remove(note, alice_creds),
+            Err(CheckpointError::PermissionDenied)
+        );
+        fs.remove(note, rustix_creds).unwrap();
+
+        // A third account leaves the existing directory untouched.
+        create_account_iterations(&mut fs, "bob", None, 0, false, [4u8; 16], 2).unwrap();
+        let identity = fs
+            .metadata(
+                fs.resolve_path("/", "/home/Public", ROOT_CREDENTIALS)
+                    .unwrap(),
+            )
+            .unwrap()
+            .identity;
+        assert_eq!(identity.mode.bits(), 0o1777);
+    }
+
+    #[test]
     fn authenticate_and_set_shadow_password_on_volume() {
         let mut fs = crate::rwfs::format_rwfs(empty_disk()).unwrap();
         ensure_default_accounts(&mut fs).unwrap();
@@ -1629,7 +1766,7 @@ mod tests {
 
     #[test]
     fn passwd_parser_enforces_account_capacity() {
-        let mut contents = [0u8; 4096];
+        let mut contents = [0u8; ACCOUNT_FILE_CAPACITY];
         let mut len = 0usize;
         for index in 0..MAX_ACCOUNTS {
             // Manual rendering: "user{i}:x:{1000+i}:{1000+i}:0:/home/u{i}:/bin/sh\n"

@@ -8,6 +8,7 @@
 //! Installed as `/usr/bin/mv`; exit status is 0 on success, 1 on
 //! failure, 2 on usage errors.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_mv_start);
@@ -52,6 +53,7 @@ fn move_entry(source: &str, destination: &str) -> Result<(), librustix::Error> {
     librustix::process::rename(source, effective)
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

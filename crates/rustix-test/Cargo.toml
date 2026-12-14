@@ -9,6 +9,7 @@ description = "Rustix test utility: evaluate file/predicate expressions"
 [[bin]]
 name = "rustix-test"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

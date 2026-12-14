@@ -10,6 +10,7 @@
 //! line was selected, 1 when none was, 2 on usage or file errors.
 //! Installed as `/usr/bin/grep`. There is no stdin mode.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_grep_start);
@@ -166,6 +167,7 @@ fn contains(haystack: &[u8], needle: &[u8], ignore_case: bool) -> bool {
     })
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

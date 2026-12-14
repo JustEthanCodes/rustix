@@ -113,6 +113,8 @@ pub enum Error {
     NoSpace,
     NotDirectory,
     AlreadyExists,
+    WouldBlock,
+    BrokenPipe,
     Unknown(i64),
     /// Local-only sentinel: a never-returning operation (exec, power)
     /// returned success, violating the kernel ABI contract.
@@ -158,6 +160,8 @@ impl From<rustix_user::SyscallError> for Error {
             rustix_user::SyscallError::NoSpace => Error::NoSpace,
             rustix_user::SyscallError::NotDirectory => Error::NotDirectory,
             rustix_user::SyscallError::AlreadyExists => Error::AlreadyExists,
+            rustix_user::SyscallError::WouldBlock => Error::WouldBlock,
+            rustix_user::SyscallError::BrokenPipe => Error::BrokenPipe,
             rustix_user::SyscallError::ResultOutOfRange => Error::Unknown(-1),
             rustix_user::SyscallError::Unknown(code) => Error::Unknown(code),
             rustix_user::SyscallError::ExecReturned => Error::ExecReturned,
@@ -186,6 +190,8 @@ impl core::fmt::Display for Error {
             Error::NoSpace => "no space left on device",
             Error::NotDirectory => "not a directory",
             Error::AlreadyExists => "file already exists",
+            Error::WouldBlock => "operation would block",
+            Error::BrokenPipe => "broken pipe",
             Error::Unknown(_) => "unknown syscall error",
             Error::ExecReturned => "operation returned unexpectedly",
         })
@@ -214,6 +220,28 @@ pub mod io {
     /// waiting for future input.
     pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
+    }
+
+    /// Consume one queued terminal `^C` byte if present (syscall 49),
+    /// returning whether one was taken. Other queued terminal input is
+    /// untouched, so a foreground child's stdin is not stolen — this is
+    /// the foreground shell's Ctrl+C poll (see the shell).
+    pub fn terminal_ctrl_c_pending() -> Result<bool, Error> {
+        rustix_user::terminal_ctrl_c_pending().map_err(Error::from)
+    }
+
+    /// Create a nonblocking kernel pipe (syscall 33) as `(read, write)`
+    /// files. Reads return buffered bytes, `0` only at EOF (every write
+    /// end closed), and [`Error::WouldBlock`] while writers remain but
+    /// the ring is empty. Writes accept what fits, returning
+    /// [`Error::WouldBlock`] when full and [`Error::BrokenPipe`] once no
+    /// read ends remain.
+    pub fn pipe() -> Result<(File, File), Error> {
+        let (read_fd, write_fd) = rustix_user::pipe().map_err(Error::from)?;
+        Ok((
+            File::from_descriptor(read_fd),
+            File::from_descriptor(write_fd),
+        ))
     }
 
     /// Block until one terminal byte is available and return it. Spins on
@@ -382,12 +410,14 @@ pub mod io {
     }
 
     /// Options for [`open`], mirroring the ABI v1.2 `open` flags. The default
-    /// is read-only; `truncate` requires `writable`.
+    /// is read-only; `truncate` and `append` require `writable`, and
+    /// `append` cannot combine with `truncate`.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct OpenOptions {
         writable: bool,
         create: bool,
         truncate: bool,
+        append: bool,
     }
 
     impl OpenOptions {
@@ -396,6 +426,7 @@ pub mod io {
                 writable: false,
                 create: false,
                 truncate: false,
+                append: false,
             }
         }
 
@@ -414,14 +445,23 @@ pub mod io {
             self
         }
 
+        pub const fn append(mut self, value: bool) -> Self {
+            self.append = value;
+            self
+        }
+
         pub(crate) fn flags(self) -> u64 {
             (self.writable as u64 * rustix_user::OPEN_FLAG_WRITE)
                 | (self.create as u64 * rustix_user::OPEN_FLAG_CREATE)
                 | (self.truncate as u64 * rustix_user::OPEN_FLAG_TRUNCATE)
+                | (self.append as u64 * rustix_user::OPEN_FLAG_APPEND)
         }
 
         pub(crate) fn validate(self) -> Result<(), Error> {
             if self.truncate && !self.writable {
+                return Err(Error::InvalidArgument);
+            }
+            if self.append && (!self.writable || self.truncate) {
                 return Err(Error::InvalidArgument);
             }
             Ok(())
@@ -1168,6 +1208,27 @@ pub mod process {
             .map_err(Error::from)
     }
 
+    /// Spawn a child from a file by path with an argv/environment
+    /// initial stack and spawn-time descriptor remaps (syscall 48).
+    /// Each `(source, target)` pair makes the child's `target`
+    /// descriptor refer to the caller's `source` descriptor — the
+    /// pipeline/redirection primitive. At most
+    /// [`rustix_user::MAX_FD_REMAPS`] pairs.
+    pub fn spawn_path_argv_remap(
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        stack_pages: usize,
+        remaps: &[(u64, u64)],
+    ) -> Result<ProcessId, Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::spawn_path_argv_remap(c_path, argv, envp, stack_pages, remaps)
+            .map(ProcessId)
+            .map_err(Error::from)
+    }
+
     /// Replace the calling process's image with a file by path with an
     /// argv/environment initial stack (syscall 19). Success never returns.
     pub fn exec_path_argv(
@@ -1528,6 +1589,48 @@ pub mod process {
     /// share the target's uid (kernel-enforced).
     pub fn kill(pid: ProcessId, signal: Signal) -> Result<(), Error> {
         rustix_user::kill(pid.as_u64(), signal).map_err(Error::from)
+    }
+
+    /// Queue `signal` for every member of process group `pgid` the
+    /// caller may signal (syscall 34 with a negative pid). Returns
+    /// [`Error::NoChild`] when no such process group is running and
+    /// [`Error::PermissionDenied`] when the caller may signal none of
+    /// its members.
+    pub fn kill_process_group(pgid: ProcessId, signal: Signal) -> Result<(), Error> {
+        rustix_user::kill_process_group(pgid.as_u64(), signal).map_err(Error::from)
+    }
+
+    /// Move `pid` into process group `pgid` (syscall 46), returning the
+    /// resolved group leader. [`ProcessId::ANY`] (0) as `pid` is the
+    /// caller; as `pgid` it makes the target its own group leader. The
+    /// caller may move only itself or its own children, and (except
+    /// becoming a leader) may only join a group led by one of its own
+    /// children — the shell's foreground pipeline groups.
+    pub fn set_process_group(pid: ProcessId, pgid: ProcessId) -> Result<ProcessId, Error> {
+        rustix_user::set_process_group(pid.as_u64(), pgid.as_u64())
+            .map(ProcessId)
+            .map_err(Error::from)
+    }
+
+    /// Report `pid`'s process group (syscall 47); [`ProcessId::ANY`]
+    /// (0) is the caller.
+    pub fn get_process_group(pid: ProcessId) -> Result<ProcessId, Error> {
+        rustix_user::get_process_group(pid.as_u64())
+            .map(ProcessId)
+            .map_err(Error::from)
+    }
+
+    /// Nonblocking wait (syscall 35): `Ok(Some((pid, status)))` when a
+    /// matching child has exited and been reaped, `Ok(None)` while a
+    /// matching child is still running.
+    pub fn try_wait(child: ProcessId) -> Result<Option<(ProcessId, i32)>, Error> {
+        let mut status = 0i32;
+        let waited = rustix_user::try_wait(child.as_u64(), Some(&mut status))?;
+        if waited == 0 {
+            Ok(None)
+        } else {
+            Ok(Some((ProcessId(waited), status)))
+        }
     }
 
     /// Wait for `child`, returning its PID and signed 32-bit exit status.
@@ -2209,7 +2312,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_000a);
+        assert_eq!(ABI_VERSION, 0x0001_000b);
     }
 
     #[test]
@@ -2279,6 +2382,28 @@ mod tests {
             .truncate(true)
             .validate()
             .is_ok());
+        assert_eq!(
+            OpenOptions::new()
+                .writable(true)
+                .create(true)
+                .append(true)
+                .flags(),
+            rustix_user::OPEN_FLAG_WRITE
+                | rustix_user::OPEN_FLAG_CREATE
+                | rustix_user::OPEN_FLAG_APPEND
+        );
+        assert_eq!(
+            OpenOptions::new().append(true).validate(),
+            Err(Error::InvalidArgument)
+        );
+        assert_eq!(
+            OpenOptions::new()
+                .writable(true)
+                .truncate(true)
+                .append(true)
+                .validate(),
+            Err(Error::InvalidArgument)
+        );
     }
 
     #[test]

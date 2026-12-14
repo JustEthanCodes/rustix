@@ -22,6 +22,7 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 #[global_allocator]
@@ -61,7 +62,7 @@ pub extern "C" fn rustix_hello_start(entry_rsp: *const usize) -> ! {
         if librustix::process::login("alice", "alice-dev").is_err() {
             librustix::process::exit(53);
         }
-        return match librustix::process::sudo_exec(
+        match librustix::process::sudo_exec(
             "alice-dev",
             "/usr/bin/rustix-hello",
             &["rustix-hello", "via-sudo"],
@@ -121,6 +122,7 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
     24
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -9,6 +9,7 @@ description = "Rustix stat utility: show file metadata"
 [[bin]]
 name = "rustix-stat"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

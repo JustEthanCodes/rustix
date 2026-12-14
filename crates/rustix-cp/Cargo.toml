@@ -9,6 +9,7 @@ description = "Rustix cp utility: copy a file (into a directory destination if o
 [[bin]]
 name = "rustix-cp"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

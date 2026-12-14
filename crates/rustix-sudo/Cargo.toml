@@ -9,6 +9,7 @@ description = "Rustix sudo utility: password-verified elevated exec of trusted /
 [[bin]]
 name = "rustix-sudo"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

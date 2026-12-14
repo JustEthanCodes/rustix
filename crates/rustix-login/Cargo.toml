@@ -9,6 +9,7 @@ description = "Rustix login program: kernel-mediated credential verification, th
 [[bin]]
 name = "rustix-login"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

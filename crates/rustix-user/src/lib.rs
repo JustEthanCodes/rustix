@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_000a;
+pub const ABI_VERSION: u64 = 0x0001_000b;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -62,6 +62,13 @@ pub const SYS_CLOCK_TIME: u64 = 42;
 pub const SYS_LIST_PROCESSES: u64 = 43;
 pub const SYS_SLEEP: u64 = 44;
 pub const SYS_LIST_DIRECTORY_FROM: u64 = 45;
+pub const SYS_SET_PROCESS_GROUP: u64 = 46;
+pub const SYS_GET_PROCESS_GROUP: u64 = 47;
+pub const SYS_SPAWN_PATH_ARGV_REMAP: u64 = 48;
+pub const SYS_TERMINAL_CTRL_C_PENDING: u64 = 49;
+/// Maximum `(source fd, target fd)` remap pairs accepted by
+/// [`spawn_path_argv_remap`]; mirrors the kernel bound.
+pub const MAX_FD_REMAPS: usize = 8;
 /// Bytes per `list_processes` record (pid, parent, state, padding).
 pub const PROCESS_RECORD_BYTES: usize = 24;
 /// `list_processes` state byte values.
@@ -126,13 +133,18 @@ pub const OPEN_FLAG_WRITE: u64 = 1 << 0;
 pub const OPEN_FLAG_CREATE: u64 = 1 << 1;
 /// `open` flag: truncate an existing file (requires `OPEN_FLAG_WRITE`).
 pub const OPEN_FLAG_TRUNCATE: u64 = 1 << 2;
-pub const OPEN_FLAGS_MASK: u64 = OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE;
+/// `open` flag: start the offset at end-of-file (requires
+/// `OPEN_FLAG_WRITE`; a later `seek` can move it — no `O_APPEND`
+/// enforcement).
+pub const OPEN_FLAG_APPEND: u64 = 1 << 3;
+pub const OPEN_FLAGS_MASK: u64 =
+    OPEN_FLAG_WRITE | OPEN_FLAG_CREATE | OPEN_FLAG_TRUNCATE | OPEN_FLAG_APPEND;
 /// Maximum path bytes (excluding NUL) accepted by the path syscalls.
 pub const MAX_PATH_BYTES: usize = 255;
 pub const USER_ANONYMOUS_PAGE_BYTES: usize = 4096;
 pub const MAX_USER_ANONYMOUS_REGION_BYTES: usize = 1024 * 1024;
-pub const MAX_SPAWN_IMAGE_BYTES: usize = 1024 * 1024;
-pub const MAX_SPAWN_STACK_PAGES: usize = 16;
+pub const MAX_SPAWN_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_SPAWN_STACK_PAGES: usize = 32;
 /// Largest buffer a single v1 `SYS_WRITE` accepts; larger requests fail with
 /// [`SyscallError::TooBig`] before any byte is written.
 /// [`write_all`] chunks down to this bound.
@@ -164,6 +176,8 @@ pub enum SyscallError {
     NoSpace,
     NotDirectory,
     AlreadyExists,
+    WouldBlock,
+    BrokenPipe,
     ResultOutOfRange,
     Unknown(i64),
     /// Local-only sentinel: a never-returning syscall (exec/sudo_exec)
@@ -256,6 +270,8 @@ fn open_with(
         || path_len > MAX_PATH_BYTES
         || flags & !OPEN_FLAGS_MASK != 0
         || (flags & OPEN_FLAG_TRUNCATE != 0 && flags & OPEN_FLAG_WRITE == 0)
+        || (flags & OPEN_FLAG_APPEND != 0
+            && (flags & OPEN_FLAG_WRITE == 0 || flags & OPEN_FLAG_TRUNCATE != 0))
     {
         return Err(SyscallError::InvalidArgument);
     }
@@ -564,6 +580,82 @@ fn spawn_path_argv_with(
             argv_address,
             envp_address,
             0,
+        ],
+    ))
+}
+
+/// Spawn a child from a file by path with argv/env and spawn-time
+/// descriptor remaps (syscall 48). Each `(source, target)` pair makes
+/// the child's `target` descriptor refer to the caller's `source`
+/// descriptor (pipes and redirection for pipelines). Pairs are copied
+/// into a bounded stack array for the synchronous call.
+pub fn spawn_path_argv_remap(
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+    remaps: &[(u64, u64)],
+) -> Result<u64, SyscallError> {
+    if remaps.len() > MAX_FD_REMAPS {
+        return Err(SyscallError::TooBig);
+    }
+    let mut pair_storage = [[0u64; 2]; MAX_FD_REMAPS];
+    for (index, &(source, target)) in remaps.iter().enumerate() {
+        pair_storage[index] = [source, target];
+    }
+    let mut argv_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    // SAFETY: Statics above are only touched here, synchronously, on this
+    // single-threaded process stack.
+    fill_string_array(
+        argv,
+        unsafe { &mut *core::ptr::addr_of_mut!(ARGV_STORAGE) },
+        &mut argv_ptrs,
+    )?;
+    let mut env_ptrs = [core::ptr::null(); MAX_INITIAL_ARGS + 1];
+    fill_string_array(
+        envp,
+        unsafe { &mut *core::ptr::addr_of_mut!(ENV_STORAGE) },
+        &mut env_ptrs,
+    )?;
+    spawn_path_argv_remap_with(
+        path.as_ptr() as u64,
+        path.to_bytes().len(),
+        argv_ptrs.as_ptr() as u64,
+        env_ptrs.as_ptr() as u64,
+        stack_pages,
+        pair_storage.as_ptr() as u64,
+        remaps.len(),
+        syscall,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_path_argv_remap_with(
+    path_address: u64,
+    path_len: usize,
+    argv_address: u64,
+    envp_address: u64,
+    stack_pages: usize,
+    remap_address: u64,
+    remap_count: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    validate_path_launch(path_len, stack_pages)?;
+    if remap_count > MAX_FD_REMAPS {
+        return Err(SyscallError::TooBig);
+    }
+    if remap_count > 0 && remap_address == 0 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    decode_result(invoke(
+        SYS_SPAWN_PATH_ARGV_REMAP,
+        [
+            path_address,
+            stack_pages as u64,
+            remap_address,
+            argv_address,
+            envp_address,
+            remap_count as u64,
         ],
     ))
 }
@@ -1063,9 +1155,72 @@ fn pipe_with(invoke: impl FnOnce(u64, [u64; 6]) -> i64) -> Result<(u64, u64), Sy
 }
 
 /// Queue `signal` for `pid` (syscall 34); delivery is default
-/// termination at the target's next syscall boundary.
+/// termination at the target's next syscall boundary. `pid` is the raw
+/// signed target: a negative value (pass `(-pgid) as u64`) signals the
+/// whole process group, or use [`kill_process_group`].
 pub fn kill(pid: u64, signal: Signal) -> Result<(), SyscallError> {
     kill_with(pid, signal, syscall)
+}
+
+/// Queue `signal` for every member of process group `pgid` the caller
+/// may signal (syscall 34 with a negative pid).
+pub fn kill_process_group(pgid: u64, signal: Signal) -> Result<(), SyscallError> {
+    kill_process_group_with(pgid, signal, syscall)
+}
+
+fn kill_process_group_with(
+    pgid: u64,
+    signal: Signal,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<(), SyscallError> {
+    if pgid == 0 || pgid > i64::MAX as u64 {
+        return Err(SyscallError::InvalidArgument);
+    }
+    // Two's-complement negative pid names the group.
+    kill_with(0u64.wrapping_sub(pgid), signal, invoke)
+}
+
+/// Move `pid` into process group `pgid` (syscall 46), returning the
+/// resolved group. `pid == 0` is the caller; `pgid == 0` makes the
+/// target its own group leader.
+pub fn set_process_group(pid: u64, pgid: u64) -> Result<u64, SyscallError> {
+    set_process_group_with(pid, pgid, syscall)
+}
+
+fn set_process_group_with(
+    pid: u64,
+    pgid: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    decode_result(invoke(SYS_SET_PROCESS_GROUP, [pid, pgid, 0, 0, 0, 0]))
+}
+
+/// Report `pid`'s process group (syscall 47); `pid == 0` is the caller.
+pub fn get_process_group(pid: u64) -> Result<u64, SyscallError> {
+    get_process_group_with(pid, syscall)
+}
+
+fn get_process_group_with(
+    pid: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<u64, SyscallError> {
+    decode_result(invoke(SYS_GET_PROCESS_GROUP, [pid, 0, 0, 0, 0, 0]))
+}
+
+/// Consume one queued terminal `^C` byte if present (syscall 49),
+/// returning whether one was taken. Other queued input is untouched.
+pub fn terminal_ctrl_c_pending() -> Result<bool, SyscallError> {
+    terminal_ctrl_c_pending_with(syscall)
+}
+
+fn terminal_ctrl_c_pending_with(
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<bool, SyscallError> {
+    match decode_result(invoke(SYS_TERMINAL_CTRL_C_PENDING, [0; 6]))? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
 }
 
 fn kill_with(
@@ -1818,6 +1973,8 @@ fn decode_result(result: i64) -> Result<u64, SyscallError> {
         Some(16) => Err(SyscallError::NoSpace),
         Some(17) => Err(SyscallError::NotDirectory),
         Some(18) => Err(SyscallError::AlreadyExists),
+        Some(19) => Err(SyscallError::WouldBlock),
+        Some(20) => Err(SyscallError::BrokenPipe),
         _ => Err(SyscallError::Unknown(result)),
     }
 }
@@ -1908,19 +2065,22 @@ mod tests {
     use super::fill_string_array;
     use super::{
         account_info_with, chdir_with, create_account_with, decode_result, exec_path_argv_with,
-        exec_path_with, exec_with, getcwd_with, kill_with, list_directory_with, login_with,
-        mkdir_with, open_with, pipe_with, power_control_with, read_with, remove_account_with,
-        rmdir_with, seek_with, set_account_admin_with, set_password_with, spawn_path_argv_with,
-        spawn_path_with, spawn_with, stat_with, sudo_exec_with, try_wait_with, unlink_with,
-        write_all_with, write_fmt_with, Signal, SyscallError, ABI_VERSION, MAX_INITIAL_ARGS,
+        exec_path_with, exec_with, get_process_group_with, getcwd_with, kill_process_group_with,
+        kill_with, list_directory_with, login_with, mkdir_with, open_with, pipe_with,
+        power_control_with, read_with, remove_account_with, rmdir_with, seek_with,
+        set_account_admin_with, set_password_with, set_process_group_with,
+        spawn_path_argv_remap_with, spawn_path_argv_with, spawn_path_with, spawn_with, stat_with,
+        sudo_exec_with, terminal_ctrl_c_pending_with, try_wait_with, unlink_with, write_all_with,
+        write_fmt_with, Signal, SyscallError, ABI_VERSION, MAX_FD_REMAPS, MAX_INITIAL_ARGS,
         MAX_PASSWORD_BYTES, MAX_PATH_BYTES, MAX_READ_BYTES, MAX_SPAWN_IMAGE_BYTES,
         MAX_SPAWN_STACK_PAGES, MAX_WRITE_BYTES, OPEN_FLAG_CREATE, OPEN_FLAG_TRUNCATE,
         OPEN_FLAG_WRITE, POWER_REBOOT, SEEK_CUR, SEEK_END, SYS_ACCOUNT_INFO, SYS_CHDIR,
-        SYS_CREATE_ACCOUNT, SYS_EXEC, SYS_EXEC_PATH, SYS_EXEC_PATH_ARGV, SYS_GETCWD, SYS_KILL,
-        SYS_LIST_DIRECTORY, SYS_MKDIR, SYS_OPEN, SYS_PIPE, SYS_POWER_CONTROL, SYS_READ,
-        SYS_REMOVE_ACCOUNT, SYS_RMDIR, SYS_SEEK, SYS_SET_ACCOUNT_ADMIN, SYS_SET_PASSWORD,
-        SYS_SPAWN, SYS_SPAWN_PATH, SYS_SPAWN_PATH_ARGV, SYS_STAT, SYS_SUDO_EXEC, SYS_TRY_WAIT,
-        SYS_UNLINK, SYS_VERIFY_CREDENTIALS,
+        SYS_CREATE_ACCOUNT, SYS_EXEC, SYS_EXEC_PATH, SYS_EXEC_PATH_ARGV, SYS_GETCWD,
+        SYS_GET_PROCESS_GROUP, SYS_KILL, SYS_LIST_DIRECTORY, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
+        SYS_POWER_CONTROL, SYS_READ, SYS_REMOVE_ACCOUNT, SYS_RMDIR, SYS_SEEK,
+        SYS_SET_ACCOUNT_ADMIN, SYS_SET_PASSWORD, SYS_SET_PROCESS_GROUP, SYS_SPAWN, SYS_SPAWN_PATH,
+        SYS_SPAWN_PATH_ARGV, SYS_SPAWN_PATH_ARGV_REMAP, SYS_STAT, SYS_SUDO_EXEC,
+        SYS_TERMINAL_CTRL_C_PENDING, SYS_TRY_WAIT, SYS_UNLINK, SYS_VERIFY_CREDENTIALS,
     };
 
     #[test]
@@ -2316,6 +2476,93 @@ mod tests {
         assert_eq!(first.to_str().unwrap(), "userctl");
         assert_eq!(second.to_str().unwrap(), "remove");
         assert!(ptrs[2].is_null());
+    }
+
+    #[test]
+    fn process_group_and_remap_wrappers_encode() {
+        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(
+            kill_process_group_with(9, Signal::Interrupt, |number, arguments| {
+                assert_eq!(number, SYS_KILL);
+                assert_eq!(
+                    arguments,
+                    [(-9i64) as u64, Signal::Interrupt.number(), 0, 0, 0, 0]
+                );
+                0
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            kill_process_group_with(0, Signal::Interrupt, |_, _| panic!(
+                "bad pgid must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            set_process_group_with(3, 0, |number, arguments| {
+                assert_eq!(number, SYS_SET_PROCESS_GROUP);
+                assert_eq!(arguments, [3, 0, 0, 0, 0, 0]);
+                3
+            }),
+            Ok(3)
+        );
+        assert_eq!(
+            get_process_group_with(0, |number, arguments| {
+                assert_eq!(number, SYS_GET_PROCESS_GROUP);
+                assert_eq!(arguments, [0; 6]);
+                7
+            }),
+            Ok(7)
+        );
+        assert_eq!(
+            terminal_ctrl_c_pending_with(|number, arguments| {
+                assert_eq!(number, SYS_TERMINAL_CTRL_C_PENDING);
+                assert_eq!(arguments, [0; 6]);
+                1
+            }),
+            Ok(true)
+        );
+        assert_eq!(terminal_ctrl_c_pending_with(|_, _| 0), Ok(false));
+        assert_eq!(
+            terminal_ctrl_c_pending_with(|_, _| 2),
+            Err(SyscallError::ResultOutOfRange)
+        );
+        assert_eq!(
+            spawn_path_argv_remap_with(
+                0x4000,
+                4,
+                0x5000,
+                0x6000,
+                2,
+                0x7000,
+                2,
+                |number, arguments| {
+                    assert_eq!(number, SYS_SPAWN_PATH_ARGV_REMAP);
+                    assert_eq!(arguments, [0x4000, 2, 0x7000, 0x5000, 0x6000, 2]);
+                    11
+                }
+            ),
+            Ok(11)
+        );
+        assert_eq!(
+            spawn_path_argv_remap_with(
+                0x4000,
+                4,
+                0x5000,
+                0x6000,
+                2,
+                0x7000,
+                MAX_FD_REMAPS + 1,
+                |_, _| panic!("oversized remap must not invoke")
+            ),
+            Err(SyscallError::TooBig)
+        );
+        assert_eq!(
+            spawn_path_argv_remap_with(0x4000, 4, 0x5000, 0x6000, 2, 0, 1, |_, _| panic!(
+                "null remap array must not invoke"
+            )),
+            Err(SyscallError::InvalidArgument)
+        );
     }
 
     #[test]

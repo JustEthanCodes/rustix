@@ -9,6 +9,7 @@ description = "Rustix editt editor: nano-style full-screen text editor for the s
 [[bin]]
 name = "rustix-editt"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

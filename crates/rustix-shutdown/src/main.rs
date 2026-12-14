@@ -7,6 +7,7 @@
 //! powers off (or halts if the platform ignores the request), so a return
 //! here is always an error report.
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_shutdown_start);
@@ -22,6 +23,7 @@ fn app_main(_args: librustix::process::InitialArgs<'_>) -> i32 {
     }
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -9,6 +9,7 @@ description = "Rustix du utility: report directory tree sizes"
 [[bin]]
 name = "rustix-du"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

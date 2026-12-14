@@ -9,6 +9,7 @@ description = "Rustix ls utility: list a directory or describe a file"
 [[bin]]
 name = "rustix-ls"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 librustix = { path = "../librustix" }

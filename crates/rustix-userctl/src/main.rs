@@ -14,6 +14,7 @@
 //! Passwords arrive via argv in this first version (visible to the calling
 //! process only; a prompt-based variant is future work alongside `sudo`).
 
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 librustix::app_entry!(rustix_userctl_start);
@@ -111,6 +112,7 @@ fn usage() -> i32 {
     2
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     librustix::process::panic_exit(info)

@@ -8,6 +8,7 @@ use alloc::boxed::Box;
 #[cfg(not(rustix_child_probe))]
 use alloc::vec::Vec;
 use core::arch::asm;
+#[cfg(not(test))]
 use core::panic::PanicInfo;
 
 #[global_allocator]
@@ -1368,6 +1369,11 @@ fn init_main() -> i32 {
                     }
                     Err(_) => exit(215),
                 }
+                // By-path launch requires execute permission; the file
+                // was just created 0644 (or adopted from an older boot).
+                if !ensure_executable(path) {
+                    exit(269);
+                }
                 let pid = match rustix_user::spawn_path_argv(
                     path,
                     &["rustix-hello", "from-path"],
@@ -1715,7 +1721,7 @@ fn init_main() -> i32 {
                         };
                         let sleeper_pid = match rustix_user::spawn_path_argv(
                             sleep_path,
-                            &["sleep", "60"],
+                            &["sleep", "5"],
                             &[],
                             2,
                         ) {
@@ -1755,33 +1761,13 @@ fn init_main() -> i32 {
                         };
                         let mut killer_status = i32::MIN;
                         match rustix_user::wait(killer_pid, Some(&mut killer_status)) {
-                            Ok(waited) => {
-                                let _ = rustix_user::write_fmt(
-                                    rustix_user::STDOUT,
-                                    format_args!(
-                                        "rustix-init: kill round killer waited={waited} status={killer_status} sleeper={sleeper_pid}\n"
-                                    ),
-                                );
-                                if waited != killer_pid || killer_status != 0 {
-                                    exit(266);
-                                }
-                            }
-                            Err(_) => exit(266),
+                            Ok(waited) if waited == killer_pid && killer_status == 0 => {}
+                            _ => exit(266),
                         }
                         let mut sleeper_status = i32::MIN;
                         match rustix_user::wait(sleeper_pid, Some(&mut sleeper_status)) {
-                            Ok(waited) => {
-                                let _ = rustix_user::write_fmt(
-                                    rustix_user::STDOUT,
-                                    format_args!(
-                                        "rustix-init: kill round sleeper waited={waited} status={sleeper_status}\n"
-                                    ),
-                                );
-                                if waited != sleeper_pid || sleeper_status != 143 {
-                                    exit(267);
-                                }
-                            }
-                            Err(_) => exit(267),
+                            Ok(waited) if waited == sleeper_pid && sleeper_status == 143 => {}
+                            _ => exit(267),
                         }
                         if rustix_user::write_all(
                             rustix_user::STDOUT,
@@ -1967,10 +1953,26 @@ fn install_embedded(path_bytes: &[u8], image: &[u8]) -> bool {
 /// [`install_embedded`] for callers that already hold a `CStr` path (the
 /// userctl/shell installs, which also spawn through the same path value).
 fn install_embedded_cstr(path: &core::ffi::CStr, image: &[u8]) -> bool {
-    if file_matches(path, image) {
-        return true;
+    let installed = if file_matches(path, image) {
+        true
+    } else {
+        write_embedded_file(path, image).is_ok()
+    };
+    installed && ensure_executable(path)
+}
+
+/// Make an installed payload launchable by path: files created through
+/// open land 0644, and by-path launch requires execute permission, so
+/// chmod 0755 unless the other-execute bit is already set. The metadata
+/// gate keeps repeat boots (byte-identical skip) free of a fresh RWFS
+/// checkpoint commit per file; pre-existing 0644 installs are repaired
+/// on the first boot that runs this.
+fn ensure_executable(path: &core::ffi::CStr) -> bool {
+    let mut metadata = rustix_user::FileMetadataFull::default();
+    match rustix_user::metadata(path, &mut metadata) {
+        Ok(()) if metadata.mode & 0o001 != 0 => true,
+        _ => rustix_user::chmod(path, 0o755).is_ok(),
     }
-    write_embedded_file(path, image).is_ok()
 }
 
 /// True when the file at `path` exists and its contents equal `image`
@@ -2140,6 +2142,7 @@ fn exit(status: i32) -> ! {
     rustix_user::exit(status)
 }
 
+#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     rustix_user::panic_exit(info)
