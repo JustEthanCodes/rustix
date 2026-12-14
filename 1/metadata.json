@@ -1,0 +1,93 @@
+{
+  "cli_version": "0.13.4",
+  "checkpoint_id": "01M9TC9S6A5TWMZC7R98J60K0K",
+  "session_id": "ses_d8bfaf1e4ffeD4eX9nBNIcuqGU",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-14T13:37:14.201464595Z",
+  "branch": "dev",
+  "checkpoints_count": 5,
+  "save_step_count": 5,
+  "files_touched": [
+    "AGENTS.md",
+    "Makefile",
+    "crates/crabshell/src/lib.rs",
+    "crates/librustix/src/lib.rs",
+    "crates/rustix-init/src/main.rs",
+    "crates/rustix-shell/src/main.rs",
+    "crates/rustix-user/src/lib.rs",
+    "docs/architecture/accounts.md",
+    "docs/architecture/crabshell.md",
+    "docs/architecture/memory.md",
+    "docs/architecture/storage.md",
+    "docs/architecture/syscall-abi.md",
+    "docs/development/testing.md",
+    "docs/development/userspace.md",
+    "docs/index.md",
+    "docs/roadmap/README.md",
+    "justfile",
+    "scripts/boot.py",
+    "scripts/image-budget.py",
+    "src/accounts.rs",
+    "src/arch/x86_64/interrupts.rs",
+    "src/elf.rs",
+    "src/heap.rs",
+    "src/input.rs",
+    "src/kernel_threads.rs",
+    "src/main.rs",
+    "src/memory.rs",
+    "src/paging.rs",
+    "src/process.rs",
+    "src/rwfs.rs",
+    "src/syscall.rs",
+    "src/vfs.rs"
+  ],
+  "agent": "OpenCode",
+  "model": "muse-ember-1.1-free",
+  "turn_id": "95dac4e70329",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 380396,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 48248316,
+    "output_tokens": 118824,
+    "api_call_count": 203,
+    "subagent_tokens": {
+      "input_tokens": 392746,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 4486892,
+      "output_tokens": 34869,
+      "api_call_count": 55
+    }
+  },
+  "session_token_usage": {
+    "input_tokens": 380396,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 48248316,
+    "output_tokens": 118824,
+    "api_call_count": 203,
+    "subagent_tokens": {
+      "input_tokens": 392746,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 4486892,
+      "output_tokens": 34869,
+      "api_call_count": 55
+    }
+  },
+  "redaction": {
+    "replacements": 308,
+    "layers": {
+      "betterleaks": 18,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 290,
+      "key_context": 0,
+      "provider_token": 2,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 5
+  }
+}

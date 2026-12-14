@@ -1,0 +1,17 @@
+what limits and limitaions does rustix currently have
+
+---
+
+can we raise those limits? plus can you do the one remaining task on m6b
+
+---
+
+why did you set a 20 minute timout
+
+---
+
+what arwe you curently doing?
+
+---
+
+continue

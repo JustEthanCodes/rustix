@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2740bc3e47357a1ee800331e4e6d4",
+  "agent_id": "ses_d8bf43015ffe3qcjUIMLuVt6Ia",
+  "subagent_type": "explore",
+  "task_description": "Audit constants for raising",
+  "token_usage": {
+    "input_tokens": 154021,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 2977640,
+    "output_tokens": 14886,
+    "api_call_count": 34
+  },
+  "started_at": "2026-12-14T10:14:20.904Z",
+  "completed_at": "2026-12-14T10:18:15.648702047Z"
+}

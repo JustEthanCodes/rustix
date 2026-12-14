@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2740bb5b8712092344dfc6371e18d",
+  "agent_id": "ses_d8bf43044ffekNpYrqH21cTA1h",
+  "subagent_type": "explore",
+  "task_description": "Map shell + process table",
+  "token_usage": {
+    "input_tokens": 133335,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 628768,
+    "output_tokens": 8822,
+    "api_call_count": 8
+  },
+  "started_at": "2026-12-14T10:14:20.837Z",
+  "completed_at": "2026-12-14T10:16:15.469316715Z"
+}

@@ -1,0 +1,15 @@
+{
+  "tool_use_id": "call_01a2740ba8e972ffaddce3f4b5dcfae2",
+  "agent_id": "ses_d8bf4304cffetBi1liWkSZVNAz",
+  "subagent_type": "explore",
+  "task_description": "Map spawn/exec + accounts",
+  "token_usage": {
+    "input_tokens": 105390,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 880484,
+    "output_tokens": 11161,
+    "api_call_count": 13
+  },
+  "started_at": "2026-12-14T10:14:20.837Z",
+  "completed_at": "2026-12-14T10:16:32.036616495Z"
+}
