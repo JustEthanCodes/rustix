@@ -1,0 +1,9 @@
+add instructions to the agents/md to whenever a new milestone is started, to make a trail for it. do not make one right now as m7 already has a trail
+
+---
+
+oh and to switch branches. so if work is for m7, switch to the m7 branch. if its unrelated, switch to the dev branch
+
+---
+
+commit the changes you made just now and update/sync the m7 branch so it has the changes too. do not discard changes in m7
