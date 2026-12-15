@@ -1,0 +1,46 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01M9WYBCXPSQD8622C72F2HB8E",
+  "session_id": "western-brother",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T13:30:30.524586136Z",
+  "branch": "milestone-7-deferred-work-and-validation-debt",
+  "checkpoints_count": 2,
+  "save_step_count": 1,
+  "files_touched": [
+    "Makefile",
+    "docs/architecture/storage.md",
+    "docs/development/testing.md",
+    "docs/roadmap/README.md",
+    "justfile",
+    "scripts/boot.py"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "dd5656e3c619",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 410,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 93184,
+    "output_tokens": 153,
+    "api_call_count": 2
+  },
+  "redaction": {
+    "replacements": 37,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 3,
+      "key_context": 34,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 3
+  }
+}
