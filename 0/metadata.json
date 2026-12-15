@@ -1,0 +1,34 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01M9WXVP5PZW1RQHDHFGP40WN6",
+  "session_id": "harmless-piranha",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T13:21:56.280444203Z",
+  "branch": "dev",
+  "checkpoints_count": 8,
+  "save_step_count": 1,
+  "files_touched": [
+    ".zed/tasks.json"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "48b19eac6c25",
+  "compact_transcript_start": 0,
+  "redaction": {
+    "replacements": 298,
+    "layers": {
+      "betterleaks": 273,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 34,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 8
+  }
+}
