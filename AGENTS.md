@@ -153,6 +153,22 @@ For changes to `src/main.rs`, `src/boot.rs`, linker/request configuration, `src/
 
 Do not claim a check passed unless it was run and its successful result was observed. Editor diagnostics are useful but are not a substitute for `cargo test`, a target build, or QEMU. A target check is not a final link; a linked ELF is not proof of boot; a prompt smoke test is not proof of interactive shell behavior or physical-hardware correctness.
 
+## Entire trails for milestones
+
+Whenever work begins on a new milestone in `docs/roadmap/README.md`, create an Entire trail for it before starting implementation:
+
+```sh
+entire trail list   # first: reuse an existing trail if the milestone already has one
+entire trail create --title "Milestone <N>: <name>" --type feature \
+  --intent "<one-paragraph milestone scope and exit criteria>" --json --no-pager
+```
+
+- Create the trail only when a milestone actually starts, not for routine fixes, docs edits, or in-progress milestone steps that already have a trail.
+- If `entire trail create` fails (network, keyring, permissions), report the error and continue the milestone work without the trail rather than blocking; do not silently skip the attempt.
+- Do not pass `--auto-merge`; merging stays a human decision.
+
+Milestone work happens on the milestone's branch, not `dev`. Before starting (or continuing) milestone work, switch to that milestone's branch — e.g. `git switch milestone-7-deferred-work-and-validation-debt` for M7, creating a local tracking branch from `origin/` if needed. Work unrelated to a milestone stays on `dev`. If the working tree has uncommitted changes that would conflict with the switch, stop and ask rather than stashing or discarding them.
+
 ## Record durable knowledge (Entire Brain) — do not skip
 
 This repository uses Entire Brain/Graph (see `.entire/agent-guide.md`, included at the end of this file). Retrieval (`entire brain brief`/`recall`, `entire graph query`) is only half the workflow; the other half is writing back what you learned. Before reporting work complete, record durable knowledge that the code and docs do not already state:
