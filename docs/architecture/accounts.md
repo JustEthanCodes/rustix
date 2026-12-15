@@ -101,6 +101,11 @@ successful RWFS mount (QEMU `qemu-storage` path):
    continues with the existing volume state; the account loader fails
    closed on missing/malformed files.
 
+The account-creation/sudo integration exercise is gated by the explicit
+`probe-account-sudo` feature and runs only in the disposable QEMU SDK storage
+smoke. It is not part of the ordinary init path and never creates or resets a
+known-password account on a normal boot.
+
 ## Kernel-mediated credential verification (implemented)
 
 The login prompt is an unprivileged userspace program (`crates/rustix-login`)
@@ -153,10 +158,10 @@ the login-delay fallback to the kernel shell therefore lands as root. This
 is an explicit decision under the documented ring-0 non-isolation policy,
 not an authenticated login.
 
-## Account recovery policy (M6b decision; media mechanics are Milestone 12)
+## Account recovery policy (M6b decision; media mechanics are Milestone 11)
 
 The recovery design decided here, with the media mechanics deferred to
-the Milestone 12 installer/boot layout:
+the Milestone 11 installer/boot layout:
 
 - Designated, administrator-controlled recovery media boots a separate
   recovery environment that mounts the RWFS volume and resets any local
@@ -170,7 +175,7 @@ the Milestone 12 installer/boot layout:
 - Recovery media by itself does **not** protect against physical
   attackers: anyone who can boot alternate media or read the disk
   directly can read or replace files offline, and Rustix has no disk
-  encryption or secure boot yet (both are Milestone 12). The media must
+  encryption or secure boot yet (both are Milestone 11). The media must
   be physically controlled like a root password written down.
 - There is deliberately **no recovery backdoor reachable from a normal
   boot**: normal login still refuses direct root authentication and

@@ -113,7 +113,7 @@ preserve or explicitly version:
   consumed as child input (or vice versa) — delivery is best-effort
   until the TTY/PTY milestone adds a real line discipline.
 - A PTY master/slave pair is **not** implemented in v1. The GUI
-  milestone (M8) introduces PTYs behind the same descriptor contract
+  milestone (M12) introduces PTYs behind the same descriptor contract
   plus terminal-control calls; applications must use the SDK terminal
   helpers (`read_terminal*`, console print macros) rather than assuming
   descriptor 0 is a serial device, so the backing can change without

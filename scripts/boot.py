@@ -1525,10 +1525,9 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
             device_arguments,
         )
 
-        # Normal-boot qemu-storage build (the compile_error! guard forbids
-        # combining it with probe-user-process); init failure still fails the
-        # boot via the missing markers and the normal-boot success line.
-        build_kernel(("qemu-storage",))
+        # Normal userspace boot with the account/sudo integration probe enabled
+        # only for this disposable QEMU storage smoke.
+        build_kernel(("qemu-storage", "probe-account-sudo"))
         build_image()
         uefi_smoke_test(
             timeout,
@@ -1554,6 +1553,8 @@ def sdk_fs_smoke_workflow(timeout: int) -> None:
             device_arguments,
             cpu_model="max",
         )
+        build_kernel(("qemu-storage", "probe-account-sudo"))
+        build_image()
         uefi_smoke_test(
             timeout,
             (

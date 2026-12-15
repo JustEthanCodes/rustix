@@ -3803,9 +3803,11 @@ fn fs_node(
     if description.backend != FileBackend::Rwfs {
         return Err(SyscallError::NotSupported);
     }
-    usize::try_from(description.node)
-        .map(rustix_kernel::rwfs::RwfsNode::from_index)
-        .map_err(|_| SyscallError::Io)
+    let index = usize::try_from(description.node).map_err(|_| SyscallError::Io)?;
+    Ok(rustix_kernel::rwfs::RwfsNode::from_index(
+        index,
+        description.node_generation,
+    ))
 }
 
 /// Open a file on RWFS with the kernel root active; on success the process
@@ -3864,10 +3866,11 @@ fn open_on_fs(
     // SAFETY: The process table remains live and IF is clear for this
     // synchronous single-vCPU dispatch.
     let table = unsafe { &mut *state.process_table };
-    let fd = table.open_file(
+    let fd = table.open_file_with_generation(
         state.process_id,
         FileBackend::Rwfs,
         node.index() as u64,
+        node.generation(),
         true,
         writable,
     );

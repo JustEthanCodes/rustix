@@ -87,6 +87,8 @@ probe-user-invalid-syscall-return = ["probe-user-process"]
 probe-fd0-input = ["boot-userspace"]
 # Init payload variant that spawns the login program for the login smoke.
 probe-login = ["boot-userspace"]
+# Isolated RWFS account/sudo integration test; never enabled on normal boots.
+probe-account-sudo = ["boot-userspace"]
 probe-active-mapping = []
 probe-kernel-threads = []
 # Include full CPU register dumps in the fatal exception path. Off by default:

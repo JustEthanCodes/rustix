@@ -42,37 +42,6 @@ pub unsafe extern "C" fn _start() -> ! {
 pub extern "C" fn rustix_hello_start(entry_rsp: *const usize) -> ! {
     // black_box keeps the exec branch from const-folding the fallback below
     // into unreachable code (which would GC app_main and the data segment).
-    if core::hint::black_box(cfg!(rustix_hello_sudo_probe)) {
-        // Sudo variant: a wrong-password attempt is denied first, then the
-        // alice identity is adopted via login and the correct
-        // password elevates this exec to root.
-        match librustix::process::sudo_exec(
-            "wrong",
-            "/usr/bin/rustix-hello",
-            &["rustix-hello", "via-sudo"],
-            &["HELLO_SUDO=1"],
-            2,
-        ) {
-            Err(librustix::Error::PermissionDenied) => {
-                let _ = librustix::println!("rustix-hello-sudo: wrong password denied");
-            }
-            Ok(infallible) => match infallible {},
-            Err(_) => librustix::process::exit(52),
-        }
-        if librustix::process::login("alice", "alice-dev").is_err() {
-            librustix::process::exit(53);
-        }
-        match librustix::process::sudo_exec(
-            "alice-dev",
-            "/usr/bin/rustix-hello",
-            &["rustix-hello", "via-sudo"],
-            &["HELLO_SUDO=1"],
-            2,
-        ) {
-            Ok(infallible) => match infallible {},
-            Err(_) => librustix::process::exit(54),
-        };
-    }
     if core::hint::black_box(cfg!(rustix_hello_exec_probe)) {
         // Execer variant: replace this image with the installed hello binary
         // by path+argv; success never returns here.
@@ -97,6 +66,10 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
         Ok(version) if version == librustix::ABI_VERSION => {}
         _ => return 21,
     };
+    #[cfg(rustix_hello_sudo_probe)]
+    if let [username, password] = args.operands() {
+        return run_sudo_probe(username, password);
+    }
     librustix::println!("rustix-hello: standalone SDK application entered ring 3");
     if args.argv().len() > 1 {
         librustix::println!("rustix-hello: argv1={}", args.argv()[1]);
@@ -120,6 +93,52 @@ fn app_main(args: librustix::process::InitialArgs<'_>) -> i32 {
 
     librustix::println!("rustix-hello: SDK print, allocator, and ABI checks passed");
     24
+}
+
+#[cfg(rustix_hello_sudo_probe)]
+fn run_sudo_probe(username: &str, password: &str) -> i32 {
+    if password.is_empty()
+        || password.len() > 128
+        || !password.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    {
+        return 52;
+    }
+    let mut wrong_password = Vec::with_capacity(password.len());
+    wrong_password.extend_from_slice(password.as_bytes());
+    wrong_password[0] = if wrong_password[0] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+    let Ok(wrong_password) = core::str::from_utf8(&wrong_password) else {
+        return 52;
+    };
+    match librustix::process::sudo_exec(
+        wrong_password,
+        "/usr/bin/rustix-hello",
+        &["rustix-hello", "via-sudo"],
+        &["HELLO_SUDO=1"],
+        2,
+    ) {
+        Err(librustix::Error::PermissionDenied) => {
+            let _ = librustix::println!("rustix-hello-sudo: wrong password denied");
+        }
+        Ok(infallible) => match infallible {},
+        Err(_) => return 52,
+    }
+    if librustix::process::login(username, password).is_err() {
+        return 53;
+    }
+    match librustix::process::sudo_exec(
+        password,
+        "/usr/bin/rustix-hello",
+        &["rustix-hello", "via-sudo"],
+        &["HELLO_SUDO=1"],
+        2,
+    ) {
+        Ok(infallible) => match infallible {},
+        Err(_) => 54,
+    }
 }
 
 #[cfg(not(test))]

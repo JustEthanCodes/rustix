@@ -65,6 +65,7 @@ fn build_payload(
         .arg("--check-cfg=cfg(rustix_fd0_probe)")
         .arg("--check-cfg=cfg(rustix_hello_exec_probe)")
         .arg("--check-cfg=cfg(rustix_hello_sudo_probe)")
+        .arg("--check-cfg=cfg(rustix_account_sudo_probe)")
         .arg("--check-cfg=cfg(rustix_login_probe)")
         .arg("--crate-type=bin")
         .arg("--target=x86_64-unknown-none")
@@ -240,6 +241,7 @@ fn main() {
         "CARGO_FEATURE_PROBE_USER_INVALID_SYSCALL_RETURN",
         "CARGO_FEATURE_PROBE_FD0_INPUT",
         "CARGO_FEATURE_PROBE_LOGIN",
+        "CARGO_FEATURE_PROBE_ACCOUNT_SUDO",
     ] {
         println!("cargo:rerun-if-env-changed={feature_env}");
     }
@@ -398,6 +400,9 @@ fn main() {
     }
     if env::var_os("CARGO_FEATURE_PROBE_LOGIN").is_some() {
         init_cfgs.push("rustix_login_probe");
+    }
+    if env::var_os("CARGO_FEATURE_PROBE_ACCOUNT_SUDO").is_some() {
+        init_cfgs.push("rustix_account_sudo_probe");
     }
     // Standalone SDK sample (Milestone 6 groundwork): built from the
     // `rustix-hello` crate source against the librustix rlib above, using the

@@ -14,10 +14,15 @@ paths:
   - build.rs
   - Cargo.toml
 
+# CodeQL's Rust extractor currently analyzes `#[cfg(test)]` code as production.
+# Keep the account-module unit fixtures in their own file and exclude only that
+# test-only module; production account parsing, KDF, authentication, and syscall
+# paths remain in scope.
 paths-ignore:
   - target
   - .agents
   - docs
+  - src/accounts/tests.rs
 
 queries:
   - uses: security-extended

@@ -1061,25 +1061,31 @@ pub mod process {
     /// access them through the slice accessors.
     #[derive(Clone, Copy, Debug)]
     pub struct InitialArgs<'a> {
-        argv: [&'a str; rustix_user::MAX_INITIAL_ARGS],
+        argv: [core::mem::MaybeUninit<&'a str>; rustix_user::MAX_INITIAL_ARGS],
         argc: usize,
-        envp: [&'a str; rustix_user::MAX_INITIAL_ARGS],
+        envp: [core::mem::MaybeUninit<&'a str>; rustix_user::MAX_INITIAL_ARGS],
         envc: usize,
     }
 
     impl<'a> InitialArgs<'a> {
         pub fn argv(&self) -> &[&'a str] {
-            &self.argv[..self.argc]
+            // SAFETY: parse_initial_args initializes exactly the `argc` prefix
+            // before constructing this value; the fields are private, so that
+            // invariant holds for every safe caller.
+            unsafe { core::slice::from_raw_parts(self.argv.as_ptr().cast(), self.argc) }
         }
 
         pub fn envp(&self) -> &[&'a str] {
-            &self.envp[..self.envc]
+            // SAFETY: parse_initial_args initializes exactly the `envc` prefix
+            // before constructing this value; the fields are private, so that
+            // invariant holds for every safe caller.
+            unsafe { core::slice::from_raw_parts(self.envp.as_ptr().cast(), self.envc) }
         }
 
         /// Command operands: argv without the program name.
         pub fn operands(&self) -> &[&'a str] {
             if self.argc > 1 {
-                &self.argv[1..self.argc]
+                &self.argv()[1..]
             } else {
                 &[]
             }
@@ -1098,14 +1104,14 @@ pub mod process {
     fn parse_initial_args<'a>(entry_rsp: *const usize) -> InitialArgs<'a> {
         let (argc, argv_ptr, envp_ptr) = unsafe { rustix_user::initial_stack_args_at(entry_rsp) };
         let argc = argc.min(rustix_user::MAX_INITIAL_ARGS);
-        let mut argv = [""; rustix_user::MAX_INITIAL_ARGS];
+        let mut argv = [const { core::mem::MaybeUninit::uninit() }; rustix_user::MAX_INITIAL_ARGS];
         for (slot, entry) in argv.iter_mut().take(argc).enumerate() {
             // SAFETY: Kernel layout guarantees argv_ptr[i] is a valid
             // NUL-terminated string in this process's own stack.
             let pointer = unsafe { argv_ptr.add(slot).read() };
-            *entry = unsafe { stack_string(pointer) };
+            entry.write(unsafe { stack_string(pointer) });
         }
-        let mut envp = [""; rustix_user::MAX_INITIAL_ARGS];
+        let mut envp = [const { core::mem::MaybeUninit::uninit() }; rustix_user::MAX_INITIAL_ARGS];
         let mut envc = 0usize;
         while envc < rustix_user::MAX_INITIAL_ARGS {
             // SAFETY: Env array is NULL-terminated by the kernel layout.
@@ -1113,7 +1119,7 @@ pub mod process {
             if pointer.is_null() {
                 break;
             }
-            envp[envc] = unsafe { stack_string(pointer) };
+            envp[envc].write(unsafe { stack_string(pointer) });
             envc += 1;
         }
         InitialArgs {
@@ -1660,44 +1666,18 @@ pub mod process {
 
         #[test]
         fn initial_args_expose_argv_and_env_lookup() {
+            let mut argv =
+                [const { core::mem::MaybeUninit::uninit() }; rustix_user::MAX_INITIAL_ARGS];
+            argv[0].write("rustix-hello");
+            argv[1].write("from-path");
+            let mut envp =
+                [const { core::mem::MaybeUninit::uninit() }; rustix_user::MAX_INITIAL_ARGS];
+            envp[0].write("HELLO_FS=1");
+            envp[1].write("PATH=/usr/bin");
             let args = InitialArgs {
-                argv: [
-                    "rustix-hello",
-                    "from-path",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                ],
+                argv,
                 argc: 2,
-                envp: [
-                    "HELLO_FS=1",
-                    "PATH=/usr/bin",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                    "",
-                ],
+                envp,
                 envc: 2,
             };
             assert_eq!(args.argv(), &["rustix-hello", "from-path"]);

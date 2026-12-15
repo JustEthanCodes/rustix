@@ -87,7 +87,8 @@ const LOGIN_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-logi
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
     not(rustix_exec_target_probe),
-    not(rustix_pipe_probe)
+    not(rustix_pipe_probe),
+    rustix_account_sudo_probe
 ))]
 const USERCTL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-userctl.elf"));
 #[cfg(all(
@@ -96,7 +97,8 @@ const USERCTL_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-us
     not(rustix_spawner_probe),
     not(rustix_exec_probe),
     not(rustix_exec_target_probe),
-    not(rustix_pipe_probe)
+    not(rustix_pipe_probe),
+    rustix_account_sudo_probe
 ))]
 const HELLO_SUDO_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello-sudo.elf"));
@@ -859,6 +861,22 @@ fn verify_sudo_audit_suffix(prefix_len: usize, wrong_password_attempted: bool) {
     }
 }
 
+#[cfg(rustix_account_sudo_probe)]
+fn account_sudo_test_password(bytes: &mut [u8; 16]) -> Option<&str> {
+    let mut value = rustix_user::monotonic_nanos().ok()?
+        ^ rustix_user::getpid().ok()?.rotate_left(29);
+    for byte in bytes.iter_mut().rev() {
+        let nibble = (value & 0x0f) as u8;
+        *byte = if nibble < 10 {
+            b'0' + nibble
+        } else {
+            b'a' + (nibble - 10)
+        };
+        value >>= 4;
+    }
+    core::str::from_utf8(bytes).ok()
+}
+
 #[cfg(all(
     not(rustix_fault_probe),
     not(rustix_child_probe),
@@ -1473,10 +1491,9 @@ fn init_main() -> i32 {
                 if rustix_user::write_all(rustix_user::STDOUT, SDK_FS_CHDIR_MESSAGE).is_err() {
                     exit(234);
                 }
-                // Account round: install userctl, reset alice, recreate her
-                // as an administrator through userctl, then prove sudo from
-                // a child that adopts alice, fails a wrong sudo password,
-                // and elevates correctly to exec the installed sample.
+                // Account/sudo mutation is an explicit disposable-QEMU
+                // probe. Normal boots must never create or reset test users.
+                #[cfg(rustix_account_sudo_probe)]
                 {
                     let userctl_path =
                         match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/userctl\0") {
@@ -1498,10 +1515,23 @@ fn init_main() -> i32 {
                             Err(_) => -1,
                         }
                     };
-                    // Remove any alice from a previous boot (status ignored),
-                    // then create her as administrator with a password.
+                    // This credential exists only in the opt-in smoke and is
+                    // regenerated for each QEMU run; it is never provisioned
+                    // by an ordinary boot.
+                    let mut password_bytes = [0u8; 16];
+                    let test_password = match account_sudo_test_password(&mut password_bytes) {
+                        Some(password) => password,
+                        None => exit(245),
+                    };
                     let _ = run_userctl(&["userctl", "remove", "alice"]);
-                    if run_userctl(&["userctl", "create", "alice", "alice-dev", "admin"]) != 0 {
+                    if run_userctl(&[
+                        "userctl",
+                        "create",
+                        "alice",
+                        test_password,
+                        "admin",
+                    ]) != 0
+                    {
                         exit(245);
                     }
                     if rustix_user::write_all(
@@ -1527,35 +1557,24 @@ fn init_main() -> i32 {
                     // (the attempt site in init) means a wrong-password
                     // attempt happens this boot; the audit check requires
                     // a `result=fail` suffix line only when it is set.
-                    let mut wrong_password_attempted = false;
-                    let sudo_region = match rustix_user::mmap_region(HELLO_SUDO_IMAGE.len()) {
-                        Ok(region) => region,
-                        Err(_) => exit(247),
-                    };
-                    // SAFETY: The region is writable and large enough.
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            HELLO_SUDO_IMAGE.as_ptr(),
-                            sudo_region.as_mut_ptr(),
-                            HELLO_SUDO_IMAGE.len(),
-                        );
-                    }
-                    wrong_password_attempted = true;
-                    let sudo_pid = {
-                        let bytes = unsafe {
-                            core::slice::from_raw_parts(
-                                sudo_region.as_mut_ptr(),
-                                HELLO_SUDO_IMAGE.len(),
-                            )
+                    let hello_path =
+                        match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/rustix-hello\0") {
+                            Ok(path) => path,
+                            Err(_) => exit(247),
                         };
-                        match rustix_user::spawn(bytes, 2) {
-                            Ok(pid) => pid,
-                            Err(_) => exit(248),
-                        }
-                    };
-                    if rustix_user::munmap_region(sudo_region).is_err() {
-                        exit(249);
+                    if !install_embedded_cstr(hello_path, HELLO_SUDO_IMAGE) {
+                        exit(248);
                     }
+                    let wrong_password_attempted = true;
+                    let sudo_pid = match rustix_user::spawn_path_argv(
+                        hello_path,
+                        &["rustix-hello", "alice", test_password],
+                        &[],
+                        2,
+                    ) {
+                        Ok(pid) => pid,
+                        Err(_) => exit(249),
+                    };
                     let mut status = i32::MIN;
                     match rustix_user::wait(sudo_pid, Some(&mut status)) {
                         Ok(waited) if waited == sudo_pid && status == 24 => {}
