@@ -1,0 +1,46 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01M9WYBCXPSQD8622C72F2HB8E",
+  "session_id": "zed-39f551e4-f2d0-44ff-bb2d-fa774cc02410",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-15T13:30:33.662671606Z",
+  "branch": "milestone-7-deferred-work-and-validation-debt",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [
+    "Makefile",
+    "docs/architecture/storage.md",
+    "docs/development/testing.md",
+    "docs/roadmap/README.md",
+    "justfile",
+    "scripts/boot.py"
+  ],
+  "agent": "Zed",
+  "model": "zed.dev/gpt-6-luna",
+  "turn_id": "a8d34d0fdd72",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 514304,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 5446374,
+    "output_tokens": 50988,
+    "api_call_count": 3
+  },
+  "redaction": {
+    "replacements": 2,
+    "layers": {
+      "betterleaks": 2,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 1
+  }
+}
