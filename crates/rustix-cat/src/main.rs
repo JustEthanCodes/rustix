@@ -29,7 +29,7 @@ fn copy_stdin_to_stdout() -> Result<(), librustix::Error> {
     loop {
         match librustix::io::read_stdin(&mut chunk) {
             Ok(0) => return Ok(()),
-            Ok(count) => librustix::io::write_stdout(&chunk[..count])?,
+            Ok(count) => librustix::io::write_stdout_retry(&chunk[..count])?,
             Err(librustix::Error::WouldBlock) => {
                 librustix::process::sleep_nanos(10_000_000)?;
             }

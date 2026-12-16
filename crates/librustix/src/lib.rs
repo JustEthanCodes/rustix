@@ -215,6 +215,24 @@ pub mod io {
         rustix_user::write_all(rustix_user::STDOUT, bytes).map_err(Error::from)
     }
 
+    /// Write all of `bytes` to stdout, yielding and retrying when a pipe is
+    /// full. Successful partial writes advance the remaining slice so retries
+    /// never duplicate bytes.
+    pub fn write_stdout_retry(mut bytes: &[u8]) -> Result<(), Error> {
+        while !bytes.is_empty() {
+            match rustix_user::write(rustix_user::STDOUT, bytes) {
+                Ok(0) => return Err(Error::Io),
+                Ok(written) if written <= bytes.len() => bytes = &bytes[written..],
+                Ok(_) => return Err(Error::Unknown(-1)),
+                Err(rustix_user::SyscallError::WouldBlock) => {
+                    super::process::sleep_nanos(10_000_000)?;
+                }
+                Err(error) => return Err(Error::from(error)),
+            }
+        }
+        Ok(())
+    }
+
     /// Read descriptor 0 without blocking. For terminal input, `0` means no
     /// bytes are currently queued; for a pipe, `0` means EOF. Pipe reads may
     /// return [`Error::WouldBlock`] while a writer remains but the buffer is
@@ -395,7 +413,7 @@ pub mod io {
                 if read == 0 {
                     return Ok(());
                 }
-                write_stdout(&chunk[..read])?;
+                write_stdout_retry(&chunk[..read])?;
             }
         })();
         let _ = input.close();

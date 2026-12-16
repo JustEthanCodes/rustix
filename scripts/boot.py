@@ -1298,10 +1298,10 @@ def run_qemu_persistent_shell(
                     raise BuildError(f"normal boot missed {marker!r}:\n{decoded}")
             for line, expected in commands:
                 connection.sendall(line.encode("ascii") + b"\r")
+                wait_for(line)
                 if line == interrupt_command:
                     if interrupt_ready_marker is None:
                         raise BuildError("Ctrl+C smoke command requires a foreground readiness marker")
-                    wait_for(line)
                     wait_for(interrupt_ready_marker)
                     connection.sendall(b"\x03")
                     wait_for("^C")
@@ -1454,6 +1454,15 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
                     "cat m7-pipeline.txt",
                     "M7_REDIRECTION_PROOF\nM7_APPEND_PROOF",
                 ),
+                ("stat /usr/bin/editt", "size:"),
+                (
+                    "cat - < /usr/bin/editt | cat - > m7-pipeline-large.txt",
+                    None,
+                ),
+                (
+                    "sha256sum /usr/bin/editt m7-pipeline-large.txt",
+                    "m7-pipeline-large.txt",
+                ),
                 ("sleep --verbose 30", "rustix-shell: sleep exited 130"),
                 ("pwd", "\n/home/rustix\n"),
             ),
@@ -1463,6 +1472,30 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
             login_credentials=("rustix", "rustix-dev"),
             cpu_max=True,
         )
+        size_label = "size: "
+        size_start = output.find(size_label)
+        size_end = output.find(" bytes", size_start)
+        if size_start < 0 or size_end < 0:
+            raise BuildError("the large pipeline fixture did not report its file size")
+        try:
+            source_size = int(output[size_start + len(size_label):size_end])
+        except ValueError as error:
+            raise BuildError("the large pipeline fixture reported an invalid file size") from error
+        if source_size <= 4096:
+            raise BuildError(f"the large pipeline fixture is only {source_size} bytes, not larger than pipe capacity")
+
+        hashes: dict[str, str] = {}
+        for line in output.splitlines():
+            for path in ("/usr/bin/editt", "m7-pipeline-large.txt"):
+                suffix = f"  {path}"
+                if line.endswith(suffix):
+                    digest = line[:-len(suffix)]
+                    if len(digest) == 64 and all(char in "0123456789abcdef" for char in digest):
+                        hashes[path] = digest
+        if hashes.get("/usr/bin/editt") != hashes.get("m7-pipeline-large.txt"):
+            raise BuildError(
+                f"large pipeline output checksum mismatch: {hashes!r}\nSerial transcript:\n{output}"
+            )
         if "rustix-shell: sleep exited 130" not in output:
             raise BuildError("foreground Ctrl+C did not report the sleep child's status 130")
         if "adopted orphan process resources reclaimed: pid=" not in output:
