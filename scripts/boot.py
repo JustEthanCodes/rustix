@@ -1461,13 +1461,20 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
         )
         if "rustix-shell: sleep exited 130" not in output:
             raise BuildError("foreground Ctrl+C did not report the sleep child's status 130")
+        if "adopted orphan process resources reclaimed: pid=" not in output:
+            raise BuildError("the smoke did not observe supervisor cleanup of the adopted orphan")
         unexpected_shell_output = [
             line
             for line in output.splitlines()
             if line.startswith("rustix-shell:") and line != "rustix-shell: sleep exited 130"
         ]
         if unexpected_shell_output:
-            raise BuildError("userspace pipeline or redirection reported an error:\n" + "\n".join(unexpected_shell_output))
+            raise BuildError(
+                "userspace pipeline or redirection reported an error:\n"
+                + "\n".join(unexpected_shell_output)
+                + "\nSerial transcript:\n"
+                + output
+            )
         print("QEMU userspace pipeline, redirection, foreground Ctrl+C, child status, and shell recovery smoke passed.")
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
@@ -1542,7 +1549,7 @@ def process_smoke_workflow(timeout: int) -> None:
             "rustix-spawner: nested spawn/wait reuse passed five rounds",
             "rustix-spawner: leaving one orphan for kernel reap",
             "rustix-init: nested spawn and slot reuse verified",
-            "orphaned process reaped by kernel supervisor: pid=",
+            "adopted orphan process resources reclaimed: pid=",
             "rustix-exec: pre-exec image running",
             "rustix-exec: failed exec left original image usable",
             "rustix-exec: replacement image entered ring 3 with zeroed stack",

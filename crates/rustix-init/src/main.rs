@@ -634,7 +634,8 @@ fn spawner_main() -> i32 {
         exit(183);
     }
     // Leave one child unwaited: this parent exits first, so the kernel
-    // supervisor must adopt and reap the orphan after the runtime drains.
+    // supervisor adopts it and reclaims it when it has exited before reusing
+    // bounded process/task slots for a later spawn.
     if rustix_user::spawn(child_user_bytes, 2).is_err() {
         exit(184);
     }

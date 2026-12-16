@@ -1235,14 +1235,13 @@ fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESC
 /// Bounded, allocation-free process lifecycle records for the first user slice.
 ///
 /// Exited records remain waitable zombies until their parent calls `try_wait`.
-/// If a parent exits first, its children are reparented to the kernel supervisor
-/// so their exit records remain reapable. This table owns per-process
-/// descriptors (console streams and shared open file descriptions), each
-/// process's current directory and credentials, and descriptor reference
-/// counts; storage
-/// contents and address spaces live elsewhere. Callers opening files must
-/// have already resolved and validated the backend node — this layer tracks
-/// identity, mode, and offset only.
+/// If a parent exits first, its children are reparented to the kernel supervisor,
+/// which must release task and address-space resources before reaping adopted
+/// zombies. This table owns per-process descriptors (console streams and shared
+/// open file descriptions), each process's current directory and credentials,
+/// and descriptor reference counts; storage contents and address spaces live
+/// elsewhere. Callers opening files must have already resolved and validated the
+/// backend node — this layer tracks identity, mode, and offset only.
 pub struct ProcessTable {
     records: [Option<ProcessRecord>; MAX_PROCESSES],
     descriptions: [Option<OpenDescriptionRecord>; MAX_OPEN_FILE_DESCRIPTIONS],
@@ -1296,7 +1295,9 @@ impl ProcessTable {
         )
     }
 
-    /// Record an exit status without reclaiming the process identity.
+    /// Record an exit status and reparent children to the kernel supervisor.
+    /// Adopted zombies remain waitable until the supervisor has released their
+    /// task and address-space resources and explicitly reaps them.
     pub fn exit(&mut self, pid: ProcessId, status: i32) -> Result<(), ProcessTableError> {
         let index = self
             .records
@@ -1325,6 +1326,7 @@ impl ProcessTable {
                 self.release_description(*description);
             }
         }
+
         Ok(())
     }
 
@@ -2311,20 +2313,22 @@ mod tests {
     }
 
     #[test]
-    fn exiting_parent_reparents_children_to_kernel_supervisor() {
+    fn exiting_parent_reparents_exited_orphans_and_keeps_initial_waitable() {
         let mut processes = ProcessTable::new();
         let init = processes.create_initial().unwrap();
         let child = processes.spawn(init).unwrap();
+        processes.exit(child, 7).unwrap();
         processes.exit(init, 0).unwrap();
 
+        assert_eq!(processes.state(child), Some(ProcessState::Exited(7)));
         assert_eq!(
-            processes.try_wait(KERNEL_PROCESS_ID, 0),
+            processes.try_wait(KERNEL_PROCESS_ID, init.as_u64()),
             Ok(WaitResult::Exited {
                 pid: init,
                 status: 0,
             })
         );
-        processes.exit(child, 7).unwrap();
+        assert_eq!(processes.state(init), None);
         assert_eq!(
             processes.try_wait(KERNEL_PROCESS_ID, child.as_u64()),
             Ok(WaitResult::Exited {
@@ -2332,6 +2336,36 @@ mod tests {
                 status: 7,
             })
         );
+        assert_eq!(processes.state(child), None);
+    }
+
+    #[test]
+    fn running_orphan_remains_waitable_when_it_exits_after_parent() {
+        let mut processes = ProcessTable::new();
+        let init = processes.create_initial().unwrap();
+        let child = processes.spawn(init).unwrap();
+        processes.exit(init, 0).unwrap();
+
+        assert_eq!(
+            processes.try_wait(KERNEL_PROCESS_ID, init.as_u64()),
+            Ok(WaitResult::Exited {
+                pid: init,
+                status: 0,
+            })
+        );
+        assert_eq!(processes.state(child), Some(ProcessState::Running));
+
+        processes.exit(child, 7).unwrap();
+
+        assert_eq!(processes.state(child), Some(ProcessState::Exited(7)));
+        assert_eq!(
+            processes.try_wait(KERNEL_PROCESS_ID, child.as_u64()),
+            Ok(WaitResult::Exited {
+                pid: child,
+                status: 7,
+            })
+        );
+        assert_eq!(processes.state(child), None);
     }
 
     #[test]

@@ -2935,6 +2935,7 @@ struct ActiveUserProcessSyscallContext {
 struct ProcessTaskSlot {
     occupied: bool,
     root_owned: bool,
+    reaping: bool,
     regions: core::mem::MaybeUninit<rustix_kernel::process::UserRegionTable>,
     context: core::mem::MaybeUninit<ActiveUserProcessSyscallContext>,
 }
@@ -2944,6 +2945,7 @@ impl ProcessTaskSlot {
     const EMPTY: Self = Self {
         occupied: false,
         root_owned: false,
+        reaping: false,
         regions: core::mem::MaybeUninit::uninit(),
         context: core::mem::MaybeUninit::uninit(),
     };
@@ -6847,6 +6849,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     let Some(mtrr_layout) = (unsafe { state.mtrr_layout.as_ref() }) else {
         return Err(SyscallError::Io);
     };
+    reap_supervisor_orphan_processes(state, roots);
     let Some(process_table) = (unsafe { state.process_table.as_mut() }) else {
         return Err(SyscallError::Io);
     };
@@ -7041,6 +7044,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
             },
         ));
         core::ptr::addr_of_mut!(slot.root_owned).write(true);
+        core::ptr::addr_of_mut!(slot.reaping).write(false);
         core::ptr::addr_of_mut!(slot.occupied).write(true);
     }
     Ok(child_id.as_u64())
@@ -7080,6 +7084,111 @@ fn destroy_spawned_child_root<M: rustix_kernel::paging::CandidatePageTableMemory
         .map_err(|_| "inactive spawned process root teardown failed")?;
     slot.root_owned = false;
     Ok(())
+}
+
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn reap_supervisor_orphan_processes<M: rustix_kernel::paging::CandidatePageTableMemory>(
+    state: &ActiveUserProcessSyscallContext,
+    roots: &mut rustix_kernel::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
+) {
+    use rustix_kernel::process::{WaitResult, KERNEL_PROCESS_ID};
+
+    let state_ptr = core::ptr::from_ref(state);
+    let process_table_ptr = state.process_table;
+    let slots_ptr = state.slots;
+    let runtime_pointer = state.runtime_pointer;
+    let candidate_pointer = state.kernel_candidate;
+    let allocator_pointer = state
+        .allocator
+        .cast::<rustix_kernel::frame::FrameAllocator>();
+    if process_table_ptr.is_null()
+        || slots_ptr.is_null()
+        || runtime_pointer.is_null()
+        || candidate_pointer.is_null()
+        || allocator_pointer.is_null()
+    {
+        halt_forever();
+    }
+
+    // Slot zero belongs to the boot-created initial process. Only adopted
+    // children can be reclaimed here; normal children stay waitable by their
+    // process parent and are torn down by that parent's wait path.
+    for index in 1..rustix_kernel::process::MAX_PROCESSES {
+        let slot_ptr = unsafe { slots_ptr.add(index) };
+        if !unsafe { core::ptr::addr_of!((*slot_ptr).occupied).read() }
+            || unsafe { core::ptr::addr_of!((*slot_ptr).reaping).read() }
+        {
+            continue;
+        }
+        let child_context = unsafe {
+            core::ptr::addr_of!((*slot_ptr).context).cast::<ActiveUserProcessSyscallContext>()
+        };
+        let child_pid = unsafe { core::ptr::addr_of!((*child_context).process_id).read() };
+        if !matches!(
+            unsafe { (&*process_table_ptr).peek_wait(KERNEL_PROCESS_ID, child_pid.as_u64()) },
+            Ok(WaitResult::Exited { pid, .. }) if pid == child_pid
+        ) {
+            continue;
+        }
+
+        // Claim this orphan before blocking so another process's spawn path
+        // cannot concurrently attempt to reclaim the same task context.
+        unsafe { core::ptr::addr_of_mut!((*slot_ptr).reaping).write(true) };
+        let child_task_slot = unsafe { core::ptr::addr_of!((*child_context).task_slot).read() };
+        let Some(child_thread) = (unsafe {
+            crate::kernel_threads::process_task_thread(runtime_pointer, child_task_slot)
+        }) else {
+            halt_forever();
+        };
+
+        switch_process_to_kernel_root(unsafe { &*state_ptr }, roots);
+        if !unsafe { crate::kernel_threads::wait_for_task_exit(runtime_pointer, child_thread) } {
+            halt_forever();
+        }
+        let allocator = unsafe { &mut *allocator_pointer };
+        let child_slot = unsafe { &mut *slot_ptr };
+        if destroy_spawned_child_root(roots, allocator, child_slot).is_err() {
+            halt_forever();
+        }
+        let Some(candidate) = (unsafe {
+            candidate_pointer
+                .cast::<rustix_kernel::paging::CandidatePageTables<
+                    '_,
+                    LimineHhdmCandidateMemory<'_>,
+                >>()
+                .as_mut()
+        }) else {
+            halt_forever();
+        };
+        if unsafe {
+            crate::kernel_threads::reap_exited_process_task(
+                runtime_pointer,
+                candidate,
+                allocator,
+                child_thread,
+            )
+        }
+        .is_err()
+        {
+            halt_forever();
+        }
+        if !matches!(
+            unsafe { (&mut *process_table_ptr).reap_exited(KERNEL_PROCESS_ID, child_pid) },
+            Ok(WaitResult::Exited { pid, .. }) if pid == child_pid
+        ) {
+            halt_forever();
+        }
+        unsafe {
+            core::ptr::addr_of_mut!((*slot_ptr).reaping).write(false);
+            core::ptr::addr_of_mut!((*slot_ptr).occupied).write(false);
+        }
+        kprintln!(
+            "adopted orphan process resources reclaimed: pid={}",
+            child_pid.as_u64()
+        );
+        switch_kernel_to_process_root(unsafe { &*state_ptr }, roots);
+        restore_active_user_entry_for(state_ptr);
+    }
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -7315,6 +7424,7 @@ fn dispatch_user_wait(
     {
         halt_forever();
     }
+    child_slot.reaping = false;
     child_slot.occupied = false;
     switch_kernel_to_process_root(state, roots);
     // The reap phase above yields to other tasks, which may have moved
@@ -8106,6 +8216,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
             },
         ));
         core::ptr::addr_of_mut!(init_slot.root_owned).write(true);
+        core::ptr::addr_of_mut!(init_slot.reaping).write(false);
         core::ptr::addr_of_mut!(init_slot.occupied).write(true);
     }
     // SAFETY: Slot zero is inside the live, exclusively owned slot array.
