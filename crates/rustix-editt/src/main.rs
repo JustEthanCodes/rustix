@@ -586,7 +586,7 @@ fn read_key() -> Key {
 fn poll_byte() -> Option<u8> {
     let mut byte = [0u8; 1];
     for _ in 0..100_000 {
-        if let Ok(1) = librustix::io::read_terminal(&mut byte) {
+        if let Ok(1) = librustix::io::read_stdin(&mut byte) {
             return Some(byte[0]);
         }
         core::hint::spin_loop();

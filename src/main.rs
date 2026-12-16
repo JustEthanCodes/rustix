@@ -6861,11 +6861,12 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
         }
         Err(_) => return Err(SyscallError::InvalidArgument),
     };
-    // Spawn-time descriptor remaps run on the inherited child record
-    // before any task/root work; failure rolls the child record back
-    // exactly like a preparation failure below.
+    // Spawn-time descriptor remaps and inherited-fd cleanup run before
+    // any task/root work; failure rolls the child record back exactly like
+    // a preparation failure below. Unmapped pipe ends must not keep a
+    // producer or consumer alive after the intended peer exits.
     if !remaps.is_empty() {
-        if let Err(error) = process_table.apply_descriptor_remap(child_id, remaps) {
+        if let Err(error) = process_table.apply_descriptor_remap_close_unmapped(child_id, remaps) {
             rollback_unstarted_child(process_table, state.process_id, child_id);
             return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
         }
@@ -7424,7 +7425,6 @@ fn dispatch_user_wait(
     {
         halt_forever();
     }
-    child_slot.reaping = false;
     child_slot.occupied = false;
     switch_kernel_to_process_root(state, roots);
     // The reap phase above yields to other tasks, which may have moved

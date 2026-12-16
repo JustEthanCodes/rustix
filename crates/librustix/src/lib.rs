@@ -241,13 +241,6 @@ pub mod io {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
     }
 
-    /// Read currently available terminal input from descriptor 0 without
-    /// blocking: returns the queued serial bytes (possibly `0`), never
-    /// waiting for future input.
-    pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
-        read_stdin(buffer)
-    }
-
     /// Consume one queued terminal `^C` byte if present (syscall 49),
     /// returning whether one was taken. Other queued terminal input is
     /// untouched, so a foreground child's stdin is not stolen — this is
@@ -277,7 +270,7 @@ pub mod io {
     pub fn read_terminal_byte_blocking() -> u8 {
         let mut byte = [0u8; 1];
         loop {
-            match read_terminal(&mut byte) {
+            match read_stdin(&mut byte) {
                 Ok(1) => return byte[0],
                 _ => core::hint::spin_loop(),
             }

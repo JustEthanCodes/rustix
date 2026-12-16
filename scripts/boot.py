@@ -1463,6 +1463,10 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
                     "sha256sum /usr/bin/editt m7-pipeline-large.txt",
                     "m7-pipeline-large.txt",
                 ),
+                (
+                    "cat /usr/bin/editt | true",
+                    "cat: /usr/bin/editt: broken pipe",
+                ),
                 ("sleep --verbose 30", "rustix-shell: sleep exited 130"),
                 ("pwd", "\n/home/rustix\n"),
             ),
@@ -1505,6 +1509,12 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
             for line in output.splitlines()
             if line.startswith("rustix-shell:") and line != "rustix-shell: sleep exited 130"
         ]
+        unexpected_cat_output = [
+            line
+            for line in output.splitlines()
+            if line.startswith("cat:") and line != "cat: /usr/bin/editt: broken pipe"
+        ]
+        unexpected_shell_output.extend(unexpected_cat_output)
         if unexpected_shell_output:
             raise BuildError(
                 "userspace pipeline or redirection reported an error:\n"

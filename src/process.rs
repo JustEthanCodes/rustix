@@ -2092,6 +2092,29 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Apply spawn-time remaps, then close inherited descriptors above 2
+    /// unless the descriptor is an explicit remap target. This prevents
+    /// unrelated pipe ends from keeping a pipe readable or writable after
+    /// its intended consumer or producer exits.
+    pub fn apply_descriptor_remap_close_unmapped(
+        &mut self,
+        pid: ProcessId,
+        remaps: &[(u64, u64)],
+    ) -> Result<(), ProcessTableError> {
+        self.apply_descriptor_remap(pid, remaps)?;
+        for descriptor in 3..MAX_PROCESS_DESCRIPTORS {
+            let descriptor = descriptor as u64;
+            if remaps.iter().any(|&(_, target)| target == descriptor) {
+                continue;
+            }
+            match self.close_descriptor(pid, descriptor) {
+                Ok(()) | Err(ProcessTableError::BadFileDescriptor) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Replace a running process's credentials. Kernel-dispatch use only
     /// (login `verify_credentials`/`sudo_exec` establishment): there is deliberately
     /// no syscall that lets a process change its own identity. Spawn copies
@@ -2916,6 +2939,34 @@ mod tests {
         assert_eq!(
             processes.pipe_read(child, file_fd, &mut out),
             Err(ProcessTableError::PipeEmpty)
+        );
+    }
+
+    #[test]
+    fn remap_spawn_closes_unmapped_pipe_ends_but_keeps_explicit_targets() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let file_fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap_close_unmapped(child, &[(pipe_write, 1), (file_fd, 6)])
+            .unwrap();
+
+        assert!(processes.file_description(child, file_fd).is_none());
+        assert!(processes.file_description(child, pipe_read).is_none());
+        assert!(processes.file_description(child, pipe_write).is_none());
+        assert!(processes.file_description(child, 1).is_some());
+        assert!(processes.file_description(child, 6).is_some());
+        assert!(processes.file_description(parent, file_fd).is_some());
+
+        processes.close_descriptor(parent, pipe_read).unwrap();
+        assert_eq!(
+            processes.pipe_write(child, 1, b"x"),
+            Err(ProcessTableError::PipeClosed)
         );
     }
 
