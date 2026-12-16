@@ -215,11 +215,19 @@ pub mod io {
         rustix_user::write_all(rustix_user::STDOUT, bytes).map_err(Error::from)
     }
 
+    /// Read descriptor 0 without blocking. For terminal input, `0` means no
+    /// bytes are currently queued; for a pipe, `0` means EOF. Pipe reads may
+    /// return [`Error::WouldBlock`] while a writer remains but the buffer is
+    /// empty.
+    pub fn read_stdin(buffer: &mut [u8]) -> Result<usize, Error> {
+        rustix_user::read(super::STDIN, buffer).map_err(Error::from)
+    }
+
     /// Read currently available terminal input from descriptor 0 without
     /// blocking: returns the queued serial bytes (possibly `0`), never
     /// waiting for future input.
     pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
-        rustix_user::read(super::STDIN, buffer).map_err(Error::from)
+        read_stdin(buffer)
     }
 
     /// Consume one queued terminal `^C` byte if present (syscall 49),

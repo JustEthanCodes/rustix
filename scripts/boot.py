@@ -1195,6 +1195,7 @@ def run_qemu_persistent_shell(
     timeout: int,
     *,
     interrupt_command: str | None = None,
+    interrupt_ready_marker: str | None = None,
     login_credentials: tuple[str, str] | None = None,
     cpu_max: bool = False,
 ) -> str:
@@ -1298,11 +1299,10 @@ def run_qemu_persistent_shell(
             for line, expected in commands:
                 connection.sendall(line.encode("ascii") + b"\r")
                 if line == interrupt_command:
-                    # Wait for the serial echo so the shell has received the
-                    # complete command, then let the foreground process start
-                    # before delivering the terminal's Ctrl+C byte.
+                    if interrupt_ready_marker is None:
+                        raise BuildError("Ctrl+C smoke command requires a foreground readiness marker")
                     wait_for(line)
-                    time.sleep(0.25)
+                    wait_for(interrupt_ready_marker)
                     connection.sendall(b"\x03")
                     wait_for("^C")
                 if expected is not None:
@@ -1446,16 +1446,20 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
             firmware,
             variables_template,
             (
-                ("echo M7_PIPELINE_PROOF | true", None),
+                ("echo M7_PIPELINE_PROOF | cat -", "M7_PIPELINE_PROOF"),
                 ("echo M7_REDIRECTION_PROOF > m7-pipeline.txt", None),
                 ("cat m7-pipeline.txt", "M7_REDIRECTION_PROOF"),
                 ("echo M7_APPEND_PROOF >> m7-pipeline.txt", None),
-                ("cat m7-pipeline.txt", "M7_APPEND_PROOF"),
-                ("sleep 30", "rustix-shell: sleep exited 130"),
+                (
+                    "cat m7-pipeline.txt",
+                    "M7_REDIRECTION_PROOF\nM7_APPEND_PROOF",
+                ),
+                ("sleep --verbose 30", "rustix-shell: sleep exited 130"),
                 ("pwd", "\n/home/rustix\n"),
             ),
             timeout,
-            interrupt_command="sleep 30",
+            interrupt_command="sleep --verbose 30",
+            interrupt_ready_marker="sleep: started",
             login_credentials=("rustix", "rustix-dev"),
             cpu_max=True,
         )
@@ -2352,10 +2356,11 @@ def login_smoke_workflow(timeout: int) -> None:
 
 def power_smoke_workflow(timeout: int) -> None:
     """Root-only power_control (syscall 32) end to end: a uid-1000 login
-    session is denied a direct `shutdown`, then `sudo reboot` (password
-    re-verified in-kernel) flushes and resets the platform — proven by the
-    second boot reaching init again on the same socket — and a second run
-    proves `sudo shutdown` makes QEMU exit via ACPI S5."""
+    session is denied a direct `shutdown`, writes a marker to RWFS, then
+    `sudo reboot` (password re-verified in-kernel) flushes and resets the
+    platform. The second boot reaches init again on the same socket and reads
+    the marker back from the same disk; a second run proves `sudo shutdown`
+    makes QEMU exit via ACPI S5."""
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     disk_image = TARGET_DIR / "rustix-power-smoke.img"
     try:
@@ -2396,8 +2401,9 @@ def power_smoke_workflow(timeout: int) -> None:
                 wait_for = session.wait_for
                 send_line = session.send_line
 
-                def drive_login() -> None:
-                    wait_for("rustix-init: account password set for rustix")
+                def drive_login(*, wait_for_init_marker: bool = True) -> None:
+                    if wait_for_init_marker:
+                        wait_for("rustix-init: account password set for rustix")
                     wait_for("rustix login: ")
                     send_line("rustix")
                     wait_for("Password: ")
@@ -2411,13 +2417,25 @@ def power_smoke_workflow(timeout: int) -> None:
                     send_line("shutdown")
                     wait_for("shutdown: permission denied")
                     wait_for("rustix@rustix:/home/rustix# ")
+                    send_line(
+                        "echo M7_POWER_REBOOT_PROOF > /home/rustix/m7-power-reboot.txt"
+                    )
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    send_line("cat /home/rustix/m7-power-reboot.txt")
+                    wait_for("M7_POWER_REBOOT_PROOF")
+                    wait_for("rustix@rustix:/home/rustix# ")
                     send_line("sudo reboot")
                     wait_for("[sudo] password for rustix: ")
                     send_line("rustix-dev")
                     wait_for("power control: reboot requested by root")
                     # The FADT reset restarts the guest on the same socket:
-                    # init's password-set marker appears a second time.
+                    # init's marker appears again, and RWFS must still expose
+                    # the file written before the transition.
                     wait_for("rustix-init: account password set for rustix")
+                    drive_login(wait_for_init_marker=False)
+                    send_line("cat /home/rustix/m7-power-reboot.txt")
+                    wait_for("M7_POWER_REBOOT_PROOF")
+                    wait_for("rustix@rustix:/home/rustix# ")
                 elif phase == "shutdown":
                     send_line("sudo shutdown")
                     wait_for("[sudo] password for rustix: ")
@@ -2447,7 +2465,10 @@ def power_smoke_workflow(timeout: int) -> None:
         run_with_ovmf_firmware(
             firmware, variables_template, "ovmf-power-", lambda fw_args: run(fw_args, "shutdown")
         )
-        print("QEMU root-only power control (denied direct shutdown, sudo reboot reset, sudo shutdown S5 exit) passed.")
+        print(
+            "QEMU root-only power control (denied direct shutdown, RWFS persistence across sudo reboot, "
+            "sudo shutdown S5 exit) passed."
+        )
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
 
