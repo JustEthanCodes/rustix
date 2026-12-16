@@ -1496,7 +1496,9 @@ def shell_pipeline_smoke_workflow(timeout: int) -> None:
                     digest = line[:-len(suffix)]
                     if len(digest) == 64 and all(char in "0123456789abcdef" for char in digest):
                         hashes[path] = digest
-        if hashes.get("/usr/bin/editt") != hashes.get("m7-pipeline-large.txt"):
+        source_hash = hashes.get("/usr/bin/editt")
+        copy_hash = hashes.get("m7-pipeline-large.txt")
+        if source_hash is None or copy_hash is None or source_hash != copy_hash:
             raise BuildError(
                 f"large pipeline output checksum mismatch: {hashes!r}\nSerial transcript:\n{output}"
             )

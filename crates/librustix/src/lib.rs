@@ -241,6 +241,13 @@ pub mod io {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
     }
 
+    /// Read from standard input (descriptor 0).
+    ///
+    /// Retained as a compatibility alias for [`read_stdin`].
+    pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
+        read_stdin(buffer)
+    }
+
     /// Consume one queued terminal `^C` byte if present (syscall 49),
     /// returning whether one was taken. Other queued terminal input is
     /// untouched, so a foreground child's stdin is not stolen — this is
