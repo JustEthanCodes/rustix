@@ -237,13 +237,15 @@ pub mod io {
     /// bytes are currently queued; for a pipe, `0` means EOF. Pipe reads may
     /// return [`Error::WouldBlock`] while a writer remains but the buffer is
     /// empty.
+    #[doc(hidden)]
     pub fn read_stdin(buffer: &mut [u8]) -> Result<usize, Error> {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
     }
 
-    /// Read from standard input (descriptor 0).
-    ///
-    /// Retained as a compatibility alias for [`read_stdin`].
+    /// Read from standard input (descriptor 0) without blocking. For terminal
+    /// input, `0` means no bytes are currently queued; for a pipe, `0` means
+    /// EOF. Pipe reads may return [`Error::WouldBlock`] while a writer remains
+    /// but the buffer is empty.
     pub fn read_terminal(buffer: &mut [u8]) -> Result<usize, Error> {
         read_stdin(buffer)
     }
