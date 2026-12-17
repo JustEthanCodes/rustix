@@ -2482,7 +2482,7 @@ mod tests {
     }
 
     #[test]
-    fn file_replacement_survives_every_injected_write_and_flush_cut() {
+    fn file_replacement_recovers_from_simulated_power_loss_at_every_boundary() {
         let root_credentials = Credentials {
             uid: 0,
             primary_gid: 0,
@@ -2532,6 +2532,8 @@ mod tests {
             } else {
                 b"new credentials".as_slice()
             };
+            let expected_generation = if cut_after < 8 { 2 } else { 3 };
+            assert_eq!(recovered.generation(), expected_generation);
             assert_eq!(
                 &contents[..read],
                 expected,

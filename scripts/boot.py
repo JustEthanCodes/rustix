@@ -427,6 +427,8 @@ def smoke_test(
     device_arguments: tuple[str, ...] = (),
     uefi: bool = False,
     cpu_model: str | None = None,
+    expect_prompt: bool = True,
+    kill_on_markers: bool = False,
 ) -> None:
     qemu = require_tool("qemu-system-x86_64")
     if not ISO_PATH.is_file():
@@ -471,9 +473,10 @@ def smoke_test(
         "kernel HHDM aliases validated: text/rodata R/NX, data RW/NX, PAT preserved",
         "page-table transition passed:",
         "kernel heap probe passed: bootstrap exhaustion, frame-backed growth, reuse",
-        "crabshell: ready (",
-        "root@rustix:/home/rustix# ",
-    ) + additional_expected
+    )
+    if expect_prompt:
+        expected += ("crabshell: ready (", "root@rustix:/home/rustix# ")
+    expected += additional_expected
     tlb_flush_markers = (
         "page-table transition: global TLB flushed via CR4.PGE toggle",
         "page-table transition: CR4.PGE clear; CR3 reload flushed active translations",
@@ -481,8 +484,8 @@ def smoke_test(
 
     # The kernel idles at the shell prompt after printing its markers, so QEMU
     # would otherwise run until the timeout on every smoke. Poll the serial log
-    # and terminate as soon as the expected state is reached; the timeout still
-    # bounds a hung or failed boot.
+    # and stop as soon as the expected state is reached; selected crash probes
+    # deliberately hard-kill QEMU at their marker instead of allowing cleanup.
     process = subprocess.Popen(command, cwd=ROOT)
     deadline = time.monotonic() + timeout
     markers_found = False
@@ -500,7 +503,10 @@ def smoke_test(
                 break
         time.sleep(0.2)
 
-    if markers_found:
+    if markers_found and kill_on_markers:
+        process.kill()
+        process.wait()
+    elif markers_found:
         process.terminate()
         try:
             process.wait(timeout=5)
@@ -540,6 +546,9 @@ def uefi_smoke_test(
     extra_expected: tuple[str, ...] = (),
     device_arguments: tuple[str, ...] = (),
     cpu_model: str | None = None,
+    *,
+    expect_prompt: bool = True,
+    kill_on_markers: bool = False,
 ) -> None:
     firmware, variables_template = find_ovmf_firmware()
     expected_madt = (
@@ -563,6 +572,8 @@ def uefi_smoke_test(
             device_arguments=device_arguments,
             uefi=True,
             cpu_model=cpu_model,
+            expect_prompt=expect_prompt,
+            kill_on_markers=kill_on_markers,
         )
         return
 
@@ -588,6 +599,8 @@ def uefi_smoke_test(
             device_arguments=device_arguments,
             uefi=True,
             cpu_model=cpu_model,
+            expect_prompt=expect_prompt,
+            kill_on_markers=kill_on_markers,
         )
 
 
@@ -1185,6 +1198,65 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
             f"RWFS storage smoke failed; the default release image was restored: {failure}"
         ) from failure
     print("Restored the default release kernel and ISO after the RWFS smoke.")
+
+
+def rwfs_power_loss_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-rwfs-powercut-smoke.img"
+    expected_contents = b"new credential data"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image)
+        device_arguments = rwfs_device_arguments(disk_image)
+
+        build_kernel(("probe-storage-rwfs-prepare",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS prepare passed: committed /etc/shadow generation 4",),
+            device_arguments,
+        )
+
+        build_kernel(("probe-storage-rwfs-powercut",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M7 RWFS power-cut point reached: new root record write is not issued",),
+            device_arguments,
+            expect_prompt=False,
+            kill_on_markers=True,
+        )
+
+        build_kernel(("probe-storage-rwfs-verify",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS reboot/remount verified: /etc/shadow generation 4",),
+            device_arguments,
+        )
+        with disk_image.open("rb") as image:
+            image.seek(131 * 512)
+            expected_sector = expected_contents + bytes(512 - len(expected_contents))
+            if image.read(512) != expected_sector:
+                raise BuildError("the prior /etc/shadow data extent changed during the interrupted replacement")
+        print("M7 RWFS abrupt QEMU interruption recovered the old committed generation and contents.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"RWFS power-loss smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"RWFS power-loss smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the RWFS power-loss smoke.")
 
 
 def run_qemu_persistent_shell(
@@ -2824,6 +2896,7 @@ VERIFY_PARALLEL_JOBS = (
     "smoke",
     "uefi-smoke",
     "storage-smoke",
+    "storage-rwfs-powercut-smoke",
     "storage-boot-smoke",
     "shell-pipeline-smoke",
     "active-map-smoke",
@@ -3080,6 +3153,13 @@ def main() -> int:
         "storage-rwfs-smoke", help="test RWFS replacement across two OVMF boots on one disposable disk"
     )
     storage_rwfs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    storage_rwfs_powercut_smoke = subparsers.add_parser(
+        "storage-rwfs-powercut-smoke",
+        help="hard-stop QEMU before RWFS root commit and verify remount recovery",
+    )
+    storage_rwfs_powercut_smoke.add_argument(
+        "--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds"
+    )
     storage_boot_smoke = subparsers.add_parser(
         "storage-boot-smoke", help="verify normal QEMU boots mount a persistent RWFS volume"
     )
@@ -3187,6 +3267,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             rwfs_storage_smoke_workflow(args.timeout)
+        elif args.command == "storage-rwfs-powercut-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            rwfs_power_loss_smoke_workflow(args.timeout)
         elif args.command == "storage-boot-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

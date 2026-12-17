@@ -7,7 +7,7 @@ KERNEL_TARGET ?= x86_64-unknown-none
 .PHONY: help fmt test check clippy build debug-build debug-image debug-run image smoke uefi-smoke \
 	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke user-fault-smoke thread-smoke \
 	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
-	storage-smoke storage-write-smoke storage-rwfs-smoke storage-boot-smoke shell-pipeline-smoke \
+	storage-smoke storage-write-smoke storage-rwfs-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke \
 	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build image-budget
 
 help:
@@ -108,6 +108,9 @@ storage-write-smoke:
 storage-rwfs-smoke:
 	$(PYTHON) scripts/boot.py storage-rwfs-smoke
 
+storage-rwfs-powercut-smoke:
+	$(PYTHON) scripts/boot.py storage-rwfs-powercut-smoke
+
 storage-boot-smoke:
 	$(PYTHON) scripts/boot.py storage-boot-smoke
 
@@ -138,7 +141,7 @@ image-budget: build
 	$(PYTHON) scripts/image-budget.py
 
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
-# Mirrors `just verify` exactly (fmt, test, check, then the 19 QEMU smokes).
+# Mirrors `just verify` exactly (fmt, test, check, then the 20 QEMU smokes).
 verify:
 	$(MAKE) fmt
 	$(MAKE) test
@@ -147,6 +150,7 @@ verify:
 	$(MAKE) smoke
 	$(MAKE) uefi-smoke
 	$(MAKE) storage-smoke
+	$(MAKE) storage-rwfs-powercut-smoke
 	$(MAKE) storage-boot-smoke
 	$(MAKE) shell-pipeline-smoke
 	$(MAKE) active-map-smoke

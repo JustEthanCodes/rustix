@@ -80,6 +80,10 @@ acpi-reboot-smoke:
 storage-rwfs-smoke:
     python3 scripts/boot.py storage-rwfs-smoke
 
+# Abruptly kill QEMU before RWFS root commit, then verify remount recovery.
+storage-rwfs-powercut-smoke:
+    python3 scripts/boot.py storage-rwfs-powercut-smoke
+
 # Verify normal QEMU boot mounts persistent RWFS before starting Crabshell.
 storage-boot-smoke:
     python3 scripts/boot.py storage-boot-smoke
@@ -155,7 +159,7 @@ test:
     RUST_MIN_STACK=67108864 cargo test --locked --workspace --lib
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
-verify: fmt test check image-budget smoke uefi-smoke storage-smoke storage-boot-smoke shell-pipeline-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
+verify: fmt test check image-budget smoke uefi-smoke storage-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
 
 # Run fmt/tests/checks, then every QEMU smoke concurrently; each smoke builds in an isolated target dir.
 verify-parallel: fmt test check

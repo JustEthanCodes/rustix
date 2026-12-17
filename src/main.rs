@@ -135,9 +135,23 @@ compile_error!("the storage probe must run as an isolated no-default-features im
     all(
         feature = "probe-storage-rwfs-verify",
         feature = "probe-storage-rwfs-format"
+    ),
+    all(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-powercut"
+    ),
+    all(
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
+    ),
+    all(
+        feature = "probe-storage-rwfs-format",
+        feature = "probe-storage-rwfs-powercut"
     )
 ))]
-compile_error!("RWFS prepare, format, and verify probes must run as separate kernel images");
+compile_error!(
+    "RWFS prepare, format, verify, and power-cut probes must run as separate kernel images"
+);
 
 #[cfg(all(
     feature = "qemu-storage",
@@ -8483,10 +8497,64 @@ fn initialize_qemu_rwfs(
     }
 }
 
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+struct HaltBeforeRwfsRootCommit<D> {
+    inner: D,
+}
+
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+impl<D: rustix_kernel::block::BlockDevice> rustix_kernel::block::BlockDevice
+    for HaltBeforeRwfsRootCommit<D>
+{
+    fn geometry(&self) -> rustix_kernel::block::BlockGeometry {
+        self.inner.geometry()
+    }
+
+    unsafe fn read_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        output: &mut [u8],
+    ) -> Result<(), rustix_kernel::block::BlockIoError> {
+        // SAFETY: The wrapper reports the inner device geometry unchanged and forwards the request.
+        unsafe { self.inner.read_blocks_unchecked(lba, output) }
+    }
+}
+
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+impl<D: rustix_kernel::block::WritableBlockDevice> rustix_kernel::block::WritableBlockDevice
+    for HaltBeforeRwfsRootCommit<D>
+{
+    fn is_write_protected(&self) -> bool {
+        self.inner.is_write_protected()
+    }
+
+    fn supports_flush(&self) -> bool {
+        self.inner.supports_flush()
+    }
+
+    unsafe fn write_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        input: &[u8],
+    ) -> Result<(), rustix_kernel::block::BlockIoError> {
+        if lba < 2 && input.starts_with(b"RUSTIXW1") {
+            kprintln!("M7 RWFS power-cut point reached: new root record write is not issued");
+            halt_forever();
+        }
+        // SAFETY: The wrapper reports the inner device geometry unchanged and forwards the request.
+        unsafe { self.inner.write_blocks_unchecked(lba, input) }
+    }
+
+    fn flush(&mut self) -> Result<(), rustix_kernel::block::BlockIoError> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(any(
     feature = "probe-storage-rwfs-prepare",
     feature = "probe-storage-rwfs-verify",
-    feature = "probe-storage-rwfs-format"
+    feature = "probe-storage-rwfs-format",
+    feature = "probe-storage-rwfs-powercut"
 ))]
 fn probe_storage_device(
     pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
@@ -8498,7 +8566,8 @@ fn probe_storage_device(
 ) {
     #[cfg(any(
         feature = "probe-storage-rwfs-prepare",
-        feature = "probe-storage-rwfs-verify"
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
     ))]
     use rustix_kernel::permissions::Credentials;
     #[cfg(any(
@@ -8506,7 +8575,10 @@ fn probe_storage_device(
         feature = "probe-storage-rwfs-format"
     ))]
     use rustix_kernel::rwfs::format_rwfs;
-    #[cfg(feature = "probe-storage-rwfs-verify")]
+    #[cfg(any(
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
+    ))]
     use rustix_kernel::rwfs::mount_rwfs;
 
     let device = pci_inventory.and_then(|inventory| {
@@ -8549,7 +8621,8 @@ fn probe_storage_device(
     };
     #[cfg(any(
         feature = "probe-storage-rwfs-prepare",
-        feature = "probe-storage-rwfs-verify"
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
     ))]
     let root_credentials = Credentials {
         uid: 0,
@@ -8636,6 +8709,60 @@ fn probe_storage_device(
         kprintln!("M5b RWFS prepare passed: committed /etc/shadow generation 4");
     }
 
+    #[cfg(feature = "probe-storage-rwfs-powercut")]
+    {
+        let mut filesystem = match mount_rwfs(HaltBeforeRwfsRootCommit { inner: driver }) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                kprintln!("RWFS power-cut probe failed to mount volume: {:?}", error);
+                halt_forever();
+            }
+        };
+        let etc = match filesystem.lookup(filesystem.root_node(), "etc", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!("RWFS power-cut probe failed to look up /etc: {:?}", error);
+                halt_forever();
+            }
+        };
+        let shadow = match filesystem.lookup(etc, "shadow", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!(
+                    "RWFS power-cut probe failed to look up /etc/shadow: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        let mut current = [0; 32];
+        let read = match filesystem.read_file(shadow, root_credentials, 0, &mut current) {
+            Ok(read) => read,
+            Err(error) => {
+                kprintln!(
+                    "RWFS power-cut probe failed to read prior contents: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        if filesystem.generation() != 4 || &current[..read] != b"new credential data" {
+            kprintln!("RWFS power-cut probe did not find the expected generation 4 base state");
+            halt_forever();
+        }
+        if let Err(error) =
+            filesystem.replace_file(shadow, root_credentials, b"interrupted credential data")
+        {
+            kprintln!(
+                "RWFS power-cut probe failed before its root-commit cut: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        kprintln!("RWFS power-cut probe unexpectedly completed the replacement");
+        halt_forever();
+    }
+
     #[cfg(feature = "probe-storage-rwfs-verify")]
     {
         let mut filesystem = match mount_rwfs(driver) {
@@ -8706,7 +8833,8 @@ fn probe_storage_device(
     not(any(
         feature = "probe-storage-rwfs-prepare",
         feature = "probe-storage-rwfs-verify",
-        feature = "probe-storage-rwfs-format"
+        feature = "probe-storage-rwfs-format",
+        feature = "probe-storage-rwfs-powercut"
     ))
 ))]
 fn probe_storage_device(
@@ -8717,9 +8845,9 @@ fn probe_storage_device(
     virtual_address_bits: u8,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
 ) {
-    use rustix_kernel::block::{
-        read_blocks_checked, write_blocks_checked, BlockIoError, WritableBlockDevice,
-    };
+    #[cfg(feature = "probe-storage-write")]
+    use rustix_kernel::block::WritableBlockDevice;
+    use rustix_kernel::block::{read_blocks_checked, write_blocks_checked, BlockIoError};
     use rustix_kernel::rofs::Rofs;
     use rustix_kernel::vfs::ReadOnlyFilesystem;
 
