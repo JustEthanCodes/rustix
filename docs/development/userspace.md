@@ -1,6 +1,6 @@
 # Userspace development guide
 
-This guide describes the current, deliberately small userspace path. Rustix can launch its bundled static ELF init and exercise syscall-driven child processes, and filesystem-backed launch exists (`spawn_path`/`exec_path` and their argv variants, current ABI 1.11), but it does not yet provide a user packaging format or a general-purpose process environment.
+This guide describes the current, deliberately small userspace path. Rustix can launch its bundled static ELF init and exercise syscall-driven child processes, and filesystem-backed launch exists (`spawn_path`/`exec_path` and their argv variants, current ABI 1.12), but it does not yet provide a user packaging format or a general-purpose process environment.
 
 ## Components and ownership
 
@@ -16,7 +16,7 @@ The kernel owns process records, page tables, physical frames, and user-memory a
 
 ## What a userspace program can rely on today
 
-The implemented ABI reports version `0x0001_000b` with syscall 0. Its current bounded syscall set includes:
+The implemented ABI reports version `0x0001_000c` (1.12) with syscall 0. Its current bounded syscall set includes:
 
 - `write` to the initial console output streams, with short writes possible;
 - `exit` and child `wait` with optional status copy-out;
@@ -24,7 +24,7 @@ The implemented ABI reports version `0x0001_000b` with syscall 0. Its current bo
 - zeroed read/write, non-executable anonymous mappings (`mmap` and bounded multi-page `mmap_region`) and exact unmapping;
 - `spawn` from a user-provided static ELF image and non-returning `exec` replacement;
 - ABI v1.2 filesystem calls on the default RWFS root: `open` (create/truncate/append), `read`, file `write`, and launch by path (`spawn_path`/`exec_path`), returning `-ENOTSUP` when no persistent volume is mounted; descriptor 0 reads serial terminal input nonblocking.
-- Milestone 6b account and process-control calls: credential verification and account management, `sudo_exec`, `power_control`, pipes, `kill` (including process groups via a negative pid), `try_wait`, process groups (`set_process_group`/`get_process_group`), spawn-time descriptor remapping (`spawn_path_argv_remap`), and the `^C` poll (`terminal_ctrl_c_pending`) — the primitives behind the userspace shell's pipelines, redirection, and foreground Ctrl+C routing.
+- Milestone 6b account and process-control calls: credential verification and account management, `sudo_exec`, `power_control`, pipes, `kill` (including process groups via a negative pid), `try_wait`, process groups (`set_process_group`/`get_process_group`), spawn-time descriptor remapping (`spawn_path_argv_remap`, syscall 48, which preserves unrelated inherited descriptors), explicit close-unmapped remapping (`spawn_path_argv_remap_close_unmapped`, syscall 50, used by pipeline stages), and the `^C` poll (`terminal_ctrl_c_pending`) — the primitives behind the userspace shell's pipelines, redirection, and foreground Ctrl+C routing.
 
 The ABI guide is the source of truth for register arguments, stable negative error values, limits, pointer rules, and edge-case behavior. Do not infer support from a wrapper or constant alone: consult the call's implementation and tests. Command execution is available through spawn/exec and by-path launch (the userspace shell uses it for external commands); signals are bounded to `kill` (34) default termination with no handlers or masks. The ABI v1.2 filesystem calls (`open`, `read`, `spawn_path`, `exec_path`) are implemented against the default RWFS root (see [Process runtime and syscall ABI](../architecture/syscall-abi.md), `just sdk-fs-smoke`, and `just fd0-smoke`); without a mounted volume the file calls return `-ENOTSUP`, and descriptor 0 reads return currently queued serial bytes (`0` if none). Persistent RWFS is the default root filesystem for ordinary paths; volatile `RamFs` remains only as an optional explicit backend through the kernel-shell `ramfs` command namespace (and a clearly labelled no-volume fallback), so new applications must not assume RamFs semantics — 1 KiB file cap, loss on reboot — for default paths. Prefer the `librustix` SDK surface over raw `rustix-user` calls in new applications: it checks the ABI version at entry and maps errors to its own `Error` type, and it will grow file/process APIs only as the kernel implements them.
 
@@ -55,7 +55,7 @@ QEMU validation exercises the same sample source through the implemented launch 
 
 ## Runtime conventions
 
-Prefer the typed API in `rustix-user` over raw inline assembly. The ABI returns nonnegative success values and negative error numbers in `RAX`; wrappers expose the result through their Rust return types. A successful write may consume fewer bytes than requested, so output code that needs complete delivery must retry the unwritten suffix and handle a no-progress/error result. Do not assume console output is input, or that descriptor 0 is currently readable.
+Prefer the typed API in `rustix-user` over raw inline assembly. The ABI returns nonnegative success values and negative error numbers in `RAX`; wrappers expose the result through their Rust return types. A successful write may consume fewer bytes than requested and each syscall accepts at most 4096 bytes, so output code that needs complete delivery must chunk larger buffers, retry the unwritten suffix, and handle a no-progress/error result. Do not assume console output is input, or that descriptor 0 is currently readable.
 
 The optional `UserAllocator` obtains pages from the anonymous mapping syscalls and subdivides them into bounded size classes. It is opt-in: programs that use `alloc`-based collections must provide this allocator (or another supported allocator) and must respect its size/alignment limits. Mapped allocator pages are retained until process teardown; there is no per-allocation page return. Allocation failure must be handled within the program's available policy; the kernel process boundary does not make infallible allocation safe.
 

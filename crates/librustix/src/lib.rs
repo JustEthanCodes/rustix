@@ -218,15 +218,27 @@ pub mod io {
     /// Write all of `bytes` to stdout, yielding and retrying when a pipe is
     /// full. Successful partial writes advance the remaining slice so retries
     /// never duplicate bytes.
-    pub fn write_stdout_retry(mut bytes: &[u8]) -> Result<(), Error> {
+    pub fn write_stdout_retry(bytes: &[u8]) -> Result<(), Error> {
+        write_stdout_retry_with(
+            bytes,
+            |chunk| rustix_user::write(rustix_user::STDOUT, chunk),
+            || super::process::sleep_nanos(10_000_000),
+        )
+    }
+
+    fn write_stdout_retry_with(
+        mut bytes: &[u8],
+        mut write: impl FnMut(&[u8]) -> Result<usize, rustix_user::SyscallError>,
+        mut wait: impl FnMut() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         while !bytes.is_empty() {
-            match rustix_user::write(rustix_user::STDOUT, bytes) {
+            let chunk_len = bytes.len().min(rustix_user::MAX_WRITE_BYTES as usize);
+            let chunk = &bytes[..chunk_len];
+            match write(chunk) {
                 Ok(0) => return Err(Error::Io),
-                Ok(written) if written <= bytes.len() => bytes = &bytes[written..],
+                Ok(written) if written <= chunk.len() => bytes = &bytes[written..],
                 Ok(_) => return Err(Error::Unknown(-1)),
-                Err(rustix_user::SyscallError::WouldBlock) => {
-                    super::process::sleep_nanos(10_000_000)?;
-                }
+                Err(rustix_user::SyscallError::WouldBlock) => wait()?,
                 Err(error) => return Err(Error::from(error)),
             }
         }
@@ -909,8 +921,38 @@ pub mod io {
 
     #[cfg(test)]
     mod tests {
-        use super::{fmt_to, parse_directory_records, DirectoryEntry};
+        use super::{fmt_to, parse_directory_records, write_stdout_retry_with, DirectoryEntry};
+        extern crate alloc;
+
         use crate::Error;
+        use alloc::vec::Vec;
+        use rustix_user::{SyscallError, MAX_WRITE_BYTES};
+
+        #[test]
+        fn retrying_stdout_chunks_large_input_and_handles_short_writes() {
+            let input: Vec<u8> = (0..MAX_WRITE_BYTES as usize * 2 + 13)
+                .map(|index| (index % 251) as u8)
+                .collect();
+            let mut output = Vec::new();
+            let mut offered_lengths = Vec::new();
+            let result = write_stdout_retry_with(
+                &input,
+                |chunk| {
+                    offered_lengths.push(chunk.len());
+                    let written = chunk.len().min(1500);
+                    output.extend_from_slice(&chunk[..written]);
+                    Ok::<usize, SyscallError>(written)
+                },
+                || Ok(()),
+            );
+            assert_eq!(result, Ok(()));
+            assert_eq!(output, input);
+            assert!(offered_lengths.len() > 3);
+            assert!(offered_lengths
+                .iter()
+                .all(|&length| length <= MAX_WRITE_BYTES as usize));
+            assert_eq!(offered_lengths[0], MAX_WRITE_BYTES as usize);
+        }
 
         #[test]
         fn formatting_preserves_the_first_write_error() {
@@ -1244,9 +1286,7 @@ pub mod process {
 
     /// Spawn a child from a file by path with an argv/environment
     /// initial stack and spawn-time descriptor remaps (syscall 48).
-    /// Each `(source, target)` pair makes the child's `target`
-    /// descriptor refer to the caller's `source` descriptor — the
-    /// pipeline/redirection primitive. At most
+    /// Unrelated inherited descriptors are preserved. At most
     /// [`rustix_user::MAX_FD_REMAPS`] pairs.
     pub fn spawn_path_argv_remap(
         path: &str,
@@ -1259,6 +1299,24 @@ pub mod process {
         let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
             .map_err(|_| Error::InvalidArgument)?;
         rustix_user::spawn_path_argv_remap(c_path, argv, envp, stack_pages, remaps)
+            .map(ProcessId)
+            .map_err(Error::from)
+    }
+
+    /// Like [`spawn_path_argv_remap`], but additionally closes inherited
+    /// descriptors above 2 that are not remap targets (syscall 50). Use this
+    /// for pipeline stages that must release unused pipe ends.
+    pub fn spawn_path_argv_remap_close_unmapped(
+        path: &str,
+        argv: &[&str],
+        envp: &[&str],
+        stack_pages: usize,
+        remaps: &[(u64, u64)],
+    ) -> Result<ProcessId, Error> {
+        let (buffer, len) = super::path_buffer(path)?;
+        let c_path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::spawn_path_argv_remap_close_unmapped(c_path, argv, envp, stack_pages, remaps)
             .map(ProcessId)
             .map_err(Error::from)
     }
@@ -2320,7 +2378,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
     }
 
     #[test]

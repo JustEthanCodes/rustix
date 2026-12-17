@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_000b;
+pub const ABI_VERSION: u64 = 0x0001_000c;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -66,6 +66,7 @@ pub const SYS_SET_PROCESS_GROUP: u64 = 46;
 pub const SYS_GET_PROCESS_GROUP: u64 = 47;
 pub const SYS_SPAWN_PATH_ARGV_REMAP: u64 = 48;
 pub const SYS_TERMINAL_CTRL_C_PENDING: u64 = 49;
+pub const SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED: u64 = 50;
 /// Maximum `(source fd, target fd)` remap pairs accepted by
 /// [`spawn_path_argv_remap`]; mirrors the kernel bound.
 pub const MAX_FD_REMAPS: usize = 8;
@@ -587,14 +588,51 @@ fn spawn_path_argv_with(
 /// Spawn a child from a file by path with argv/env and spawn-time
 /// descriptor remaps (syscall 48). Each `(source, target)` pair makes
 /// the child's `target` descriptor refer to the caller's `source`
-/// descriptor (pipes and redirection for pipelines). Pairs are copied
-/// into a bounded stack array for the synchronous call.
+/// descriptor. Unrelated inherited descriptors are preserved.
 pub fn spawn_path_argv_remap(
     path: &core::ffi::CStr,
     argv: &[&str],
     envp: &[&str],
     stack_pages: usize,
     remaps: &[(u64, u64)],
+) -> Result<u64, SyscallError> {
+    spawn_path_argv_remap_number(
+        path,
+        argv,
+        envp,
+        stack_pages,
+        remaps,
+        SYS_SPAWN_PATH_ARGV_REMAP,
+    )
+}
+
+/// Spawn with descriptor remaps and close inherited descriptors above fd 2
+/// that are not remap targets (syscall 50). This is intended for pipeline
+/// callers that must release unused pipe ends.
+pub fn spawn_path_argv_remap_close_unmapped(
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+    remaps: &[(u64, u64)],
+) -> Result<u64, SyscallError> {
+    spawn_path_argv_remap_number(
+        path,
+        argv,
+        envp,
+        stack_pages,
+        remaps,
+        SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED,
+    )
+}
+
+fn spawn_path_argv_remap_number(
+    path: &core::ffi::CStr,
+    argv: &[&str],
+    envp: &[&str],
+    stack_pages: usize,
+    remaps: &[(u64, u64)],
+    syscall_number: u64,
 ) -> Result<u64, SyscallError> {
     if remaps.len() > MAX_FD_REMAPS {
         return Err(SyscallError::TooBig);
@@ -618,6 +656,7 @@ pub fn spawn_path_argv_remap(
         &mut env_ptrs,
     )?;
     spawn_path_argv_remap_with(
+        syscall_number,
         path.as_ptr() as u64,
         path.to_bytes().len(),
         argv_ptrs.as_ptr() as u64,
@@ -631,6 +670,7 @@ pub fn spawn_path_argv_remap(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_path_argv_remap_with(
+    syscall_number: u64,
     path_address: u64,
     path_len: usize,
     argv_address: u64,
@@ -648,7 +688,7 @@ fn spawn_path_argv_remap_with(
         return Err(SyscallError::InvalidArgument);
     }
     decode_result(invoke(
-        SYS_SPAWN_PATH_ARGV_REMAP,
+        syscall_number,
         [
             path_address,
             stack_pages as u64,
@@ -2079,8 +2119,9 @@ mod tests {
         SYS_GET_PROCESS_GROUP, SYS_KILL, SYS_LIST_DIRECTORY, SYS_MKDIR, SYS_OPEN, SYS_PIPE,
         SYS_POWER_CONTROL, SYS_READ, SYS_REMOVE_ACCOUNT, SYS_RMDIR, SYS_SEEK,
         SYS_SET_ACCOUNT_ADMIN, SYS_SET_PASSWORD, SYS_SET_PROCESS_GROUP, SYS_SPAWN, SYS_SPAWN_PATH,
-        SYS_SPAWN_PATH_ARGV, SYS_SPAWN_PATH_ARGV_REMAP, SYS_STAT, SYS_SUDO_EXEC,
-        SYS_TERMINAL_CTRL_C_PENDING, SYS_TRY_WAIT, SYS_UNLINK, SYS_VERIFY_CREDENTIALS,
+        SYS_SPAWN_PATH_ARGV, SYS_SPAWN_PATH_ARGV_REMAP, SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED,
+        SYS_STAT, SYS_SUDO_EXEC, SYS_TERMINAL_CTRL_C_PENDING, SYS_TRY_WAIT, SYS_UNLINK,
+        SYS_VERIFY_CREDENTIALS,
     };
 
     #[test]
@@ -2480,7 +2521,7 @@ mod tests {
 
     #[test]
     fn process_group_and_remap_wrappers_encode() {
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
         assert_eq!(
             kill_process_group_with(9, Signal::Interrupt, |number, arguments| {
                 assert_eq!(number, SYS_KILL);
@@ -2529,6 +2570,7 @@ mod tests {
         );
         assert_eq!(
             spawn_path_argv_remap_with(
+                SYS_SPAWN_PATH_ARGV_REMAP,
                 0x4000,
                 4,
                 0x5000,
@@ -2546,6 +2588,7 @@ mod tests {
         );
         assert_eq!(
             spawn_path_argv_remap_with(
+                SYS_SPAWN_PATH_ARGV_REMAP,
                 0x4000,
                 4,
                 0x5000,
@@ -2558,10 +2601,36 @@ mod tests {
             Err(SyscallError::TooBig)
         );
         assert_eq!(
-            spawn_path_argv_remap_with(0x4000, 4, 0x5000, 0x6000, 2, 0, 1, |_, _| panic!(
-                "null remap array must not invoke"
-            )),
+            spawn_path_argv_remap_with(
+                SYS_SPAWN_PATH_ARGV_REMAP,
+                0x4000,
+                4,
+                0x5000,
+                0x6000,
+                2,
+                0,
+                1,
+                |_, _| panic!("null remap array must not invoke")
+            ),
             Err(SyscallError::InvalidArgument)
+        );
+        assert_eq!(
+            spawn_path_argv_remap_with(
+                SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED,
+                0x4000,
+                4,
+                0x5000,
+                0x6000,
+                2,
+                0x7000,
+                2,
+                |number, arguments| {
+                    assert_eq!(number, SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED);
+                    assert_eq!(arguments, [0x4000, 2, 0x7000, 0x5000, 0x6000, 2]);
+                    12
+                }
+            ),
+            Ok(12)
         );
     }
 

@@ -18,10 +18,11 @@ pub const ABI_MAJOR: u16 = 1;
 /// metadata/clock_time/list_processes/sleep/list_directory_from (37–45) for
 /// the expanded command-utility set; minor 11 adds
 /// set_process_group/get_process_group (46–47), spawn_path_argv_remap
-/// (48), terminal_ctrl_c_pending (49), kill targeting a process group
-/// via a negative pid, and the `open` append flag. Earlier callers keep
-/// working because no meaning changed.
-pub const ABI_MINOR: u16 = 11;
+/// (48), terminal_ctrl_c_pending (49), kill targeting a process group via a
+/// negative pid, and the `open` append flag. Minor 12 adds the opt-in
+/// spawn_path_argv_remap_close_unmapped call (50). Earlier callers
+/// keep working because no existing meaning changed.
+pub const ABI_MINOR: u16 = 12;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -111,6 +112,7 @@ pub mod number {
     pub const GET_PROCESS_GROUP: u64 = 47;
     pub const SPAWN_PATH_ARGV_REMAP: u64 = 48;
     pub const TERMINAL_CTRL_C_PENDING: u64 = 49;
+    pub const SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED: u64 = 50;
 }
 
 /// Bytes per `list_directory` record: name[32], kind u8, reserved[7], size u64 LE.
@@ -546,6 +548,7 @@ pub enum SyscallRequest {
         envp_address: u64,
         remap_address: u64,
         remap_count: usize,
+        close_unmapped: bool,
     },
     TerminalCtrlCPending,
 }
@@ -1206,7 +1209,7 @@ pub const fn decode_syscall(
             pgid: arguments.rsi,
         }),
         number::GET_PROCESS_GROUP => Ok(SyscallRequest::GetProcessGroup { pid: arguments.rdi }),
-        number::SPAWN_PATH_ARGV_REMAP => {
+        number::SPAWN_PATH_ARGV_REMAP | number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED => {
             if arguments.rdi == 0 || arguments.rsi == 0 || arguments.rsi > MAX_SPAWN_STACK_PAGES {
                 return Err(SyscallError::InvalidArgument);
             }
@@ -1223,6 +1226,7 @@ pub const fn decode_syscall(
                 envp_address: arguments.r8,
                 remap_address: arguments.rdx,
                 remap_count: arguments.r9 as usize,
+                close_unmapped: syscall_number == number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED,
             })
         }
         number::TERMINAL_CTRL_C_PENDING => Ok(SyscallRequest::TerminalCtrlCPending),
@@ -1370,7 +1374,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -1421,6 +1425,7 @@ mod tests {
         assert_eq!(number::GET_PROCESS_GROUP, 47);
         assert_eq!(number::SPAWN_PATH_ARGV_REMAP, 48);
         assert_eq!(number::TERMINAL_CTRL_C_PENDING, 49);
+        assert_eq!(number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED, 50);
         assert_eq!(
             decode_syscall(number::ABI_VERSION, EMPTY_ARGUMENTS),
             Ok(SyscallRequest::AbiVersion)
@@ -2329,7 +2334,7 @@ mod tests {
             ),
             Err(SyscallError::InvalidArgument)
         );
-        // ABI 1.11 additions decode with their register layouts.
+        // ABI 1.11 and 1.12 additions decode with their register layouts.
         assert_eq!(
             decode_syscall(
                 number::SET_PROCESS_GROUP,
@@ -2370,6 +2375,29 @@ mod tests {
                 envp_address: 0,
                 remap_address: 0x6000,
                 remap_count: super::MAX_FD_REMAPS,
+                close_unmapped: false,
+            })
+        );
+        assert_eq!(
+            decode_syscall(
+                number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED,
+                SyscallArguments {
+                    rdi: 0x4000,
+                    rsi: 4,
+                    rdx: 0x6000,
+                    r10: 0x5000,
+                    r8: 0,
+                    r9: 2,
+                }
+            ),
+            Ok(SyscallRequest::SpawnPathArgvRemap {
+                path_address: 0x4000,
+                stack_pages: 4,
+                argv_address: 0x5000,
+                envp_address: 0,
+                remap_address: 0x6000,
+                remap_count: 2,
+                close_unmapped: true,
             })
         );
         for (arguments, expected) in [
@@ -2517,7 +2545,10 @@ mod tests {
             Err(SyscallError::TooBig)
         );
         assert_eq!(
-            decode_syscall(number::TERMINAL_CTRL_C_PENDING + 1, EMPTY_ARGUMENTS),
+            decode_syscall(
+                number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED + 1,
+                EMPTY_ARGUMENTS
+            ),
             Err(SyscallError::NoSys)
         );
     }
@@ -2788,9 +2819,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–49 are assigned ABI v1.2–v1.11 numbers; 50 is unassigned.
+        // 12–50 are assigned ABI v1.2–v1.12 numbers; 51 is unassigned.
         assert_eq!(
-            decode_syscall(50, EMPTY_ARGUMENTS),
+            decode_syscall(51, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

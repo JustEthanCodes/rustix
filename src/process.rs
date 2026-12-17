@@ -2943,7 +2943,7 @@ mod tests {
     }
 
     #[test]
-    fn remap_spawn_closes_unmapped_pipe_ends_but_keeps_explicit_targets() {
+    fn remap_spawn_can_explicitly_close_unmapped_pipe_ends() {
         let mut processes = ProcessTable::new();
         let parent = processes.create_initial().unwrap();
         let file_fd = processes
@@ -2967,6 +2967,54 @@ mod tests {
         assert_eq!(
             processes.pipe_write(child, 1, b"x"),
             Err(ProcessTableError::PipeClosed)
+        );
+    }
+
+    #[test]
+    fn remap_spawn_preserves_other_inherited_descriptors() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let file_fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap(child, &[(pipe_write, 1)])
+            .unwrap();
+
+        assert!(processes.file_description(child, file_fd).is_some());
+        assert_eq!(processes.pipe_write(child, pipe_write, b"x"), Ok(1));
+        let mut byte = [0];
+        assert_eq!(processes.pipe_read(child, pipe_read, &mut byte), Ok(1));
+        assert_eq!(byte, [b'x']);
+        assert_eq!(processes.pipe_write(child, 1, b"y"), Ok(1));
+    }
+
+    #[test]
+    fn close_unmapped_without_remaps_closes_all_nonstandard_descriptors() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let inherited_file = processes
+            .open_file(parent, FileBackend::Rwfs, 11, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap_close_unmapped(child, &[])
+            .unwrap();
+
+        assert!(processes.file_description(child, inherited_file).is_none());
+        let mut byte = [0];
+        assert_eq!(
+            processes.pipe_read(child, pipe_read, &mut byte),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+        assert_eq!(
+            processes.pipe_write(child, pipe_write, b"x"),
+            Err(ProcessTableError::BadFileDescriptor)
         );
     }
 

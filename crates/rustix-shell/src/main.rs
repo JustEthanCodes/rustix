@@ -520,7 +520,7 @@ fn launch_stage(
     use librustix::process::ProcessId;
     // 4 pages: same stack floor as `run_external` (ls peaks past 2).
     let spawn = |candidate: &str| {
-        librustix::process::spawn_path_argv_remap(candidate, argv, envp, 4, remaps)
+        librustix::process::spawn_path_argv_remap_close_unmapped(candidate, argv, envp, 4, remaps)
     };
     if program.contains('/') {
         return spawn(program);

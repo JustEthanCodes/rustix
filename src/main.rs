@@ -3211,6 +3211,7 @@ extern "C" fn dispatch_active_user_process_syscall(
         envp_address,
         remap_address,
         remap_count,
+        close_unmapped,
     } = request
     {
         return dispatch_user_spawn_path_argv_remap(
@@ -3221,6 +3222,7 @@ extern "C" fn dispatch_active_user_process_syscall(
             envp_address,
             remap_address,
             remap_count,
+            close_unmapped,
         );
     }
     if let SyscallRequest::ExecPathArgv {
@@ -3619,7 +3621,7 @@ fn dispatch_user_spawn(
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[], &[]);
+    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[], &[], false);
     switch_kernel_to_process_root(state, roots);
     match result {
         Ok(pid) => pid as i64,
@@ -6361,7 +6363,7 @@ fn dispatch_user_spawn_path(
     path_address: u64,
     stack_pages: usize,
 ) -> i64 {
-    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[], &[])
+    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[], &[], false)
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -6401,13 +6403,13 @@ fn dispatch_user_spawn_path_argv(
         &argv[..argc],
         &envp[..envc],
         &[],
+        false,
     )
 }
 
-/// Spawn by path with argv/env plus spawn-time descriptor remaps
-/// (syscall 48): the child's inherited descriptor table is adjusted
-/// by the copied `(source, target)` pairs before the task is
-/// published (see `ProcessTable::apply_descriptor_remap`).
+/// Spawn by path with argv/env and descriptor remaps. Syscall 48 preserves
+/// unrelated inherited descriptors; syscall 50 additionally closes inherited
+/// descriptors above 2 that are not remap targets before publishing the task.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_user_spawn_path_argv_remap(
@@ -6418,6 +6420,7 @@ fn dispatch_user_spawn_path_argv_remap(
     envp_address: u64,
     remap_address: u64,
     remap_count: usize,
+    close_unmapped: bool,
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -6456,6 +6459,7 @@ fn dispatch_user_spawn_path_argv_remap(
         &argv[..argc],
         &envp[..envc],
         &pairs[..remap_count],
+        close_unmapped,
     )
 }
 
@@ -6467,6 +6471,7 @@ fn dispatch_user_spawn_path_inner(
     argv: &[&[u8]],
     envp: &[&[u8]],
     remaps: &[(u64, u64)],
+    close_unmapped: bool,
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -6504,9 +6509,18 @@ fn dispatch_user_spawn_path_inner(
     let result = load_path_image(state, cwd, path).and_then(|image_length| {
         let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
         let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-        spawn_child_process(state, roots, image, stack_pages, argv, envp, remaps)
-            .map(|pid| pid as i64)
-            .map_err(|error| error)
+        spawn_child_process(
+            state,
+            roots,
+            image,
+            stack_pages,
+            argv,
+            envp,
+            remaps,
+            close_unmapped,
+        )
+        .map(|pid| pid as i64)
+        .map_err(|error| error)
     });
     switch_kernel_to_process_root(state, roots);
     match result {
@@ -6844,6 +6858,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     argv: &[&[u8]],
     envp: &[&[u8]],
     remaps: &[(u64, u64)],
+    close_unmapped: bool,
 ) -> Result<u64, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::paging::CachePolicy;
     use rustix_kernel::process::UserProgramPrepareErrorKind;
@@ -6875,15 +6890,20 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
         }
         Err(_) => return Err(SyscallError::InvalidArgument),
     };
-    // Spawn-time descriptor remaps and inherited-fd cleanup run before
-    // any task/root work; failure rolls the child record back exactly like
-    // a preparation failure below. Unmapped pipe ends must not keep a
-    // producer or consumer alive after the intended peer exits.
-    if !remaps.is_empty() {
-        if let Err(error) = process_table.apply_descriptor_remap_close_unmapped(child_id, remaps) {
-            rollback_unstarted_child(process_table, state.process_id, child_id);
-            return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
-        }
+    // Spawn-time descriptor remaps run before any task/root work; syscall 50
+    // additionally opts into closing inherited descriptors above 2 that are
+    // not remap targets. Failure rolls the child record back exactly like a
+    // preparation failure below.
+    let descriptor_result = if close_unmapped {
+        process_table.apply_descriptor_remap_close_unmapped(child_id, remaps)
+    } else if !remaps.is_empty() {
+        process_table.apply_descriptor_remap(child_id, remaps)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = descriptor_result {
+        rollback_unstarted_child(process_table, state.process_id, child_id);
+        return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
     }
     let mut select_cache = |mapping: rustix_kernel::paging::ValidatedMappingRange| {
         mapping
