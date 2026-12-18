@@ -526,7 +526,7 @@ fn launch_stage(
             // Kernels that reported ABI 1.11 before syscall 50 existed
             // answer ENOSYS; fall back to syscall 48, which preserves
             // unrelated inherited descriptors. run_pipeline_line keeps
-            // overridden pipe ends out of the child for that case.
+            // every descriptor the child must not hold out of its table.
             Err(librustix::Error::NoSys) => {
                 librustix::process::spawn_path_argv_remap(candidate, argv, envp, 4, remaps)
             }
@@ -721,6 +721,23 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
         }
         if let Some(file) = &error_file {
             push_remap(&mut remaps, &mut remap_count, file.descriptor(), 2);
+        }
+        // Kernels without syscall 50 preserve unrelated inherited
+        // descriptors, so the child would also keep this pipe's read end
+        // at its original descriptor — a live reader that keeps this
+        // stage's writer from observing EPIPE once the next stage exits.
+        // Repoint that inherited slot at the write-side description (an
+        // extra reference released at process exit); syscall 50 closes
+        // the slot itself, making the pair redundant but harmless there.
+        if let Some(read) = &next_read
+            && let Some(write_side) = next_write.as_ref().or(output_file.as_ref())
+        {
+            push_remap(
+                &mut remaps,
+                &mut remap_count,
+                write_side.descriptor(),
+                read.descriptor(),
+            );
         }
         let argv = &stage.argv[..stage.argc];
         let launched = launch_stage(argv[0], argv, envp, &remaps[..remap_count], path_env);

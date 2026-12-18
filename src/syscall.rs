@@ -19,10 +19,9 @@ pub const ABI_MAJOR: u16 = 1;
 /// the expanded command-utility set; minor 11 adds
 /// set_process_group/get_process_group (46–47), spawn_path_argv_remap
 /// (48), terminal_ctrl_c_pending (49), kill targeting a process group via a
-/// negative pid, and the `open` append flag. Syscall 50 adds the opt-in
-/// spawn_path_argv_remap_close_unmapped operation as an additive extension
-/// within reported ABI 1.11, preserving exact-version checks in existing apps.
-/// Do not bump the minor until clients can negotiate compatible versions.
+/// negative pid, and the `open` append flag. Syscall 50 adds
+/// spawn_path_argv_remap_close_unmapped as an additive extension under
+/// reported ABI 1.11; see `docs/architecture/syscall-abi.md`.
 pub const ABI_MINOR: u16 = 11;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
@@ -2820,7 +2819,7 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–50 are assigned ABI v1.2–v1.12 numbers; 51 is unassigned.
+        // 12–50 are assigned ABI v1.2–v1.11 numbers; 51 is unassigned.
         assert_eq!(
             decode_syscall(51, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
