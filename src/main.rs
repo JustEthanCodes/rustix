@@ -6069,6 +6069,8 @@ fn dispatch_user_sudo_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
     if state.slots.is_null() {
         return SyscallError::NotSupported.return_value();
     }
@@ -6607,6 +6609,8 @@ fn dispatch_user_exec_path_inner(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
     if state.slots.is_null() {
         return SyscallError::NotSupported.return_value();
     }
@@ -6685,6 +6689,8 @@ fn dispatch_user_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
     if state.slots.is_null() {
         return SyscallError::NotSupported.return_value();
     }
