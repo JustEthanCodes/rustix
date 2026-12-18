@@ -1,0 +1,5 @@
+CODE REVIEW PASSED!!! Just fix the slop findings now
+
+---
+
+commit push then change branch to dev and redo and commit 01MA4JDXNBX7PJR6Z98SFETNB0 — reverted .vscode/settings.json, .vscode/tasks.json, .zed/settings.json, .zed/tasks.json to dev (rust-analyzer target settings + Clippy tasks) and deleted the watch-test recipe from the justfile. The milestone smoke recipes (storage-rwfs-powercut-smoke, shell-pipeline-smoke, verify list) stay — they’re in scope.
