@@ -245,10 +245,8 @@ pub mod io {
         Ok(())
     }
 
-    /// Read descriptor 0 without blocking. For terminal input, `0` means no
-    /// bytes are currently queued; for a pipe, `0` means EOF. Pipe reads may
-    /// return [`Error::WouldBlock`] while a writer remains but the buffer is
-    /// empty.
+    /// Read descriptor 0 without blocking; see [`read_terminal`] for the
+    /// input contract.
     #[doc(hidden)]
     pub fn read_stdin(buffer: &mut [u8]) -> Result<usize, Error> {
         rustix_user::read(super::STDIN, buffer).map_err(Error::from)
