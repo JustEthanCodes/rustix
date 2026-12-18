@@ -1,0 +1,20 @@
+should i setup mise for this project?
+
+---
+
+nah. what else shoud i add for eaiser dev
+
+---
+
+fix all
+
+---
+
+Language server rust-analyzer:
+
+invalid config value:
+/checkOnSave: invalid type: map, expected a boolean;
+
+---
+
+what branch is this
