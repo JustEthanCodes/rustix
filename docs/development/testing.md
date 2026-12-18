@@ -23,6 +23,14 @@ Keep the ACPI parser, IRQ vector allocator, PIT time arithmetic, CMOS RTC calend
 
 `just uefi-smoke` locates combined OVMF firmware or a matching CODE/VARS pair in standard system directories, including the edk2 `edk2-*-{code,vars}.fd` pairs bundled with QEMU on macOS. `just thread-smoke` uses an opt-in kernel-thread probe, requires the lock-state, cooperative scheduling, non-yielding timer-preemption, and FPU-preservation markers, and restores the default release image. Split firmware uses a fresh temporary copy of the VARS template. `just input-smoke` validates UART RX and PS/2 IRQ delivery/wakeup against the normal default kernel. The OVMF checks require the expected MADT, MCFG-validation, PCI-enumeration, and CR3-transition markers; install the Ubuntu `ovmf` package or a QEMU package bundling edk2 firmware if none is found. The BIOS smoke remains separate: if firmware places the RSDT in Reserved memory, the kernel's ACPI validation is expected to fail closed rather than accepting that table span.
 
+## Recorded M7 RWFS recovery validation
+
+Validation recorded on 2026-12-17:
+
+- `RUST_MIN_STACK=8388608 cargo test -p rustix-kernel` passed the host-modeled RWFS power-loss cases at every one-sector replacement write/flush boundary. This models discard of unflushed sectors and remount from stable media; it is not a device interruption.
+- `just storage-rwfs-powercut-smoke` passed the configured q35/OVMF interruption probe. It hard-kills QEMU after replacement data and candidate metadata are flushed but before the new root-record write, then verifies the prior committed generation and contents after a fresh OVMF remount. This covers one deterministic pre-commit boundary only, not device-cache loss, arbitrary power loss, physical-media durability, or hardware behavior.
+- The user-run `just verify` completed successfully on this branch. This records the validation run; it does not close the outstanding physical-hardware validation gate.
+
 ## Reading the results
 
 Keep three kinds of evidence distinct: host tests validate architecture-independent policy and state transitions; target checks/builds validate compilation and linking for the freestanding target; QEMU/OVMF smokes exercise selected live boot and hardware paths. A passing layer does not substitute for another. The process-runtime smokes cover the documented fixed-capacity, cooperative execution path only; they do not demonstrate general-purpose userland, POSIX behavior, or a complete security boundary.

@@ -56,6 +56,9 @@ LIMINE_ARCHIVE_URL = (
     f"v{LIMINE_VERSION}/{LIMINE_ARCHIVE_NAME}"
 )
 KERNEL = CARGO_TARGET_DIR / "x86_64-unknown-none" / "release" / "rustix"
+# LBA of the original /etc/shadow data extent written by the deterministic
+# RWFS prepare probe; the power-cut smoke verifies that committed sector stays intact.
+RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA = 131
 ISO_ROOT = TARGET_DIR / "rustix-iso-root"
 ISO_PATH = TARGET_DIR / "rustix.iso"
 
@@ -1176,7 +1179,7 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
             device_arguments,
         )
         with disk_image.open("rb") as image:
-            image.seek(131 * 512)
+            image.seek(RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA * 512)
             expected_sector = expected_contents + bytes(512 - len(expected_contents))
             if image.read(512) != expected_sector:
                 raise BuildError("the replaced /etc/shadow data extent did not persist after reboot")
@@ -1235,7 +1238,7 @@ def rwfs_power_loss_smoke_workflow(timeout: int) -> None:
             device_arguments,
         )
         with disk_image.open("rb") as image:
-            image.seek(131 * 512)
+            image.seek(RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA * 512)
             expected_sector = expected_contents + bytes(512 - len(expected_contents))
             if image.read(512) != expected_sector:
                 raise BuildError("the prior /etc/shadow data extent changed during the interrupted replacement")

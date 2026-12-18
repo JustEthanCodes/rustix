@@ -1,6 +1,6 @@
 # Userspace development guide
 
-This guide describes the current, deliberately small userspace path. Rustix can launch its bundled static ELF init and exercise syscall-driven child processes, and filesystem-backed launch exists (`spawn_path`/`exec_path` and their argv variants, current ABI 1.12), but it does not yet provide a user packaging format or a general-purpose process environment.
+This guide describes the current, deliberately small userspace path. Rustix can launch its bundled static ELF init and exercise syscall-driven child processes, and filesystem-backed launch exists (`spawn_path`/`exec_path` and their argv variants, current reported ABI 1.11), but it does not yet provide a user packaging format or a general-purpose process environment.
 
 ## Components and ownership
 
@@ -16,7 +16,7 @@ The kernel owns process records, page tables, physical frames, and user-memory a
 
 ## What a userspace program can rely on today
 
-The implemented ABI reports version `0x0001_000c` (1.12) with syscall 0. Its current bounded syscall set includes:
+The implemented ABI reports version `0x0001_000b` (1.11) with syscall 0. Syscall 50 is an additive extension under this reported version so applications built with the exact-version 1.11 SDK continue to start. Its current bounded syscall set includes:
 
 - `write` to the initial console output streams, with short writes possible;
 - `exit` and child `wait` with optional status copy-out;

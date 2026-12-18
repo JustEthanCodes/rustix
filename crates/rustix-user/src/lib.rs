@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_000c;
+pub const ABI_VERSION: u64 = 0x0001_000b;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -2521,7 +2521,7 @@ mod tests {
 
     #[test]
     fn process_group_and_remap_wrappers_encode() {
-        assert_eq!(ABI_VERSION, 0x0001_000c);
+        assert_eq!(ABI_VERSION, 0x0001_000b);
         assert_eq!(
             kill_process_group_with(9, Signal::Interrupt, |number, arguments| {
                 assert_eq!(number, SYS_KILL);

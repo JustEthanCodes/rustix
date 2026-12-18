@@ -252,6 +252,20 @@
     "save": "all"
   },
   {
+    "label": "Rustix: Clippy",
+    "command": "just",
+    "args": ["clippy"],
+    "cwd": "$ZED_WORKTREE_ROOT",
+    "use_new_terminal": false,
+    "allow_concurrent_runs": false,
+    "reveal": "always",
+    "reveal_target": "dock",
+    "hide": "never",
+    "show_summary": true,
+    "show_command": true,
+    "save": "all"
+  },
+  {
     "label": "Rustix: Build Kernel",
     "command": "just",
     "args": ["build"],

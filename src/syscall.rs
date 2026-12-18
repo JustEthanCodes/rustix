@@ -19,10 +19,11 @@ pub const ABI_MAJOR: u16 = 1;
 /// the expanded command-utility set; minor 11 adds
 /// set_process_group/get_process_group (46–47), spawn_path_argv_remap
 /// (48), terminal_ctrl_c_pending (49), kill targeting a process group via a
-/// negative pid, and the `open` append flag. Minor 12 adds the opt-in
-/// spawn_path_argv_remap_close_unmapped call (50). Earlier callers
-/// keep working because no existing meaning changed.
-pub const ABI_MINOR: u16 = 12;
+/// negative pid, and the `open` append flag. Syscall 50 adds the opt-in
+/// spawn_path_argv_remap_close_unmapped operation as an additive extension
+/// within reported ABI 1.11, preserving exact-version checks in existing apps.
+/// Do not bump the minor until clients can negotiate compatible versions.
+pub const ABI_MINOR: u16 = 11;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -1374,7 +1375,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_000c);
+        assert_eq!(ABI_VERSION, 0x0001_000b);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -2334,7 +2335,7 @@ mod tests {
             ),
             Err(SyscallError::InvalidArgument)
         );
-        // ABI 1.11 and 1.12 additions decode with their register layouts.
+        // ABI 1.11 additions decode with their register layouts.
         assert_eq!(
             decode_syscall(
                 number::SET_PROCESS_GROUP,

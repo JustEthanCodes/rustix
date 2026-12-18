@@ -3618,6 +3618,9 @@ fn dispatch_user_spawn(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by child preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
@@ -6505,6 +6508,9 @@ fn dispatch_user_spawn_path_inner(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by child preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let result = load_path_image(state, cwd, path).and_then(|image_length| {
         let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
@@ -6878,7 +6884,6 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     let Some(mtrr_layout) = (unsafe { state.mtrr_layout.as_ref() }) else {
         return Err(SyscallError::Io);
     };
-    reap_supervisor_orphan_processes(state, roots);
     let Some(process_table) = (unsafe { state.process_table.as_mut() }) else {
         return Err(SyscallError::Io);
     };

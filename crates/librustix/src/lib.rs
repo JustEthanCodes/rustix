@@ -232,7 +232,7 @@ pub mod io {
         mut wait: impl FnMut() -> Result<(), Error>,
     ) -> Result<(), Error> {
         while !bytes.is_empty() {
-            let chunk_len = bytes.len().min(rustix_user::MAX_WRITE_BYTES as usize);
+            let chunk_len = bytes.len().min(rustix_user::MAX_WRITE_BYTES);
             let chunk = &bytes[..chunk_len];
             match write(chunk) {
                 Ok(0) => return Err(Error::Io),
@@ -2378,7 +2378,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_000c);
+        assert_eq!(ABI_VERSION, 0x0001_000b);
     }
 
     #[test]
