@@ -153,7 +153,6 @@ For changes to `src/main.rs`, `src/boot.rs`, linker/request configuration, `src/
 
 Do not claim a check passed unless it was run and its successful result was observed. Editor diagnostics are useful but are not a substitute for `cargo test`, a target build, or QEMU. A target check is not a final link; a linked ELF is not proof of boot; a prompt smoke test is not proof of interactive shell behavior or physical-hardware correctness.
 
-
 ## Record durable knowledge (Entire Brain) — do not skip
 
 This repository uses Entire Brain/Graph (see `.entire/agent-guide.md`, included at the end of this file). Retrieval (`entire brain brief`/`recall`, `entire graph query`) is only half the workflow; the other half is writing back what you learned. Before reporting work complete, record durable knowledge that the code and docs do not already state:

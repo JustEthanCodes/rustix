@@ -1326,7 +1326,6 @@ impl ProcessTable {
                 self.release_description(*description);
             }
         }
-
         Ok(())
     }
 

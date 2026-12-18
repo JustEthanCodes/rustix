@@ -6069,6 +6069,9 @@ fn dispatch_user_sudo_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     // SAFETY: Process table remains live for this synchronous dispatch.
     let Some(caller) = (unsafe { &*state.process_table }).credentials(state.process_id) else {
         return SyscallError::Io.return_value();
@@ -6130,6 +6133,9 @@ fn dispatch_user_sudo_exec(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     // Phase 1: authenticate + audit + elevate. On any failure here the
     // caller is still itself and the kernel root simply switches back.
@@ -6601,6 +6607,9 @@ fn dispatch_user_exec_path_inner(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     let (path_buffer, path_len) = match copy_user_path(state, path_address) {
         Ok(value) => value,
         Err(error) => return error.return_value(),
@@ -6625,6 +6634,9 @@ fn dispatch_user_exec_path_inner(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let loaded = load_path_image(state, cwd, path);
     let image_length = match loaded {
@@ -6673,6 +6685,9 @@ fn dispatch_user_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     if let Err(error) = copy_user_image_to_staging(state, image_address, image_length) {
         return error.return_value();
     }
@@ -6688,6 +6703,9 @@ fn dispatch_user_exec(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };

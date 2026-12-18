@@ -1286,7 +1286,9 @@ pub mod process {
 
     /// Spawn a child from a file by path with an argv/environment
     /// initial stack and spawn-time descriptor remaps (syscall 48).
-    /// Unrelated inherited descriptors are preserved. At most
+    /// Each `(source, target)` pair makes the child's `target`
+    /// descriptor refer to the caller's `source` descriptor; unrelated
+    /// inherited descriptors are preserved. At most
     /// [`rustix_user::MAX_FD_REMAPS`] pairs.
     pub fn spawn_path_argv_remap(
         path: &str,
