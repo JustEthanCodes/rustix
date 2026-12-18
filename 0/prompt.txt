@@ -1,0 +1,9 @@
+fix the 4 trail findings
+
+---
+
+continue
+
+---
+
+fix the risk. and look for things that could be picked up as findings and fix them

@@ -1,0 +1,44 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MA4H6PRJ0AM644A56GZRGN0W",
+  "strategy": "manual-commit",
+  "branch": "milestone-7-deferred-work-and-validation-debt",
+  "checkpoints_count": 1,
+  "files_touched": [
+    "AGENTS.md",
+    "crates/librustix/src/lib.rs",
+    "crates/rustix-shell/src/main.rs",
+    "docs/architecture/syscall-abi.md",
+    "src/process.rs"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 1217737,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 4689408,
+    "output_tokens": 46735,
+    "api_call_count": 75
+  },
+  "redaction": {
+    "replacements": 22,
+    "layers": {
+      "betterleaks": 3,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 19,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}

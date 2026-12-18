@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MA4H6PRJ0AM644A56GZRGN0W",
+  "session_id": "fixed-breadfruit",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-18T12:14:59.387632Z",
+  "branch": "milestone-7-deferred-work-and-validation-debt",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [
+    "AGENTS.md",
+    "crates/librustix/src/lib.rs",
+    "crates/rustix-shell/src/main.rs",
+    "docs/architecture/syscall-abi.md",
+    "src/process.rs"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "0377f6e14ef4",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 1217737,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 4689408,
+    "output_tokens": 46735,
+    "api_call_count": 75
+  },
+  "redaction": {
+    "replacements": 22,
+    "layers": {
+      "betterleaks": 3,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 19,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 1
+  }
+}
