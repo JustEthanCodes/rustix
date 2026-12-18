@@ -722,13 +722,15 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
         if let Some(file) = &error_file {
             push_remap(&mut remaps, &mut remap_count, file.descriptor(), 2);
         }
-        // Kernels without syscall 50 preserve unrelated inherited
-        // descriptors, so the child would also keep this pipe's read end
-        // at its original descriptor — a live reader that keeps this
-        // stage's writer from observing EPIPE once the next stage exits.
-        // Repoint that inherited slot at the write-side description (an
-        // extra reference released at process exit); syscall 50 closes
-        // the slot itself, making the pair redundant but harmless there.
+        // Every parent descriptor open at spawn is inherited, so without
+        // this pair the child would also keep this pipe's read end at its
+        // original descriptor — a live reader that keeps this stage's
+        // writer from observing EPIPE once the next stage exits. Repoint
+        // that inherited slot at the write-side description (an extra
+        // reference released at process exit). Under syscall 50 the slot
+        // is a remap target and survives close_unmapped, so the child
+        // keeps a write-side duplicate either way; harmless, since every
+        // reference closes with the process.
         if let Some(read) = &next_read
             && let Some(write_side) = next_write.as_ref().or(output_file.as_ref())
         {

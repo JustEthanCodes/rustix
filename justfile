@@ -158,10 +158,6 @@ image-budget: build
 test:
     RUST_MIN_STACK=67108864 cargo test --locked --workspace --lib
 
-# Re-run host tests on change. Requires cargo-watch (`cargo install cargo-watch`).
-watch-test:
-    RUST_MIN_STACK=67108864 cargo watch --locked -x 'test --workspace --lib'
-
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
 verify: fmt test check image-budget smoke uefi-smoke storage-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
 

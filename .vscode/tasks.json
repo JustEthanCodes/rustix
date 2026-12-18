@@ -26,14 +26,6 @@
       "problemMatcher": []
     },
     {
-      "label": "Rustix: Clippy",
-      "type": "process",
-      "command": "just",
-      "args": ["clippy"],
-      "options": { "cwd": "${workspaceFolder}" },
-      "problemMatcher": []
-    },
-    {
       "label": "Rustix: Build Kernel",
       "type": "process",
       "command": "just",
