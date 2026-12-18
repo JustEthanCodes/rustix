@@ -520,7 +520,18 @@ fn launch_stage(
     use librustix::process::ProcessId;
     // 4 pages: same stack floor as `run_external` (ls peaks past 2).
     let spawn = |candidate: &str| {
-        librustix::process::spawn_path_argv_remap(candidate, argv, envp, 4, remaps)
+        match librustix::process::spawn_path_argv_remap_close_unmapped(
+            candidate, argv, envp, 4, remaps,
+        ) {
+            // Kernels that reported ABI 1.11 before syscall 50 existed
+            // answer ENOSYS; fall back to syscall 48, which preserves
+            // unrelated inherited descriptors. run_pipeline_line keeps
+            // every descriptor the child must not hold out of its table.
+            Err(librustix::Error::NoSys) => {
+                librustix::process::spawn_path_argv_remap(candidate, argv, envp, 4, remaps)
+            }
+            result => result,
+        }
     };
     if program.contains('/') {
         return spawn(program);
@@ -599,10 +610,14 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
         let is_last = index + 1 == stage_count;
         // Pipe to the next stage (created before opening this stage's
         // redirections so failure cleanup closes everything held).
-        let mut next_pipe: Option<(librustix::io::File, librustix::io::File)> = None;
+        let mut next_read: Option<librustix::io::File> = None;
+        let mut next_write: Option<librustix::io::File> = None;
         if !is_last {
             match librustix::io::pipe() {
-                Ok(pair) => next_pipe = Some(pair),
+                Ok((read, write)) => {
+                    next_read = Some(read);
+                    next_write = Some(write);
+                }
                 Err(error) => {
                     failure = Some((index, error));
                     break;
@@ -659,12 +674,35 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
             if let Some(file) = error_file {
                 let _ = file.close();
             }
-            if let Some((read, write)) = next_pipe {
+            if let Some(read) = next_read.take() {
                 let _ = read.close();
+            }
+            if let Some(write) = next_write.take() {
                 let _ = write.close();
             }
             failure = Some((index, error));
             break;
+        }
+
+        // A `>`/`>>` stdout redirection overrides the pipe end: the next
+        // stage's pipe then has no writer and must see EOF. Close the
+        // shell's write copy before spawn so kernels without syscall 50
+        // (which preserve unrelated inherited descriptors) cannot leak
+        // it into the child and delay that EOF until this stage exits.
+        if output_file.is_some() {
+            if let Some(write) = next_write.take() {
+                let _ = write.close();
+            }
+        }
+        // Mirror case for `<` stdin redirection: the previous stage's
+        // pipe read end is overridden, so the child must not inherit it
+        // either — a leaked read end would leave that pipe looking
+        // drained-capable while nobody reads it, hanging the previous
+        // stage on a full pipe instead of failing it like syscall 50.
+        if input_file.is_some() {
+            if let Some(previous) = pending_read.take() {
+                let _ = previous.close();
+            }
         }
 
         let mut remaps = [(0u64, 0u64); 8];
@@ -672,7 +710,7 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
         if let Some(previous) = &pending_read {
             push_remap(&mut remaps, &mut remap_count, previous.descriptor(), 0);
         }
-        if let Some((_, write)) = &next_pipe {
+        if let Some(write) = &next_write {
             push_remap(&mut remaps, &mut remap_count, write.descriptor(), 1);
         }
         if let Some(file) = &input_file {
@@ -683,6 +721,25 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
         }
         if let Some(file) = &error_file {
             push_remap(&mut remaps, &mut remap_count, file.descriptor(), 2);
+        }
+        // Every parent descriptor open at spawn is inherited, so without
+        // this pair the child would also keep this pipe's read end at its
+        // original descriptor — a live reader that keeps this stage's
+        // writer from observing EPIPE once the next stage exits. Repoint
+        // that inherited slot at the write-side description (an extra
+        // reference released at process exit). Under syscall 50 the slot
+        // is a remap target and survives close_unmapped, so the child
+        // keeps a write-side duplicate either way; harmless, since every
+        // reference closes with the process.
+        if let Some(read) = &next_read
+            && let Some(write_side) = next_write.as_ref().or(output_file.as_ref())
+        {
+            push_remap(
+                &mut remaps,
+                &mut remap_count,
+                write_side.descriptor(),
+                read.descriptor(),
+            );
         }
         let argv = &stage.argv[..stage.argc];
         let launched = launch_stage(argv[0], argv, envp, &remaps[..remap_count], path_env);
@@ -717,17 +774,21 @@ fn run_pipeline_line(line: &str, args: &librustix::process::InitialArgs<'_>) {
                     }
                     None => {}
                 }
-                if let Some((read, write)) = next_pipe.take() {
+                if let Some(read) = next_read.take() {
                     // Shell keeps only the read end for the next stage;
                     // closing its write copy now is what lets the next
                     // stage observe EOF when this stage exits.
-                    let _ = write.close();
+                    if let Some(write) = next_write.take() {
+                        let _ = write.close();
+                    }
                     pending_read = Some(read);
                 }
             }
             Err(error) => {
-                if let Some((read, write)) = next_pipe.take() {
+                if let Some(read) = next_read.take() {
                     let _ = read.close();
+                }
+                if let Some(write) = next_write.take() {
                     let _ = write.close();
                 }
                 failure = Some((index, error));

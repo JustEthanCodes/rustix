@@ -72,6 +72,7 @@ probe-storage-write = ["probe-storage"]
 probe-storage-rwfs-prepare = ["probe-storage-write"]
 probe-storage-rwfs-verify = ["probe-storage-write"]
 probe-storage-rwfs-format = ["probe-storage-write"]
+probe-storage-rwfs-powercut = ["probe-storage-write"]
 # Explicitly enabled only by the QEMU interactive runner; this driver is not a generic PCI path.
 qemu-storage = []
 boot-userspace = []

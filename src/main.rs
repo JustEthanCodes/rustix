@@ -135,9 +135,23 @@ compile_error!("the storage probe must run as an isolated no-default-features im
     all(
         feature = "probe-storage-rwfs-verify",
         feature = "probe-storage-rwfs-format"
+    ),
+    all(
+        feature = "probe-storage-rwfs-prepare",
+        feature = "probe-storage-rwfs-powercut"
+    ),
+    all(
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
+    ),
+    all(
+        feature = "probe-storage-rwfs-format",
+        feature = "probe-storage-rwfs-powercut"
     )
 ))]
-compile_error!("RWFS prepare, format, and verify probes must run as separate kernel images");
+compile_error!(
+    "RWFS prepare, format, verify, and power-cut probes must run as separate kernel images"
+);
 
 #[cfg(all(
     feature = "qemu-storage",
@@ -2935,6 +2949,7 @@ struct ActiveUserProcessSyscallContext {
 struct ProcessTaskSlot {
     occupied: bool,
     root_owned: bool,
+    reaping: bool,
     regions: core::mem::MaybeUninit<rustix_kernel::process::UserRegionTable>,
     context: core::mem::MaybeUninit<ActiveUserProcessSyscallContext>,
 }
@@ -2944,6 +2959,7 @@ impl ProcessTaskSlot {
     const EMPTY: Self = Self {
         occupied: false,
         root_owned: false,
+        reaping: false,
         regions: core::mem::MaybeUninit::uninit(),
         context: core::mem::MaybeUninit::uninit(),
     };
@@ -3195,6 +3211,7 @@ extern "C" fn dispatch_active_user_process_syscall(
         envp_address,
         remap_address,
         remap_count,
+        close_unmapped,
     } = request
     {
         return dispatch_user_spawn_path_argv_remap(
@@ -3205,6 +3222,7 @@ extern "C" fn dispatch_active_user_process_syscall(
             envp_address,
             remap_address,
             remap_count,
+            close_unmapped,
         );
     }
     if let SyscallRequest::ExecPathArgv {
@@ -3600,10 +3618,13 @@ fn dispatch_user_spawn(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by child preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[], &[]);
+    let result = spawn_child_process(state, roots, image, stack_pages, &[], &[], &[], false);
     switch_kernel_to_process_root(state, roots);
     match result {
         Ok(pid) => pid as i64,
@@ -6048,6 +6069,11 @@ fn dispatch_user_sudo_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     // SAFETY: Process table remains live for this synchronous dispatch.
     let Some(caller) = (unsafe { &*state.process_table }).credentials(state.process_id) else {
         return SyscallError::Io.return_value();
@@ -6109,6 +6135,9 @@ fn dispatch_user_sudo_exec(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     // Phase 1: authenticate + audit + elevate. On any failure here the
     // caller is still itself and the kernel root simply switches back.
@@ -6345,7 +6374,7 @@ fn dispatch_user_spawn_path(
     path_address: u64,
     stack_pages: usize,
 ) -> i64 {
-    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[], &[])
+    dispatch_user_spawn_path_inner(state_ptr, path_address, stack_pages, &[], &[], &[], false)
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -6385,13 +6414,13 @@ fn dispatch_user_spawn_path_argv(
         &argv[..argc],
         &envp[..envc],
         &[],
+        false,
     )
 }
 
-/// Spawn by path with argv/env plus spawn-time descriptor remaps
-/// (syscall 48): the child's inherited descriptor table is adjusted
-/// by the copied `(source, target)` pairs before the task is
-/// published (see `ProcessTable::apply_descriptor_remap`).
+/// Spawn by path with argv/env and descriptor remaps. Syscall 48 preserves
+/// unrelated inherited descriptors; syscall 50 additionally closes inherited
+/// descriptors above 2 that are not remap targets before publishing the task.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 #[allow(clippy::too_many_arguments)]
 fn dispatch_user_spawn_path_argv_remap(
@@ -6402,6 +6431,7 @@ fn dispatch_user_spawn_path_argv_remap(
     envp_address: u64,
     remap_address: u64,
     remap_count: usize,
+    close_unmapped: bool,
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -6440,6 +6470,7 @@ fn dispatch_user_spawn_path_argv_remap(
         &argv[..argc],
         &envp[..envc],
         &pairs[..remap_count],
+        close_unmapped,
     )
 }
 
@@ -6451,6 +6482,7 @@ fn dispatch_user_spawn_path_inner(
     argv: &[&[u8]],
     envp: &[&[u8]],
     remaps: &[(u64, u64)],
+    close_unmapped: bool,
 ) -> i64 {
     use rustix_kernel::syscall::SyscallError;
 
@@ -6484,13 +6516,25 @@ fn dispatch_user_spawn_path_inner(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by child preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let result = load_path_image(state, cwd, path).and_then(|image_length| {
         let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
         let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
-        spawn_child_process(state, roots, image, stack_pages, argv, envp, remaps)
-            .map(|pid| pid as i64)
-            .map_err(|error| error)
+        spawn_child_process(
+            state,
+            roots,
+            image,
+            stack_pages,
+            argv,
+            envp,
+            remaps,
+            close_unmapped,
+        )
+        .map(|pid| pid as i64)
+        .map_err(|error| error)
     });
     switch_kernel_to_process_root(state, roots);
     match result {
@@ -6565,6 +6609,11 @@ fn dispatch_user_exec_path_inner(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     let (path_buffer, path_len) = match copy_user_path(state, path_address) {
         Ok(value) => value,
         Err(error) => return error.return_value(),
@@ -6589,6 +6638,9 @@ fn dispatch_user_exec_path_inner(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let loaded = load_path_image(state, cwd, path);
     let image_length = match loaded {
@@ -6637,6 +6689,11 @@ fn dispatch_user_exec(
     let Some(state) = (unsafe { state_ptr.as_ref() }) else {
         return SyscallError::Io.return_value();
     };
+    // Replacement reaps through the slot table; mirror the spawn
+    // dispatchers' guard so a slotless context fails explicitly.
+    if state.slots.is_null() {
+        return SyscallError::NotSupported.return_value();
+    }
     if let Err(error) = copy_user_image_to_staging(state, image_address, image_length) {
         return error.return_value();
     }
@@ -6652,6 +6709,9 @@ fn dispatch_user_exec(
             >>();
     let state = unsafe { &mut *state_ptr };
     let roots = unsafe { &mut *roots_ptr };
+    // Reaping may switch back to the active process root, so do it before the
+    // kernel-root transition required by replacement preparation.
+    reap_supervisor_orphan_processes(state, roots);
     switch_process_to_kernel_root(state, roots);
     let staging = core::ptr::addr_of_mut!(SPAWN_IMAGE_STAGING).cast::<u8>();
     let image = unsafe { core::slice::from_raw_parts(staging.cast_const(), image_length) };
@@ -6828,6 +6888,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
     argv: &[&[u8]],
     envp: &[&[u8]],
     remaps: &[(u64, u64)],
+    close_unmapped: bool,
 ) -> Result<u64, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::paging::CachePolicy;
     use rustix_kernel::process::UserProgramPrepareErrorKind;
@@ -6858,14 +6919,20 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
         }
         Err(_) => return Err(SyscallError::InvalidArgument),
     };
-    // Spawn-time descriptor remaps run on the inherited child record
-    // before any task/root work; failure rolls the child record back
-    // exactly like a preparation failure below.
-    if !remaps.is_empty() {
-        if let Err(error) = process_table.apply_descriptor_remap(child_id, remaps) {
-            rollback_unstarted_child(process_table, state.process_id, child_id);
-            return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
-        }
+    // Spawn-time descriptor remaps run before any task/root work; syscall 50
+    // additionally opts into closing inherited descriptors above 2 that are
+    // not remap targets. Failure rolls the child record back exactly like a
+    // preparation failure below.
+    let descriptor_result = if close_unmapped {
+        process_table.apply_descriptor_remap_close_unmapped(child_id, remaps)
+    } else if !remaps.is_empty() {
+        process_table.apply_descriptor_remap(child_id, remaps)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = descriptor_result {
+        rollback_unstarted_child(process_table, state.process_id, child_id);
+        return Err(rustix_kernel::syscall::descriptor_error_to_syscall(error));
     }
     let mut select_cache = |mapping: rustix_kernel::paging::ValidatedMappingRange| {
         mapping
@@ -7041,6 +7108,7 @@ fn spawn_child_process<M: rustix_kernel::paging::CandidatePageTableMemory>(
             },
         ));
         core::ptr::addr_of_mut!(slot.root_owned).write(true);
+        core::ptr::addr_of_mut!(slot.reaping).write(false);
         core::ptr::addr_of_mut!(slot.occupied).write(true);
     }
     Ok(child_id.as_u64())
@@ -7080,6 +7148,111 @@ fn destroy_spawned_child_root<M: rustix_kernel::paging::CandidatePageTableMemory
         .map_err(|_| "inactive spawned process root teardown failed")?;
     slot.root_owned = false;
     Ok(())
+}
+
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn reap_supervisor_orphan_processes<M: rustix_kernel::paging::CandidatePageTableMemory>(
+    state: &ActiveUserProcessSyscallContext,
+    roots: &mut rustix_kernel::paging::ProcessAddressSpaceRoots<'_, '_, '_, M>,
+) {
+    use rustix_kernel::process::{WaitResult, KERNEL_PROCESS_ID};
+
+    let state_ptr = core::ptr::from_ref(state);
+    let process_table_ptr = state.process_table;
+    let slots_ptr = state.slots;
+    let runtime_pointer = state.runtime_pointer;
+    let candidate_pointer = state.kernel_candidate;
+    let allocator_pointer = state
+        .allocator
+        .cast::<rustix_kernel::frame::FrameAllocator>();
+    if process_table_ptr.is_null()
+        || slots_ptr.is_null()
+        || runtime_pointer.is_null()
+        || candidate_pointer.is_null()
+        || allocator_pointer.is_null()
+    {
+        halt_forever();
+    }
+
+    // Slot zero belongs to the boot-created initial process. Only adopted
+    // children can be reclaimed here; normal children stay waitable by their
+    // process parent and are torn down by that parent's wait path.
+    for index in 1..rustix_kernel::process::MAX_PROCESSES {
+        let slot_ptr = unsafe { slots_ptr.add(index) };
+        if !unsafe { core::ptr::addr_of!((*slot_ptr).occupied).read() }
+            || unsafe { core::ptr::addr_of!((*slot_ptr).reaping).read() }
+        {
+            continue;
+        }
+        let child_context = unsafe {
+            core::ptr::addr_of!((*slot_ptr).context).cast::<ActiveUserProcessSyscallContext>()
+        };
+        let child_pid = unsafe { core::ptr::addr_of!((*child_context).process_id).read() };
+        if !matches!(
+            unsafe { (&*process_table_ptr).peek_wait(KERNEL_PROCESS_ID, child_pid.as_u64()) },
+            Ok(WaitResult::Exited { pid, .. }) if pid == child_pid
+        ) {
+            continue;
+        }
+
+        // Claim this orphan before blocking so another process's spawn path
+        // cannot concurrently attempt to reclaim the same task context.
+        unsafe { core::ptr::addr_of_mut!((*slot_ptr).reaping).write(true) };
+        let child_task_slot = unsafe { core::ptr::addr_of!((*child_context).task_slot).read() };
+        let Some(child_thread) = (unsafe {
+            crate::kernel_threads::process_task_thread(runtime_pointer, child_task_slot)
+        }) else {
+            halt_forever();
+        };
+
+        switch_process_to_kernel_root(unsafe { &*state_ptr }, roots);
+        if !unsafe { crate::kernel_threads::wait_for_task_exit(runtime_pointer, child_thread) } {
+            halt_forever();
+        }
+        let allocator = unsafe { &mut *allocator_pointer };
+        let child_slot = unsafe { &mut *slot_ptr };
+        if destroy_spawned_child_root(roots, allocator, child_slot).is_err() {
+            halt_forever();
+        }
+        let Some(candidate) = (unsafe {
+            candidate_pointer
+                .cast::<rustix_kernel::paging::CandidatePageTables<
+                    '_,
+                    LimineHhdmCandidateMemory<'_>,
+                >>()
+                .as_mut()
+        }) else {
+            halt_forever();
+        };
+        if unsafe {
+            crate::kernel_threads::reap_exited_process_task(
+                runtime_pointer,
+                candidate,
+                allocator,
+                child_thread,
+            )
+        }
+        .is_err()
+        {
+            halt_forever();
+        }
+        if !matches!(
+            unsafe { (&mut *process_table_ptr).reap_exited(KERNEL_PROCESS_ID, child_pid) },
+            Ok(WaitResult::Exited { pid, .. }) if pid == child_pid
+        ) {
+            halt_forever();
+        }
+        unsafe {
+            core::ptr::addr_of_mut!((*slot_ptr).reaping).write(false);
+            core::ptr::addr_of_mut!((*slot_ptr).occupied).write(false);
+        }
+        kprintln!(
+            "adopted orphan process resources reclaimed: pid={}",
+            child_pid.as_u64()
+        );
+        switch_kernel_to_process_root(unsafe { &*state_ptr }, roots);
+        restore_active_user_entry_for(state_ptr);
+    }
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -8106,6 +8279,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
             },
         ));
         core::ptr::addr_of_mut!(init_slot.root_owned).write(true);
+        core::ptr::addr_of_mut!(init_slot.reaping).write(false);
         core::ptr::addr_of_mut!(init_slot.occupied).write(true);
     }
     // SAFETY: Slot zero is inside the live, exclusively owned slot array.
@@ -8372,10 +8546,64 @@ fn initialize_qemu_rwfs(
     }
 }
 
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+struct HaltBeforeRwfsRootCommit<D> {
+    inner: D,
+}
+
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+impl<D: rustix_kernel::block::BlockDevice> rustix_kernel::block::BlockDevice
+    for HaltBeforeRwfsRootCommit<D>
+{
+    fn geometry(&self) -> rustix_kernel::block::BlockGeometry {
+        self.inner.geometry()
+    }
+
+    unsafe fn read_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        output: &mut [u8],
+    ) -> Result<(), rustix_kernel::block::BlockIoError> {
+        // SAFETY: The wrapper reports the inner device geometry unchanged and forwards the request.
+        unsafe { self.inner.read_blocks_unchecked(lba, output) }
+    }
+}
+
+#[cfg(feature = "probe-storage-rwfs-powercut")]
+impl<D: rustix_kernel::block::WritableBlockDevice> rustix_kernel::block::WritableBlockDevice
+    for HaltBeforeRwfsRootCommit<D>
+{
+    fn is_write_protected(&self) -> bool {
+        self.inner.is_write_protected()
+    }
+
+    fn supports_flush(&self) -> bool {
+        self.inner.supports_flush()
+    }
+
+    unsafe fn write_blocks_unchecked(
+        &mut self,
+        lba: u64,
+        input: &[u8],
+    ) -> Result<(), rustix_kernel::block::BlockIoError> {
+        if lba < 2 && input.starts_with(b"RUSTIXW1") {
+            kprintln!("M7 RWFS power-cut point reached: new root record write is not issued");
+            halt_forever();
+        }
+        // SAFETY: The wrapper reports the inner device geometry unchanged and forwards the request.
+        unsafe { self.inner.write_blocks_unchecked(lba, input) }
+    }
+
+    fn flush(&mut self) -> Result<(), rustix_kernel::block::BlockIoError> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(any(
     feature = "probe-storage-rwfs-prepare",
     feature = "probe-storage-rwfs-verify",
-    feature = "probe-storage-rwfs-format"
+    feature = "probe-storage-rwfs-format",
+    feature = "probe-storage-rwfs-powercut"
 ))]
 fn probe_storage_device(
     pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
@@ -8387,7 +8615,8 @@ fn probe_storage_device(
 ) {
     #[cfg(any(
         feature = "probe-storage-rwfs-prepare",
-        feature = "probe-storage-rwfs-verify"
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
     ))]
     use rustix_kernel::permissions::Credentials;
     #[cfg(any(
@@ -8395,7 +8624,10 @@ fn probe_storage_device(
         feature = "probe-storage-rwfs-format"
     ))]
     use rustix_kernel::rwfs::format_rwfs;
-    #[cfg(feature = "probe-storage-rwfs-verify")]
+    #[cfg(any(
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
+    ))]
     use rustix_kernel::rwfs::mount_rwfs;
 
     let device = pci_inventory.and_then(|inventory| {
@@ -8438,7 +8670,8 @@ fn probe_storage_device(
     };
     #[cfg(any(
         feature = "probe-storage-rwfs-prepare",
-        feature = "probe-storage-rwfs-verify"
+        feature = "probe-storage-rwfs-verify",
+        feature = "probe-storage-rwfs-powercut"
     ))]
     let root_credentials = Credentials {
         uid: 0,
@@ -8525,6 +8758,60 @@ fn probe_storage_device(
         kprintln!("M5b RWFS prepare passed: committed /etc/shadow generation 4");
     }
 
+    #[cfg(feature = "probe-storage-rwfs-powercut")]
+    {
+        let mut filesystem = match mount_rwfs(HaltBeforeRwfsRootCommit { inner: driver }) {
+            Ok(filesystem) => filesystem,
+            Err(error) => {
+                kprintln!("RWFS power-cut probe failed to mount volume: {:?}", error);
+                halt_forever();
+            }
+        };
+        let etc = match filesystem.lookup(filesystem.root_node(), "etc", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!("RWFS power-cut probe failed to look up /etc: {:?}", error);
+                halt_forever();
+            }
+        };
+        let shadow = match filesystem.lookup(etc, "shadow", root_credentials) {
+            Ok(node) => node,
+            Err(error) => {
+                kprintln!(
+                    "RWFS power-cut probe failed to look up /etc/shadow: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        let mut current = [0; 32];
+        let read = match filesystem.read_file(shadow, root_credentials, 0, &mut current) {
+            Ok(read) => read,
+            Err(error) => {
+                kprintln!(
+                    "RWFS power-cut probe failed to read prior contents: {:?}",
+                    error
+                );
+                halt_forever();
+            }
+        };
+        if filesystem.generation() != 4 || &current[..read] != b"new credential data" {
+            kprintln!("RWFS power-cut probe did not find the expected generation 4 base state");
+            halt_forever();
+        }
+        if let Err(error) =
+            filesystem.replace_file(shadow, root_credentials, b"interrupted credential data")
+        {
+            kprintln!(
+                "RWFS power-cut probe failed before its root-commit cut: {:?}",
+                error
+            );
+            halt_forever();
+        }
+        kprintln!("RWFS power-cut probe unexpectedly completed the replacement");
+        halt_forever();
+    }
+
     #[cfg(feature = "probe-storage-rwfs-verify")]
     {
         let mut filesystem = match mount_rwfs(driver) {
@@ -8595,7 +8882,8 @@ fn probe_storage_device(
     not(any(
         feature = "probe-storage-rwfs-prepare",
         feature = "probe-storage-rwfs-verify",
-        feature = "probe-storage-rwfs-format"
+        feature = "probe-storage-rwfs-format",
+        feature = "probe-storage-rwfs-powercut"
     ))
 ))]
 fn probe_storage_device(
@@ -8606,9 +8894,9 @@ fn probe_storage_device(
     virtual_address_bits: u8,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
 ) {
-    use rustix_kernel::block::{
-        read_blocks_checked, write_blocks_checked, BlockIoError, WritableBlockDevice,
-    };
+    #[cfg(feature = "probe-storage-write")]
+    use rustix_kernel::block::WritableBlockDevice;
+    use rustix_kernel::block::{read_blocks_checked, write_blocks_checked, BlockIoError};
     use rustix_kernel::rofs::Rofs;
     use rustix_kernel::vfs::ReadOnlyFilesystem;
 

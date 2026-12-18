@@ -1235,14 +1235,13 @@ fn initial_console_descriptors() -> [Option<ProcessDescriptor>; MAX_PROCESS_DESC
 /// Bounded, allocation-free process lifecycle records for the first user slice.
 ///
 /// Exited records remain waitable zombies until their parent calls `try_wait`.
-/// If a parent exits first, its children are reparented to the kernel supervisor
-/// so their exit records remain reapable. This table owns per-process
-/// descriptors (console streams and shared open file descriptions), each
-/// process's current directory and credentials, and descriptor reference
-/// counts; storage
-/// contents and address spaces live elsewhere. Callers opening files must
-/// have already resolved and validated the backend node — this layer tracks
-/// identity, mode, and offset only.
+/// If a parent exits first, its children are reparented to the kernel supervisor,
+/// which must release task and address-space resources before reaping adopted
+/// zombies. This table owns per-process descriptors (console streams and shared
+/// open file descriptions), each process's current directory and credentials,
+/// and descriptor reference counts; storage contents and address spaces live
+/// elsewhere. Callers opening files must have already resolved and validated the
+/// backend node — this layer tracks identity, mode, and offset only.
 pub struct ProcessTable {
     records: [Option<ProcessRecord>; MAX_PROCESSES],
     descriptions: [Option<OpenDescriptionRecord>; MAX_OPEN_FILE_DESCRIPTIONS],
@@ -1296,7 +1295,9 @@ impl ProcessTable {
         )
     }
 
-    /// Record an exit status without reclaiming the process identity.
+    /// Record an exit status and reparent children to the kernel supervisor.
+    /// Adopted zombies remain waitable until the supervisor has released their
+    /// task and address-space resources and explicitly reaps them.
     pub fn exit(&mut self, pid: ProcessId, status: i32) -> Result<(), ProcessTableError> {
         let index = self
             .records
@@ -2090,6 +2091,29 @@ impl ProcessTable {
         Ok(())
     }
 
+    /// Apply spawn-time remaps, then close inherited descriptors above 2
+    /// unless the descriptor is an explicit remap target. This prevents
+    /// unrelated pipe ends from keeping a pipe readable or writable after
+    /// its intended consumer or producer exits.
+    pub fn apply_descriptor_remap_close_unmapped(
+        &mut self,
+        pid: ProcessId,
+        remaps: &[(u64, u64)],
+    ) -> Result<(), ProcessTableError> {
+        self.apply_descriptor_remap(pid, remaps)?;
+        for descriptor in 3..MAX_PROCESS_DESCRIPTORS {
+            let descriptor = descriptor as u64;
+            if remaps.iter().any(|&(_, target)| target == descriptor) {
+                continue;
+            }
+            match self.close_descriptor(pid, descriptor) {
+                Ok(()) | Err(ProcessTableError::BadFileDescriptor) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
     /// Replace a running process's credentials. Kernel-dispatch use only
     /// (login `verify_credentials`/`sudo_exec` establishment): there is deliberately
     /// no syscall that lets a process change its own identity. Spawn copies
@@ -2311,20 +2335,22 @@ mod tests {
     }
 
     #[test]
-    fn exiting_parent_reparents_children_to_kernel_supervisor() {
+    fn exiting_parent_reparents_exited_orphans_and_keeps_initial_waitable() {
         let mut processes = ProcessTable::new();
         let init = processes.create_initial().unwrap();
         let child = processes.spawn(init).unwrap();
+        processes.exit(child, 7).unwrap();
         processes.exit(init, 0).unwrap();
 
+        assert_eq!(processes.state(child), Some(ProcessState::Exited(7)));
         assert_eq!(
-            processes.try_wait(KERNEL_PROCESS_ID, 0),
+            processes.try_wait(KERNEL_PROCESS_ID, init.as_u64()),
             Ok(WaitResult::Exited {
                 pid: init,
                 status: 0,
             })
         );
-        processes.exit(child, 7).unwrap();
+        assert_eq!(processes.state(init), None);
         assert_eq!(
             processes.try_wait(KERNEL_PROCESS_ID, child.as_u64()),
             Ok(WaitResult::Exited {
@@ -2332,6 +2358,36 @@ mod tests {
                 status: 7,
             })
         );
+        assert_eq!(processes.state(child), None);
+    }
+
+    #[test]
+    fn running_orphan_remains_waitable_when_it_exits_after_parent() {
+        let mut processes = ProcessTable::new();
+        let init = processes.create_initial().unwrap();
+        let child = processes.spawn(init).unwrap();
+        processes.exit(init, 0).unwrap();
+
+        assert_eq!(
+            processes.try_wait(KERNEL_PROCESS_ID, init.as_u64()),
+            Ok(WaitResult::Exited {
+                pid: init,
+                status: 0,
+            })
+        );
+        assert_eq!(processes.state(child), Some(ProcessState::Running));
+
+        processes.exit(child, 7).unwrap();
+
+        assert_eq!(processes.state(child), Some(ProcessState::Exited(7)));
+        assert_eq!(
+            processes.try_wait(KERNEL_PROCESS_ID, child.as_u64()),
+            Ok(WaitResult::Exited {
+                pid: child,
+                status: 7,
+            })
+        );
+        assert_eq!(processes.state(child), None);
     }
 
     #[test]
@@ -2882,6 +2938,82 @@ mod tests {
         assert_eq!(
             processes.pipe_read(child, file_fd, &mut out),
             Err(ProcessTableError::PipeEmpty)
+        );
+    }
+
+    #[test]
+    fn remap_spawn_can_explicitly_close_unmapped_pipe_ends() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let file_fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap_close_unmapped(child, &[(pipe_write, 1), (file_fd, 6)])
+            .unwrap();
+
+        assert!(processes.file_description(child, file_fd).is_none());
+        assert!(processes.file_description(child, pipe_read).is_none());
+        assert!(processes.file_description(child, pipe_write).is_none());
+        assert!(processes.file_description(child, 1).is_some());
+        assert!(processes.file_description(child, 6).is_some());
+        assert!(processes.file_description(parent, file_fd).is_some());
+
+        processes.close_descriptor(parent, pipe_read).unwrap();
+        assert_eq!(
+            processes.pipe_write(child, 1, b"x"),
+            Err(ProcessTableError::PipeClosed)
+        );
+    }
+
+    #[test]
+    fn remap_spawn_preserves_other_inherited_descriptors() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let file_fd = processes
+            .open_file(parent, FileBackend::Rwfs, 7, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap(child, &[(pipe_write, 1)])
+            .unwrap();
+
+        assert!(processes.file_description(child, file_fd).is_some());
+        assert_eq!(processes.pipe_write(child, pipe_write, b"x"), Ok(1));
+        let mut byte = [0];
+        assert_eq!(processes.pipe_read(child, pipe_read, &mut byte), Ok(1));
+        assert_eq!(byte, [b'x']);
+        assert_eq!(processes.pipe_write(child, 1, b"y"), Ok(1));
+    }
+
+    #[test]
+    fn close_unmapped_without_remaps_closes_all_nonstandard_descriptors() {
+        let mut processes = ProcessTable::new();
+        let parent = processes.create_initial().unwrap();
+        let inherited_file = processes
+            .open_file(parent, FileBackend::Rwfs, 11, true, true)
+            .unwrap();
+        let (pipe_read, pipe_write) = processes.create_pipe(parent).unwrap();
+        let child = processes.spawn(parent).unwrap();
+
+        processes
+            .apply_descriptor_remap_close_unmapped(child, &[])
+            .unwrap();
+
+        assert!(processes.file_description(child, inherited_file).is_none());
+        let mut byte = [0];
+        assert_eq!(
+            processes.pipe_read(child, pipe_read, &mut byte),
+            Err(ProcessTableError::BadFileDescriptor)
+        );
+        assert_eq!(
+            processes.pipe_write(child, pipe_write, b"x"),
+            Err(ProcessTableError::BadFileDescriptor)
         );
     }
 

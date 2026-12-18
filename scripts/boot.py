@@ -56,6 +56,9 @@ LIMINE_ARCHIVE_URL = (
     f"v{LIMINE_VERSION}/{LIMINE_ARCHIVE_NAME}"
 )
 KERNEL = CARGO_TARGET_DIR / "x86_64-unknown-none" / "release" / "rustix"
+# LBA of the original /etc/shadow data extent written by the deterministic
+# RWFS prepare probe; the power-cut smoke verifies that committed sector stays intact.
+RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA = 131
 ISO_ROOT = TARGET_DIR / "rustix-iso-root"
 ISO_PATH = TARGET_DIR / "rustix.iso"
 
@@ -427,6 +430,8 @@ def smoke_test(
     device_arguments: tuple[str, ...] = (),
     uefi: bool = False,
     cpu_model: str | None = None,
+    expect_prompt: bool = True,
+    kill_on_markers: bool = False,
 ) -> None:
     qemu = require_tool("qemu-system-x86_64")
     if not ISO_PATH.is_file():
@@ -471,9 +476,10 @@ def smoke_test(
         "kernel HHDM aliases validated: text/rodata R/NX, data RW/NX, PAT preserved",
         "page-table transition passed:",
         "kernel heap probe passed: bootstrap exhaustion, frame-backed growth, reuse",
-        "crabshell: ready (",
-        "root@rustix:/home/rustix# ",
-    ) + additional_expected
+    )
+    if expect_prompt:
+        expected += ("crabshell: ready (", "root@rustix:/home/rustix# ")
+    expected += additional_expected
     tlb_flush_markers = (
         "page-table transition: global TLB flushed via CR4.PGE toggle",
         "page-table transition: CR4.PGE clear; CR3 reload flushed active translations",
@@ -481,8 +487,8 @@ def smoke_test(
 
     # The kernel idles at the shell prompt after printing its markers, so QEMU
     # would otherwise run until the timeout on every smoke. Poll the serial log
-    # and terminate as soon as the expected state is reached; the timeout still
-    # bounds a hung or failed boot.
+    # and stop as soon as the expected state is reached; selected crash probes
+    # deliberately hard-kill QEMU at their marker instead of allowing cleanup.
     process = subprocess.Popen(command, cwd=ROOT)
     deadline = time.monotonic() + timeout
     markers_found = False
@@ -500,7 +506,10 @@ def smoke_test(
                 break
         time.sleep(0.2)
 
-    if markers_found:
+    if markers_found and kill_on_markers:
+        process.kill()
+        process.wait()
+    elif markers_found:
         process.terminate()
         try:
             process.wait(timeout=5)
@@ -540,6 +549,9 @@ def uefi_smoke_test(
     extra_expected: tuple[str, ...] = (),
     device_arguments: tuple[str, ...] = (),
     cpu_model: str | None = None,
+    *,
+    expect_prompt: bool = True,
+    kill_on_markers: bool = False,
 ) -> None:
     firmware, variables_template = find_ovmf_firmware()
     expected_madt = (
@@ -563,6 +575,8 @@ def uefi_smoke_test(
             device_arguments=device_arguments,
             uefi=True,
             cpu_model=cpu_model,
+            expect_prompt=expect_prompt,
+            kill_on_markers=kill_on_markers,
         )
         return
 
@@ -588,6 +602,8 @@ def uefi_smoke_test(
             device_arguments=device_arguments,
             uefi=True,
             cpu_model=cpu_model,
+            expect_prompt=expect_prompt,
+            kill_on_markers=kill_on_markers,
         )
 
 
@@ -1163,7 +1179,7 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
             device_arguments,
         )
         with disk_image.open("rb") as image:
-            image.seek(131 * 512)
+            image.seek(RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA * 512)
             expected_sector = expected_contents + bytes(512 - len(expected_contents))
             if image.read(512) != expected_sector:
                 raise BuildError("the replaced /etc/shadow data extent did not persist after reboot")
@@ -1187,12 +1203,76 @@ def rwfs_storage_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the RWFS smoke.")
 
 
+def rwfs_power_loss_smoke_workflow(timeout: int) -> None:
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-rwfs-powercut-smoke.img"
+    expected_contents = b"new credential data"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image)
+        device_arguments = rwfs_device_arguments(disk_image)
+
+        build_kernel(("probe-storage-rwfs-prepare",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS prepare passed: committed /etc/shadow generation 4",),
+            device_arguments,
+        )
+
+        build_kernel(("probe-storage-rwfs-powercut",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M7 RWFS power-cut point reached: new root record write is not issued",),
+            device_arguments,
+            expect_prompt=False,
+            kill_on_markers=True,
+        )
+
+        build_kernel(("probe-storage-rwfs-verify",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("M5b RWFS reboot/remount verified: /etc/shadow generation 4",),
+            device_arguments,
+        )
+        with disk_image.open("rb") as image:
+            image.seek(RWFS_POWER_CUT_PRIOR_SHADOW_DATA_LBA * 512)
+            expected_sector = expected_contents + bytes(512 - len(expected_contents))
+            if image.read(512) != expected_sector:
+                raise BuildError("the prior /etc/shadow data extent changed during the interrupted replacement")
+        print("M7 RWFS abrupt QEMU interruption recovered the old committed generation and contents.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"RWFS power-loss smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"RWFS power-loss smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the RWFS power-loss smoke.")
+
+
 def run_qemu_persistent_shell(
     disk_image: Path,
     firmware: Path,
     variables_template: Path | None,
-    commands: tuple[tuple[str, str], ...],
+    commands: tuple[tuple[str, str | None], ...],
     timeout: int,
+    *,
+    interrupt_command: str | None = None,
+    interrupt_ready_marker: str | None = None,
+    login_credentials: tuple[str, str] | None = None,
+    cpu_max: bool = False,
 ) -> str:
     if not ISO_PATH.is_file():
         raise BuildError("boot image not found for the persistent shell smoke")
@@ -1200,28 +1280,28 @@ def run_qemu_persistent_shell(
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
 
-    command = [
-        require_tool("qemu-system-x86_64"),
-        "-machine",
-        "q35",
-        "-m",
-        "256M",
-        "-cdrom",
-        str(ISO_PATH),
-        "-boot",
-        "d",
-        "-display",
-        "none",
-        "-monitor",
-        "none",
-        "-chardev",
-        f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
-        "-serial",
-        "chardev:serial0",
-        "-no-reboot",
-        "-no-shutdown",
-        *rwfs_device_arguments(disk_image),
-    ]
+    command = [require_tool("qemu-system-x86_64"), "-machine", "q35", "-m", "256M"]
+    if cpu_max:
+        command.extend(("-cpu", "max"))
+    command.extend(
+        (
+            "-cdrom",
+            str(ISO_PATH),
+            "-boot",
+            "d",
+            "-display",
+            "none",
+            "-monitor",
+            "none",
+            "-chardev",
+            f"socket,id=serial0,host=127.0.0.1,port={port},server=on,wait=off",
+            "-serial",
+            "chardev:serial0",
+            "-no-reboot",
+            "-no-shutdown",
+            *rwfs_device_arguments(disk_image),
+        )
+    )
 
     def run_with_firmware(arguments: tuple[str, ...]) -> str:
         process = subprocess.Popen(
@@ -1269,18 +1349,40 @@ def run_qemu_persistent_shell(
                     )
                 search_offset = match + len(encoded)
 
-            wait_for("root@rustix:/home/rustix# ")
+            if login_credentials is None:
+                prompt = "root@rustix:/home/rustix# "
+            else:
+                wait_for("rustix-init: account password set for rustix")
+                wait_for("rustix login: ")
+                connection.sendall(login_credentials[0].encode("ascii") + b"\r")
+                wait_for("Password: ")
+                connection.sendall(login_credentials[1].encode("ascii") + b"\r")
+                wait_for("login: verified uid 1000")
+                prompt = "rustix@rustix:/home/rustix# "
+            wait_for(prompt)
             decoded = output.decode("latin-1")
-            for marker in (
-                "persistent RWFS mounted: generation",
-                "crabshell: ready (standard paths are persistent RWFS; ramfs uses volatile RAM)",
-            ):
+            expected_boot_markers = ["persistent RWFS mounted: generation"]
+            if login_credentials is None:
+                expected_boot_markers.append(
+                    "crabshell: ready (standard paths are persistent RWFS; ramfs uses volatile RAM)"
+                )
+            else:
+                expected_boot_markers.append("login: shadow read denied for uid 1000")
+            for marker in expected_boot_markers:
                 if marker not in decoded:
                     raise BuildError(f"normal boot missed {marker!r}:\n{decoded}")
             for line, expected in commands:
                 connection.sendall(line.encode("ascii") + b"\r")
-                wait_for(expected)
-                wait_for("root@rustix:/home/rustix# ")
+                wait_for(line)
+                if line == interrupt_command:
+                    if interrupt_ready_marker is None:
+                        raise BuildError("Ctrl+C smoke command requires a foreground readiness marker")
+                    wait_for(interrupt_ready_marker)
+                    connection.sendall(b"\x03")
+                    wait_for("^C")
+                if expected is not None:
+                    wait_for(expected)
+                wait_for(prompt)
             return output.decode("latin-1")
         finally:
             if connection is not None:
@@ -1395,6 +1497,128 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the normal-boot RWFS smoke.")
 
 
+def shell_pipeline_smoke_workflow(timeout: int) -> None:
+    """Exercise userspace pipelines, redirection, foreground Ctrl+C, and recovery."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-shell-pipeline-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image)
+        device_arguments = rwfs_device_arguments(disk_image)
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments,
+        )
+
+        build_kernel(("probe-login", "qemu-storage"))
+        build_image()
+        firmware, variables_template = find_ovmf_firmware()
+        output = run_qemu_persistent_shell(
+            disk_image,
+            firmware,
+            variables_template,
+            (
+                ("echo M7_PIPELINE_PROOF | cat -", "M7_PIPELINE_PROOF"),
+                ("echo M7_REDIRECTION_PROOF > m7-pipeline.txt", None),
+                ("cat m7-pipeline.txt", "M7_REDIRECTION_PROOF"),
+                ("echo M7_APPEND_PROOF >> m7-pipeline.txt", None),
+                (
+                    "cat m7-pipeline.txt",
+                    "M7_REDIRECTION_PROOF\nM7_APPEND_PROOF",
+                ),
+                ("stat /usr/bin/editt", "size:"),
+                (
+                    "cat - < /usr/bin/editt | cat - > m7-pipeline-large.txt",
+                    None,
+                ),
+                (
+                    "sha256sum /usr/bin/editt m7-pipeline-large.txt",
+                    "m7-pipeline-large.txt",
+                ),
+                (
+                    "cat /usr/bin/editt | true",
+                    "cat: /usr/bin/editt: broken pipe",
+                ),
+                ("sleep --verbose 30", "rustix-shell: sleep exited 130"),
+                ("pwd", "\n/home/rustix\n"),
+            ),
+            timeout,
+            interrupt_command="sleep --verbose 30",
+            interrupt_ready_marker="sleep: started",
+            login_credentials=("rustix", "rustix-dev"),
+            cpu_max=True,
+        )
+        size_label = "size: "
+        size_start = output.find(size_label)
+        size_end = output.find(" bytes", size_start)
+        if size_start < 0 or size_end < 0:
+            raise BuildError("the large pipeline fixture did not report its file size")
+        try:
+            source_size = int(output[size_start + len(size_label):size_end])
+        except ValueError as error:
+            raise BuildError("the large pipeline fixture reported an invalid file size") from error
+        if source_size <= 4096:
+            raise BuildError(f"the large pipeline fixture is only {source_size} bytes, not larger than pipe capacity")
+
+        hashes: dict[str, str] = {}
+        for line in output.splitlines():
+            for path in ("/usr/bin/editt", "m7-pipeline-large.txt"):
+                suffix = f"  {path}"
+                if line.endswith(suffix):
+                    digest = line[:-len(suffix)]
+                    if len(digest) == 64 and all(char in "0123456789abcdef" for char in digest):
+                        hashes[path] = digest
+        source_hash = hashes.get("/usr/bin/editt")
+        copy_hash = hashes.get("m7-pipeline-large.txt")
+        if source_hash is None or copy_hash is None or source_hash != copy_hash:
+            raise BuildError(
+                f"large pipeline output checksum mismatch: {hashes!r}\nSerial transcript:\n{output}"
+            )
+        if "rustix-shell: sleep exited 130" not in output:
+            raise BuildError("foreground Ctrl+C did not report the sleep child's status 130")
+        if "adopted orphan process resources reclaimed: pid=" not in output:
+            raise BuildError("the smoke did not observe supervisor cleanup of the adopted orphan")
+        unexpected_shell_output = [
+            line
+            for line in output.splitlines()
+            if line.startswith("rustix-shell:") and line != "rustix-shell: sleep exited 130"
+        ]
+        unexpected_cat_output = [
+            line
+            for line in output.splitlines()
+            if line.startswith("cat:") and line != "cat: /usr/bin/editt: broken pipe"
+        ]
+        unexpected_shell_output.extend(unexpected_cat_output)
+        if unexpected_shell_output:
+            raise BuildError(
+                "userspace pipeline or redirection reported an error:\n"
+                + "\n".join(unexpected_shell_output)
+                + "\nSerial transcript:\n"
+                + output
+            )
+        print("QEMU userspace pipeline, redirection, foreground Ctrl+C, child status, and shell recovery smoke passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"userspace shell pipeline smoke failed ({failure}); restoring the default image also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"userspace shell pipeline smoke failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the userspace shell pipeline smoke.")
+
+
 def random_smoke_workflow(timeout: int) -> None:
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     try:
@@ -1449,7 +1673,7 @@ def process_smoke_workflow(timeout: int) -> None:
             "rustix-spawner: nested spawn/wait reuse passed five rounds",
             "rustix-spawner: leaving one orphan for kernel reap",
             "rustix-init: nested spawn and slot reuse verified",
-            "orphaned process reaped by kernel supervisor: pid=",
+            "adopted orphan process resources reclaimed: pid=",
             "rustix-exec: pre-exec image running",
             "rustix-exec: failed exec left original image usable",
             "rustix-exec: replacement image entered ring 3 with zeroed stack",
@@ -2252,10 +2476,11 @@ def login_smoke_workflow(timeout: int) -> None:
 
 def power_smoke_workflow(timeout: int) -> None:
     """Root-only power_control (syscall 32) end to end: a uid-1000 login
-    session is denied a direct `shutdown`, then `sudo reboot` (password
-    re-verified in-kernel) flushes and resets the platform — proven by the
-    second boot reaching init again on the same socket — and a second run
-    proves `sudo shutdown` makes QEMU exit via ACPI S5."""
+    session is denied a direct `shutdown`, writes a marker to RWFS, then
+    `sudo reboot` (password re-verified in-kernel) flushes and resets the
+    platform. The second boot reaches init again on the same socket and reads
+    the marker back from the same disk; a second run proves `sudo shutdown`
+    makes QEMU exit via ACPI S5."""
     failure: BuildError | OSError | subprocess.SubprocessError | None = None
     disk_image = TARGET_DIR / "rustix-power-smoke.img"
     try:
@@ -2296,8 +2521,9 @@ def power_smoke_workflow(timeout: int) -> None:
                 wait_for = session.wait_for
                 send_line = session.send_line
 
-                def drive_login() -> None:
-                    wait_for("rustix-init: account password set for rustix")
+                def drive_login(*, wait_for_init_marker: bool = True) -> None:
+                    if wait_for_init_marker:
+                        wait_for("rustix-init: account password set for rustix")
                     wait_for("rustix login: ")
                     send_line("rustix")
                     wait_for("Password: ")
@@ -2311,13 +2537,25 @@ def power_smoke_workflow(timeout: int) -> None:
                     send_line("shutdown")
                     wait_for("shutdown: permission denied")
                     wait_for("rustix@rustix:/home/rustix# ")
+                    send_line(
+                        "echo M7_POWER_REBOOT_PROOF > /home/rustix/m7-power-reboot.txt"
+                    )
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    send_line("cat /home/rustix/m7-power-reboot.txt")
+                    wait_for("M7_POWER_REBOOT_PROOF")
+                    wait_for("rustix@rustix:/home/rustix# ")
                     send_line("sudo reboot")
                     wait_for("[sudo] password for rustix: ")
                     send_line("rustix-dev")
                     wait_for("power control: reboot requested by root")
                     # The FADT reset restarts the guest on the same socket:
-                    # init's password-set marker appears a second time.
+                    # init's marker appears again, and RWFS must still expose
+                    # the file written before the transition.
                     wait_for("rustix-init: account password set for rustix")
+                    drive_login(wait_for_init_marker=False)
+                    send_line("cat /home/rustix/m7-power-reboot.txt")
+                    wait_for("M7_POWER_REBOOT_PROOF")
+                    wait_for("rustix@rustix:/home/rustix# ")
                 elif phase == "shutdown":
                     send_line("sudo shutdown")
                     wait_for("[sudo] password for rustix: ")
@@ -2347,7 +2585,10 @@ def power_smoke_workflow(timeout: int) -> None:
         run_with_ovmf_firmware(
             firmware, variables_template, "ovmf-power-", lambda fw_args: run(fw_args, "shutdown")
         )
-        print("QEMU root-only power control (denied direct shutdown, sudo reboot reset, sudo shutdown S5 exit) passed.")
+        print(
+            "QEMU root-only power control (denied direct shutdown, RWFS persistence across sudo reboot, "
+            "sudo shutdown S5 exit) passed."
+        )
     except (BuildError, OSError, subprocess.SubprocessError) as error:
         failure = error
 
@@ -2658,7 +2899,9 @@ VERIFY_PARALLEL_JOBS = (
     "smoke",
     "uefi-smoke",
     "storage-smoke",
+    "storage-rwfs-powercut-smoke",
     "storage-boot-smoke",
+    "shell-pipeline-smoke",
     "active-map-smoke",
     "thread-smoke",
     "input-smoke",
@@ -2913,10 +3156,21 @@ def main() -> int:
         "storage-rwfs-smoke", help="test RWFS replacement across two OVMF boots on one disposable disk"
     )
     storage_rwfs_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    storage_rwfs_powercut_smoke = subparsers.add_parser(
+        "storage-rwfs-powercut-smoke",
+        help="hard-stop QEMU before RWFS root commit and verify remount recovery",
+    )
+    storage_rwfs_powercut_smoke.add_argument(
+        "--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds"
+    )
     storage_boot_smoke = subparsers.add_parser(
         "storage-boot-smoke", help="verify normal QEMU boots mount a persistent RWFS volume"
     )
     storage_boot_smoke.add_argument("--timeout", type=int, default=30, help="per-boot QEMU time limit in seconds")
+    shell_pipeline_smoke = subparsers.add_parser(
+        "shell-pipeline-smoke", help="verify userspace pipelines, redirection, foreground Ctrl+C, and recovery"
+    )
+    shell_pipeline_smoke.add_argument("--timeout", type=int, default=180, help="per-boot QEMU time limit in seconds")
     random_smoke = subparsers.add_parser(
         "random-smoke", help="test the RDSEED-backed CSPRNG under QEMU's max CPU model"
     )
@@ -3016,10 +3270,18 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             rwfs_storage_smoke_workflow(args.timeout)
+        elif args.command == "storage-rwfs-powercut-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            rwfs_power_loss_smoke_workflow(args.timeout)
         elif args.command == "storage-boot-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             rwfs_boot_smoke_workflow(args.timeout)
+        elif args.command == "shell-pipeline-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            shell_pipeline_smoke_workflow(args.timeout)
         elif args.command == "random-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

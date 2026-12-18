@@ -2482,12 +2482,18 @@ mod tests {
     }
 
     #[test]
-    fn file_replacement_survives_every_injected_write_and_flush_cut() {
+    fn file_replacement_recovers_from_simulated_power_loss_at_every_boundary() {
         let root_credentials = Credentials {
             uid: 0,
             primary_gid: 0,
         };
-        for cut_after in 0..=8 {
+        // `replace_file` costs this many counted device operations (writes
+        // plus flushes); the sweep cuts after each prefix of them. If the
+        // write sequence changes, update this — the boundary assertions
+        // below fail loudly rather than silently flipping.
+        const REPLACE_FILE_OPERATIONS: usize = 8;
+
+        for cut_after in 0..=REPLACE_FILE_OPERATIONS {
             let mut filesystem = format_rwfs(empty_disk()).unwrap();
             filesystem
                 .create_file(
@@ -2504,7 +2510,7 @@ mod tests {
                 .lookup(filesystem.root_node(), "shadow", root_credentials)
                 .unwrap();
             let result = filesystem.replace_file(node, root_credentials, b"new credentials");
-            if cut_after < 8 {
+            if cut_after < REPLACE_FILE_OPERATIONS {
                 assert!(result.is_err(), "cut after operation {cut_after}");
                 assert!(!filesystem.writable());
                 assert_eq!(
@@ -2527,11 +2533,17 @@ mod tests {
             let read = recovered
                 .read_file(node, root_credentials, 0, &mut contents)
                 .unwrap();
-            let expected = if cut_after < 8 {
+            let expected = if cut_after < REPLACE_FILE_OPERATIONS {
                 b"old credentials".as_slice()
             } else {
                 b"new credentials".as_slice()
             };
+            let expected_generation = if cut_after < REPLACE_FILE_OPERATIONS {
+                2
+            } else {
+                3
+            };
+            assert_eq!(recovered.generation(), expected_generation);
             assert_eq!(
                 &contents[..read],
                 expected,
