@@ -1361,7 +1361,7 @@ def run_qemu_persistent_shell(
                 prompt = "rustix@rustix:/home/rustix# "
             wait_for(prompt)
             decoded = output.decode("latin-1")
-            expected_boot_markers = ["persistent RWFS mounted: generation"]
+            expected_boot_markers = ["RWFS mounted: generation"]
             if login_credentials is None:
                 expected_boot_markers.append(
                     "crabshell: ready (standard paths are persistent RWFS; ramfs uses volatile RAM)"
@@ -1457,7 +1457,7 @@ def rwfs_boot_smoke_workflow(timeout: int) -> None:
         )
 
         def mounted_generation(output: str) -> int | None:
-            marker = "persistent RWFS mounted: generation "
+            marker = "RWFS mounted: generation "
             start = output.find(marker)
             if start < 0:
                 return None
@@ -2474,6 +2474,216 @@ def login_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the login test.")
 
 
+def diskutil_device_arguments(root_image: Path, data_image: Path) -> tuple[str, ...]:
+    """Two whole-disk virtio-blk devices; PCI order follows -device order,
+    so disk0 is the boot root and disk1 the blank data volume."""
+    return rwfs_device_arguments(root_image) + (
+        "-drive",
+        f"file={data_image},format=raw,if=none,id=rustix-data",
+        "-device",
+        "virtio-blk-pci,drive=rustix-data,disable-modern=on,queue-size=8",
+    )
+
+
+def diskutil_smoke_workflow(timeout: int) -> None:
+    """Multi-disk diskutil (ABI 1.12) end to end: a uid-1000 login session
+    lists and inspects both virtio-blk devices, is denied `format` without
+    confirmation and as non-root, then `sudo diskutil` formats the blank
+    second disk, mounts it at an existing directory, and proves file I/O
+    routes to that volume; a mounted disk refuses reformatting."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    root_image = TARGET_DIR / "rustix-diskutil-smoke.img"
+    data_image = TARGET_DIR / "rustix-diskutil-data.img"
+    try:
+        root_image.unlink(missing_ok=True)
+        data_image.unlink(missing_ok=True)
+        build_rwfs_image(root_image, sector_count=8192)
+        # The data disk stays blank: the smoke formats it in-guest through
+        # the disk_format syscall rather than on the host.
+        with data_image.open("xb") as image:
+            image.write(bytes(512 * 2048))
+        device_arguments = diskutil_device_arguments(root_image, data_image)
+        # Provision only the root image first, on a single-disk boot.
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            rwfs_device_arguments(root_image),
+        )
+        build_kernel(("probe-login", "qemu-storage"))
+        build_image()
+        qemu = require_tool("qemu-system-x86_64")
+        firmware, variables_template = find_ovmf_firmware()
+
+        def run(firmware_arguments: tuple[str, ...]) -> None:
+            port = reserve_socket_port()
+            command = socket_serial_qemu_command(
+                qemu, port, firmware_arguments, device_arguments, cpu_max=True
+            )
+            process = subprocess.Popen(
+                command, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            session = SerialSession(process, time.monotonic() + timeout)
+            try:
+                session.connect(port)
+                wait_for = session.wait_for
+                send_line = session.send_line
+
+                wait_for("rustix-init: account password set for rustix")
+                wait_for("rustix login: ")
+                send_line("rustix")
+                wait_for("Password: ")
+                send_line("rustix-dev")
+                wait_for("login: verified uid 1000")
+                wait_for("rustix@rustix:/home/rustix# ")
+
+                # Same prompt-segment helpers as the login smoke: a bare
+                # prompt wait would miss a nonzero utility exit.
+                def expect_clean_prompt(segment_start: int) -> None:
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    segment = bytes(
+                        session.output[segment_start : session.search_offset]
+                    ).decode("latin-1")
+                    if "exited" in segment:
+                        raise BuildError(
+                            "utility command exited nonzero:\n"
+                            + segment
+                            + "\nSerial output:\n"
+                            + session.output.decode("latin-1")
+                        )
+
+                def expect_failed_prompt(program: str, segment_start: int) -> None:
+                    wait_for("rustix@rustix:/home/rustix# ")
+                    segment = bytes(
+                        session.output[segment_start : session.search_offset]
+                    ).decode("latin-1")
+                    if f"rustix-shell: {program} exited" not in segment:
+                        raise BuildError(
+                            f"expected {program} to fail:\n"
+                            + segment
+                            + "\nSerial output:\n"
+                            + session.output.decode("latin-1")
+                        )
+
+                # list/info are unprivileged: both disks are visible, disk0
+                # is the mounted boot root, disk1 is still blank.
+                segment_start = session.search_offset
+                send_line("diskutil list")
+                # Wait in serial order: disk0's line carries "state mounted",
+                # disk1's carries "state unformatted".
+                wait_for("disk0:")
+                wait_for("state mounted")
+                wait_for("disk1:")
+                wait_for("state unformatted")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("diskutil info disk1")
+                wait_for("filesystem: none")
+                wait_for("state: unformatted")
+                wait_for("mountpoint: -")
+                expect_clean_prompt(segment_start)
+                # Missing --yes is a usage error; the destructive syscall is
+                # never reached.
+                segment_start = session.search_offset
+                send_line("diskutil format disk1 rwfs")
+                expect_failed_prompt("diskutil", segment_start)
+                # Non-root format is denied by the kernel, not the CLI.
+                segment_start = session.search_offset
+                send_line("diskutil format disk1 rwfs --yes")
+                wait_for("permission denied")
+                expect_failed_prompt("diskutil", segment_start)
+                # Root format through sudo (password re-verified in-kernel).
+                segment_start = session.search_offset
+                send_line("sudo diskutil format disk1 rwfs --yes")
+                wait_for("[sudo] password for rustix: ")
+                send_line("rustix-dev")
+                wait_for("disk1 formatted as rwfs")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("diskutil info disk1")
+                wait_for("filesystem: rwfs")
+                wait_for("state: formatted-unmounted")
+                expect_clean_prompt(segment_start)
+                # Mount requires an existing directory; create one in the
+                # user's home, then mount through sudo.
+                segment_start = session.search_offset
+                send_line("mkdir mnt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("sudo diskutil mount disk1 /home/rustix/mnt")
+                wait_for("[sudo] password for rustix: ")
+                send_line("rustix-dev")
+                wait_for("disk1 mounted at /home/rustix/mnt")
+                expect_clean_prompt(segment_start)
+                # A fresh RWFS root is root:root 0755; relax it through the
+                # mount so the unprivileged session can write below.
+                segment_start = session.search_offset
+                send_line("sudo chmod 777 /home/rustix/mnt")
+                wait_for("[sudo] password for rustix: ")
+                send_line("rustix-dev")
+                expect_clean_prompt(segment_start)
+                # File I/O through the mount routes to disk1's volume.
+                segment_start = session.search_offset
+                send_line("write mnt/hello.txt hello-disk")
+                wait_for("(persistent file written)")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("cat mnt/hello.txt")
+                wait_for("hello-disk")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("ls mnt")
+                wait_for("hello.txt")
+                expect_clean_prompt(segment_start)
+                segment_start = session.search_offset
+                send_line("diskutil info disk1")
+                wait_for("state: mounted")
+                wait_for("mountpoint: /home/rustix/mnt")
+                expect_clean_prompt(segment_start)
+                # A mounted disk cannot be reformatted (no unmount yet).
+                segment_start = session.search_offset
+                send_line("sudo diskutil format disk1 rwfs --yes")
+                wait_for("[sudo] password for rustix: ")
+                send_line("rustix-dev")
+                wait_for("device busy")
+                # The shell reports the sudo wrapper's exit status.
+                expect_failed_prompt("sudo", segment_start)
+                # The boot root is mounted too: same rejection for disk0.
+                segment_start = session.search_offset
+                send_line("sudo diskutil format disk0 rwfs --yes")
+                wait_for("[sudo] password for rustix: ")
+                send_line("rustix-dev")
+                wait_for("device busy")
+                expect_failed_prompt("sudo", segment_start)
+                send_line("exit")
+                wait_for("normal-boot userspace passed: init ran, exited, and was reaped before the shell")
+                wait_for("root@rustix:/home/rustix# ")
+                print("QEMU diskutil smoke passed: list/info, non-root and confirmation denials, format, mount, routed file I/O, busy reformat rejection.")
+            finally:
+                session.finish(TARGET_DIR / "rustix-diskutil-serial.log")
+
+        run_with_ovmf_firmware(firmware, variables_template, "ovmf-diskutil-", run)
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"diskutil workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"diskutil workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the diskutil test.")
+
+
 def power_smoke_workflow(timeout: int) -> None:
     """Root-only power_control (syscall 32) end to end: a uid-1000 login
     session is denied a direct `shutdown`, writes a marker to RWFS, then
@@ -2910,6 +3120,7 @@ VERIFY_PARALLEL_JOBS = (
     "sdk-fs-smoke",
     "fd0-smoke",
     "login-smoke",
+    "diskutil-smoke",
     "power-smoke",
     "login-delay-smoke",
     "userspace-failure-smoke",
@@ -3195,6 +3406,12 @@ def main() -> int:
     # 600k-iteration PBKDF2 x3 under TCG emulation needs well over the
     # usual 30s smoke budget; the deadline covers the whole login boot.
     login_smoke.add_argument("--timeout", type=int, default=120, help="per-boot QEMU time limit in seconds")
+    diskutil_smoke = subparsers.add_parser(
+        "diskutil-smoke", help="verify multi-disk diskutil: list/info, sudo format/mount, routed file I/O"
+    )
+    # PBKDF2 login plus four sudo password re-verifications under TCG
+    # emulation need well over the usual 30s smoke budget.
+    diskutil_smoke.add_argument("--timeout", type=int, default=180, help="per-boot QEMU time limit in seconds")
     power_smoke = subparsers.add_parser(
         "power-smoke", help="verify root-only power_control: denied direct shutdown, sudo reboot reset, sudo shutdown exit"
     )
@@ -3302,6 +3519,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             login_smoke_workflow(args.timeout)
+        elif args.command == "diskutil-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            diskutil_smoke_workflow(args.timeout)
         elif args.command == "power-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

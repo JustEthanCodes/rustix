@@ -1552,11 +1552,15 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
     );
 
     // Mount persistent RWFS before the userspace runtime starts so syscall
-    // dispatch can reach it (Milestone 6 filesystem dispatch). The local
-    // stays alive for the rest of this non-returning boot path and is handed
-    // to the shell below exactly as before.
+    // dispatch can reach it (Milestone 6 filesystem dispatch). The storage
+    // lives in `PERSISTENT_FILESYSTEM` (see the static for why it is not a
+    // boot-stack local) and is handed to the shell below as a raw pointer.
     #[cfg(feature = "qemu-storage")]
-    let mut persistent_filesystem = initialize_qemu_rwfs(
+    initialize_qemu_disks(
+        // SAFETY: `PERSISTENT_FILESYSTEM` is compile-time initialized and
+        // this is the single-vCPU boot path; the &mut only populates slots
+        // before any dispatch alias exists.
+        unsafe { &mut *persistent_filesystem_slot() },
         boot_info.pci_inventory.as_ref(),
         &boot_info.memory_map,
         boot_info.hhdm_offset,
@@ -1564,10 +1568,6 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         boot_info.cpu_info.active_linear_address_bits,
         &mut boot_info.frame_allocator,
     );
-    #[cfg(not(feature = "qemu-storage"))]
-    let mut persistent_filesystem: Option<
-        rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
-    > = None;
 
     #[cfg(all(target_os = "none", feature = "boot-userspace"))]
     {
@@ -1583,10 +1583,10 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             &boot_info.cpu_info,
             boot_info.hhdm_offset,
             config,
-            // SAFETY: The local `persistent_filesystem` lives until the
-            // non-returning shell path below; dispatch uses the pointer only
-            // synchronously while the probe runs on this single vCPU.
-            core::ptr::addr_of_mut!(persistent_filesystem),
+            // SAFETY: `PERSISTENT_FILESYSTEM` lives until the non-returning
+            // shell path below; dispatch uses the pointer only synchronously
+            // while the probe runs on this single vCPU.
+            persistent_filesystem_slot(),
             acpi_power_control,
         );
         // SAFETY: The process root set and its shared borrow are dropped before
@@ -1660,7 +1660,7 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
         Ok(home) if input_setup.uart_ready && timer_verified => {
             let mut shell_context = ShellThreadContext {
                 filesystem: core::ptr::addr_of_mut!(*filesystem),
-                persistent_filesystem: core::ptr::addr_of_mut!(persistent_filesystem),
+                persistent_filesystem: persistent_filesystem_slot(),
                 cwd: home,
                 memory_map: core::ptr::addr_of!(boot_info.memory_map),
                 frame_allocator: core::ptr::addr_of!(boot_info.frame_allocator),
@@ -1683,7 +1683,9 @@ fn activate_cloned_page_tables_and_run(boot_info: &mut boot::BootInfo) -> ! {
             &boot_info.memory_map,
             core::ptr::addr_of!(boot_info.frame_allocator),
             core::ptr::null_mut(),
-            persistent_filesystem.as_mut(),
+            // SAFETY: `PERSISTENT_FILESYSTEM` is populated and live for the
+            // non-returning shell call on this single-vCPU path.
+            unsafe { (*persistent_filesystem_slot()).root_volume_mut() },
         ),
         Err(error) => {
             kprintln!("RAM filesystem initialization failed: {:?}", error);
@@ -1785,8 +1787,7 @@ fn configure_one_input_irq(
 
 struct ShellThreadContext {
     filesystem: *mut RamFs,
-    persistent_filesystem:
-        *mut Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+    persistent_filesystem: *mut DiskStorage,
     cwd: usize,
     memory_map: *const rustix_kernel::memory::MemoryMap,
     frame_allocator: *const rustix_kernel::frame::FrameAllocator,
@@ -1809,7 +1810,7 @@ extern "C" fn shell_thread_entry(runtime: *mut (), context_address: usize) {
         memory_map,
         context.frame_allocator,
         runtime,
-        persistent_filesystem.as_mut(),
+        persistent_filesystem.root_volume_mut(),
     )
 }
 
@@ -2900,6 +2901,28 @@ impl rustix_kernel::syscall::ConsoleOutput for SerialProcessProbeOutput {
     }
 }
 
+/// Bounded multi-disk storage: managed QEMU transitional virtio-blk
+/// devices, their RWFS volumes, and the mount table routing every
+/// filesystem syscall. Whole-disk devices only — no partitions.
+type DiskStorage = rustix_kernel::storage::DiskManager<arch::x86_64::virtio_blk::VirtioBlkDevice>;
+/// Process-lifetime disk storage kept out of the boot stack: the bounded
+/// manager is large (up to `MAX_MANAGED_DISKS` RWFS volumes) and the boot
+/// path runs on a fixed 256 KiB stack already deep in ACPI/PCI probe
+/// frames. Initialized blank at compile time and populated once by
+/// `initialize_qemu_disks` on the single-vCPU boot path; every consumer
+/// reaches it through `persistent_filesystem_slot`.
+static mut PERSISTENT_FILESYSTEM: DiskStorage = DiskStorage::new();
+
+/// Returns the process-lifetime disk storage slot. The pointee stays live
+/// for the rest of the non-returning boot/shell path; callers must observe
+/// the single-vCPU aliasing rules documented at the static.
+fn persistent_filesystem_slot() -> *mut DiskStorage {
+    core::ptr::addr_of_mut!(PERSISTENT_FILESYSTEM)
+}
+/// One RWFS volume handle inside [`DiskStorage`].
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+type DiskRwfs = rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>;
+
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 struct ActiveUserProcessSyscallContext {
     roots: *mut (),
@@ -2911,10 +2934,11 @@ struct ActiveUserProcessSyscallContext {
     user_regions: *mut rustix_kernel::process::UserRegionTable,
     process_table: *mut rustix_kernel::process::ProcessTable,
     // Read by the Milestone 6 filesystem dispatch (step 4); the target local
-    // lives in the boot path until the non-returning shell entry.
+    // lives in the boot path until the non-returning shell entry. Points at
+    // the bounded multi-disk storage manager (managed virtio-blk devices,
+    // their RWFS volumes, and the mount table).
     #[allow(dead_code)]
-    persistent_filesystem:
-        *mut Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
+    persistent_filesystem: *mut DiskStorage,
     // Validated ACPI power controls captured at boot (Copy, small); consumed
     // by the root-only power_control dispatch. None when boot-time ACPI
     // validation found no usable controls.
@@ -3355,6 +3379,30 @@ extern "C" fn dispatch_active_user_process_syscall(
     if let SyscallRequest::PowerControl { action } = request {
         return dispatch_user_power_control(state_ptr, action);
     }
+    if let SyscallRequest::DiskList {
+        user_buffer,
+        capacity,
+    } = request
+    {
+        return dispatch_user_disk_list(state_ptr, user_buffer, capacity);
+    }
+    if let SyscallRequest::DiskInfo {
+        index,
+        result_address,
+    } = request
+    {
+        return dispatch_user_disk_info(state_ptr, index, result_address);
+    }
+    if let SyscallRequest::DiskMount {
+        index,
+        mountpoint_address,
+    } = request
+    {
+        return dispatch_user_disk_mount(state_ptr, index, mountpoint_address);
+    }
+    if let SyscallRequest::DiskFormat { index } = request {
+        return dispatch_user_disk_format(state_ptr, index);
+    }
     if let SyscallRequest::Write {
         fd,
         user_buffer,
@@ -3574,9 +3622,270 @@ extern "C" fn dispatch_active_user_process_syscall(
         | SyscallRequest::GetProcessGroup { .. }
         | SyscallRequest::SpawnPathArgvRemap { .. }
         | SyscallRequest::TerminalCtrlCPending
+        | SyscallRequest::DiskList { .. }
+        | SyscallRequest::DiskInfo { .. }
+        | SyscallRequest::DiskMount { .. }
+        | SyscallRequest::DiskFormat { .. }
         | SyscallRequest::Sleep { .. } => {
             unreachable!("filesystem calls are dispatched before mutable borrows")
         }
+    }
+}
+
+/// Map storage-layer mount/format failures onto stable syscall errors.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn disk_error_to_syscall(
+    error: rustix_kernel::storage::DiskError,
+) -> rustix_kernel::syscall::SyscallError {
+    use rustix_kernel::storage::DiskError;
+    use rustix_kernel::syscall::SyscallError;
+    match error {
+        DiskError::InvalidIndex | DiskError::Unmanaged | DiskError::MountPointInvalid => {
+            SyscallError::InvalidArgument
+        }
+        DiskError::Unsupported => SyscallError::NotSupported,
+        DiskError::AlreadyMounted | DiskError::Busy => SyscallError::DeviceBusy,
+        DiskError::AlreadyFormatted | DiskError::MountPointExists => SyscallError::AlreadyExists,
+        DiskError::NotFormatted => SyscallError::NotFormatted,
+        DiskError::NotFound => SyscallError::NoSuchFileOrDirectory,
+        DiskError::NotDirectory => SyscallError::NotDirectory,
+        DiskError::Fs(inner) => rustix_kernel::syscall::rwfs_error_to_syscall(inner),
+    }
+}
+
+/// List managed/unmanaged disks into a caller buffer (syscall 51). Open to
+/// all users; returns the number of fixed-size records written.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_disk_list(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    user_buffer: u64,
+    capacity: usize,
+) -> i64 {
+    use rustix_kernel::syscall::{SyscallError, DISK_INFO_BYTES, MAX_DISK_LIST_BYTES};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let mut records = [0u8; MAX_DISK_LIST_BYTES as usize];
+    let result = {
+        let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match storage {
+            Err(error) => Err(error),
+            Ok(storage) => {
+                let slots = storage.reported_count().min(capacity / DISK_INFO_BYTES);
+                let mut count = 0usize;
+                for index in 0..slots {
+                    match storage.info(index as u32) {
+                        Some(info) => {
+                            info.encode(&mut records[count * DISK_INFO_BYTES..]);
+                            count += 1;
+                        }
+                        None => break,
+                    }
+                }
+                Ok(count)
+            }
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Err(error) => error.return_value(),
+        Ok(0) => 0,
+        Ok(count) => {
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            let bytes = count * DISK_INFO_BYTES;
+            // SAFETY: Records buffer is kernel-owned; copy_to_user preflights.
+            match unsafe {
+                roots.copy_to_user(state.process, user_buffer, &records[..bytes], user_memory)
+            } {
+                Ok(_) => count as i64,
+                Err(failure) if failure.transferred > 0 => {
+                    (failure.transferred / DISK_INFO_BYTES) as i64
+                }
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+    }
+}
+
+/// Describe one disk into a fixed-size user record (syscall 52). Open to
+/// all users.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_disk_info(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    index: u64,
+    result_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::{SyscallError, DISK_INFO_BYTES};
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    let Ok(index) = u32::try_from(index) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let mut record = [0u8; DISK_INFO_BYTES];
+    let result = {
+        let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match storage {
+            Err(error) => Err(error),
+            Ok(storage) => match storage.info(index) {
+                None => Err(SyscallError::InvalidArgument),
+                Some(info) => {
+                    info.encode(&mut record);
+                    Ok(())
+                }
+            },
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Err(error) => error.return_value(),
+        Ok(()) => {
+            let Some(user_memory) = active_user_memory(state) else {
+                return SyscallError::Io.return_value();
+            };
+            // SAFETY: Record buffer is kernel-owned; copy_to_user preflights.
+            match unsafe { roots.copy_to_user(state.process, result_address, &record, user_memory) }
+            {
+                Ok(_) => 0,
+                Err(_) => SyscallError::Fault.return_value(),
+            }
+        }
+    }
+}
+
+/// Mount a formatted-but-unmounted disk at an existing directory (syscall
+/// 53). Root callers only; the kernel re-checks credentials and the
+/// mountpoint directory regardless of any userspace checks.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_disk_mount(
+    state_ptr: *mut ActiveUserProcessSyscallContext,
+    index: u64,
+    mountpoint_address: u64,
+) -> i64 {
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let Ok(index) = u32::try_from(index) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let (path_buffer, path_len) = match copy_user_path(state, mountpoint_address) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let Ok(path) = core::str::from_utf8(&path_buffer[..path_len]) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    if !path.starts_with('/') {
+        return SyscallError::InvalidArgument.return_value();
+    }
+    let Some(credentials) = fs_credentials(state) else {
+        return SyscallError::Io.return_value();
+    };
+    let (canonical, canonical_len) = match canonicalize_fs_path(b"/", path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match storage {
+            Err(error) => Err(error),
+            Ok(storage) => storage
+                .mount(index, &canonical[..canonical_len], credentials)
+                .map_err(disk_error_to_syscall),
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
+    }
+}
+
+/// Destructively format a disk as RWFS (syscall 54). Root callers only;
+/// decode already enforced the explicit confirmation value, mounted and
+/// formatted disks are rejected before any device write, and a failed
+/// format restores the driver handle to its managed slot.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn dispatch_user_disk_format(state_ptr: *mut ActiveUserProcessSyscallContext, index: u64) -> i64 {
+    use rustix_kernel::syscall::SyscallError;
+
+    let Some(state) = (unsafe { state_ptr.as_ref() }) else {
+        return SyscallError::Io.return_value();
+    };
+    if !caller_is_root(state) {
+        return SyscallError::PermissionDenied.return_value();
+    }
+    let Ok(index) = u32::try_from(index) else {
+        return SyscallError::InvalidArgument.return_value();
+    };
+    let roots_ptr =
+        state
+            .roots
+            .cast::<rustix_kernel::paging::ProcessAddressSpaceRoots<
+                '_,
+                '_,
+                '_,
+                LimineHhdmCandidateMemory<'_>,
+            >>();
+    let state = unsafe { &mut *state_ptr };
+    let roots = unsafe { &mut *roots_ptr };
+    switch_process_to_kernel_root(state, roots);
+    let result = {
+        let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match storage {
+            Err(error) => Err(error),
+            Ok(storage) => storage.format(index).map_err(disk_error_to_syscall),
+        }
+    };
+    switch_kernel_to_process_root(state, roots);
+    match result {
+        Ok(()) => 0,
+        Err(error) => error.return_value(),
     }
 }
 
@@ -3802,16 +4111,70 @@ fn copy_cwd_buffer(
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
-fn persistent_fs(
-    state: &ActiveUserProcessSyscallContext,
-) -> Option<&mut rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>> {
+fn persistent_fs(state: &ActiveUserProcessSyscallContext) -> Option<&mut DiskStorage> {
     if state.persistent_filesystem.is_null() {
         return None;
     }
-    // SAFETY: The pointer targets the boot-path mount local (or the None
-    // placeholder), is valid for the whole synchronous probe, and dispatch
-    // is serialized by IF=0 on this single vCPU.
-    unsafe { &mut *state.persistent_filesystem }.as_mut()
+    // SAFETY: The pointer targets the boot-path storage local, is valid for
+    // the whole synchronous probe, and dispatch is serialized by IF=0 on
+    // this single vCPU.
+    Some(unsafe { &mut *state.persistent_filesystem })
+}
+
+/// The boot root RWFS volume for account/system paths that stay anchored
+/// to `/` regardless of mounted data volumes.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn root_fs(state: &ActiveUserProcessSyscallContext) -> Option<&mut DiskRwfs> {
+    persistent_fs(state).and_then(|storage| storage.root_volume_mut())
+}
+
+/// Route a normalized absolute path through the mount table: returns the
+/// managed slot index and the in-volume absolute path as a str slice into
+/// `canonical` (which must outlive the returned borrow).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn route_canonical<'a>(
+    storage: &DiskStorage,
+    canonical: &'a [u8],
+) -> Result<(usize, &'a str), rustix_kernel::syscall::SyscallError> {
+    use rustix_kernel::syscall::SyscallError;
+
+    let (slot, sub) = storage.route(canonical).ok_or(SyscallError::NotSupported)?;
+    let sub_str = core::str::from_utf8(sub).map_err(|_| SyscallError::Io)?;
+    Ok((slot, sub_str))
+}
+
+/// Canonicalize `path` against `cwd` and route the result through the
+/// mount table, returning the target volume plus the in-volume path. The
+/// caller owns the `canonical` buffer so the returned str can borrow it
+/// across the filesystem call.
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn routed_fs<'s, 'c>(
+    state: &'s ActiveUserProcessSyscallContext,
+    canonical: &'c [u8],
+) -> Result<(&'s mut DiskRwfs, &'c str), rustix_kernel::syscall::SyscallError> {
+    use rustix_kernel::syscall::SyscallError;
+
+    let storage = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let (slot, sub) = route_canonical(storage, canonical)?;
+    let fs = storage.volume_mut(slot).ok_or(SyscallError::NotSupported)?;
+    Ok((fs, sub))
+}
+
+/// Normalize `path` against `cwd` into a canonical absolute path for mount
+/// routing. Runs without the kernel root (pure byte computation).
+#[cfg(all(target_os = "none", feature = "boot-userspace"))]
+fn canonicalize_fs_path(
+    cwd: &[u8],
+    path: &[u8],
+) -> Result<
+    (
+        [u8; rustix_kernel::process::MAX_PROCESS_CWD_BYTES + 1],
+        usize,
+    ),
+    rustix_kernel::syscall::SyscallError,
+> {
+    rustix_kernel::process::normalize_cwd(cwd, path)
+        .map_err(|_| rustix_kernel::syscall::SyscallError::InvalidArgument)
 }
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
@@ -3850,10 +4213,13 @@ fn open_on_fs(
     let create = flags & rustix_kernel::syscall::OPEN_FLAG_CREATE != 0;
     let truncate = flags & rustix_kernel::syscall::OPEN_FLAG_TRUNCATE != 0;
     let append = flags & rustix_kernel::syscall::OPEN_FLAG_APPEND != 0;
-    let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let (canonical, canonical_len) = canonicalize_fs_path(cwd.as_bytes(), path.as_bytes())?;
+    let storage = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let (slot, sub_path) = route_canonical(storage, &canonical[..canonical_len])?;
+    let fs = storage.volume_mut(slot).ok_or(SyscallError::NotSupported)?;
     let node = if create {
         let (parent, name) = fs
-            .resolve_parent(cwd, path, credentials)
+            .resolve_parent("/", sub_path, credentials)
             .map_err(rwfs_error_to_syscall)?;
         match fs.lookup(parent, name, credentials) {
             Ok(node) => node,
@@ -3863,7 +4229,7 @@ fn open_on_fs(
             Err(error) => return Err(rwfs_error_to_syscall(error)),
         }
     } else {
-        fs.resolve_path(cwd, path, credentials)
+        fs.resolve_path("/", sub_path, credentials)
             .map_err(rwfs_error_to_syscall)?
     };
     let metadata = fs.metadata(node).map_err(rwfs_error_to_syscall)?;
@@ -3887,11 +4253,12 @@ fn open_on_fs(
     // SAFETY: The process table remains live and IF is clear for this
     // synchronous single-vCPU dispatch.
     let table = unsafe { &mut *state.process_table };
-    let fd = table.open_file_with_generation(
+    let fd = table.open_file_with_volume(
         state.process_id,
         FileBackend::Rwfs,
         node.index() as u64,
         node.generation(),
+        slot as u32,
         true,
         writable,
     );
@@ -3969,7 +4336,11 @@ fn read_on_fs(
 ) -> Result<usize, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
-    let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let storage = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let volume = usize::try_from(description.volume).map_err(|_| SyscallError::Io)?;
+    let fs = storage
+        .volume_mut(volume)
+        .ok_or(SyscallError::NotSupported)?;
     let node = fs_node(description)?;
     let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
     fs.read_file(node, credentials, description.offset, destination)
@@ -4176,7 +4547,11 @@ fn write_on_fs(
             rustix_kernel::syscall::MAX_SPAWN_IMAGE_BYTES as usize,
         )
     };
-    let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let storage = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let volume = usize::try_from(description.volume).map_err(|_| SyscallError::Io)?;
+    let fs = storage
+        .volume_mut(volume)
+        .ok_or(SyscallError::NotSupported)?;
     let size = fs.metadata(node).map_err(rwfs_error_to_syscall)?.size;
     // Append fast path: a write exactly at EOF extends the existing
     // extent in place when it still ends at the allocation frontier
@@ -4465,9 +4840,6 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
         Ok(value) => value,
         Err(error) => return descriptor_error_to_syscall(error).return_value(),
     };
-    let Ok(normalized) = core::str::from_utf8(&norm_buffer[..norm_len]) else {
-        return SyscallError::Io.return_value();
-    };
     let roots_ptr =
         state
             .roots
@@ -4484,10 +4856,10 @@ fn dispatch_user_chdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &norm_buffer[..norm_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path("/", normalized, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => {
                     let metadata = fs.metadata(node).map_err(rwfs_error_to_syscall);
@@ -4580,6 +4952,10 @@ fn dispatch_user_mkdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -4596,10 +4972,10 @@ fn dispatch_user_mkdir(state_ptr: *mut ActiveUserProcessSyscallContext, path_add
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_parent(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_parent("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok((parent, name)) => fs
                     .create_directory(parent, name, credentials, 0o022)
@@ -4641,6 +5017,10 @@ fn dispatch_user_remove_path(
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -4657,10 +5037,10 @@ fn dispatch_user_remove_path(
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => match fs.metadata(node) {
                     Err(error) => Err(rwfs_error_to_syscall(error)),
@@ -4718,6 +5098,10 @@ fn dispatch_user_list_directory_from(
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -4735,10 +5119,10 @@ fn dispatch_user_list_directory_from(
     switch_process_to_kernel_root(state, roots);
     let mut records = [0u8; rustix_kernel::syscall::MAX_DIRECTORY_BUFFER_BYTES as usize];
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => match fs.metadata(node) {
                     Err(error) => Err(rwfs_error_to_syscall(error)),
@@ -4839,6 +5223,10 @@ fn dispatch_user_stat(
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -4855,10 +5243,10 @@ fn dispatch_user_stat(
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => match fs.metadata(node) {
                     Err(error) => Err(rwfs_error_to_syscall(error)),
@@ -4927,6 +5315,14 @@ fn dispatch_user_rename(
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (old_canonical, old_len) = match canonicalize_fs_path(cwd.as_bytes(), old_path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
+    let (new_canonical, new_len) = match canonicalize_fs_path(cwd.as_bytes(), new_path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -4943,18 +5339,37 @@ fn dispatch_user_rename(
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        match storage {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, old_path, credentials) {
-                Err(error) => Err(rwfs_error_to_syscall(error)),
-                Ok(node) => match fs.resolve_parent(cwd, new_path, credentials) {
-                    Err(error) => Err(rwfs_error_to_syscall(error)),
-                    Ok((new_parent, new_name)) => fs
-                        .rename(node, new_parent, new_name, credentials)
-                        .map_err(rwfs_error_to_syscall),
-                },
-            },
+            Ok(storage) => {
+                let old_route = route_canonical(&*storage, &old_canonical[..old_len]);
+                let new_route = route_canonical(&*storage, &new_canonical[..new_len]);
+                match (old_route, new_route) {
+                    (Err(error), _) | (_, Err(error)) => Err(error),
+                    (Ok((old_slot, old_sub)), Ok((new_slot, new_sub))) => {
+                        // Cross-volume rename is unsupported in this version.
+                        if old_slot != new_slot {
+                            Err(SyscallError::NotSupported)
+                        } else {
+                            match storage.volume_mut(old_slot) {
+                                None => Err(SyscallError::NotSupported),
+                                Some(fs) => match fs.resolve_path("/", old_sub, credentials) {
+                                    Err(error) => Err(rwfs_error_to_syscall(error)),
+                                    Ok(node) => {
+                                        match fs.resolve_parent("/", new_sub, credentials) {
+                                            Err(error) => Err(rwfs_error_to_syscall(error)),
+                                            Ok((new_parent, new_name)) => fs
+                                                .rename(node, new_parent, new_name, credentials)
+                                                .map_err(rwfs_error_to_syscall),
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+            }
         }
     };
     switch_kernel_to_process_root(state, roots);
@@ -4997,6 +5412,10 @@ fn dispatch_user_chmod(
     let Ok(file_mode) = rustix_kernel::permissions::FileMode::new(mode_u16) else {
         return SyscallError::InvalidArgument.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -5013,10 +5432,10 @@ fn dispatch_user_chmod(
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => fs
                     .set_mode(node, credentials, file_mode)
@@ -5057,6 +5476,10 @@ fn dispatch_user_metadata(
     let Ok(cwd) = core::str::from_utf8(&cwd_buffer[..cwd_len]) else {
         return SyscallError::Io.return_value();
     };
+    let (canonical, canonical_len) = match canonicalize_fs_path(cwd.as_bytes(), path.as_bytes()) {
+        Ok(value) => value,
+        Err(error) => return error.return_value(),
+    };
     let roots_ptr =
         state
             .roots
@@ -5073,10 +5496,10 @@ fn dispatch_user_metadata(
     };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-        match fs {
+        let routed = routed_fs(state, &canonical[..canonical_len]);
+        match routed {
             Err(error) => Err(error),
-            Ok(fs) => match fs.resolve_path(cwd, path, credentials) {
+            Ok((fs, sub_path)) => match fs.resolve_path("/", sub_path, credentials) {
                 Err(error) => Err(rwfs_error_to_syscall(error)),
                 Ok(node) => match fs.metadata(node) {
                     Err(error) => Err(rwfs_error_to_syscall(error)),
@@ -5255,16 +5678,25 @@ fn dispatch_user_seek(
             let roots = unsafe { &mut *roots_ptr };
             switch_process_to_kernel_root(state, roots);
             let size_result = {
-                let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
-                match fs {
+                let storage = persistent_fs(state).ok_or(SyscallError::NotSupported);
+                match storage {
                     Err(error) => Err(error),
-                    Ok(fs) => match fs_node(&description) {
-                        Err(error) => Err(error),
-                        Ok(node) => fs
-                            .metadata(node)
-                            .map(|metadata| metadata.size)
-                            .map_err(rustix_kernel::syscall::rwfs_error_to_syscall),
-                    },
+                    Ok(storage) => {
+                        let volume =
+                            usize::try_from(description.volume).map_err(|_| SyscallError::Io);
+                        match volume.and_then(|volume| {
+                            storage.volume_mut(volume).ok_or(SyscallError::NotSupported)
+                        }) {
+                            Err(error) => Err(error),
+                            Ok(fs) => match fs_node(&description) {
+                                Err(error) => Err(error),
+                                Ok(node) => fs
+                                    .metadata(node)
+                                    .map(|metadata| metadata.size)
+                                    .map_err(rustix_kernel::syscall::rwfs_error_to_syscall),
+                            },
+                        }
+                    }
                 }
             };
             switch_kernel_to_process_root(state, roots);
@@ -5475,12 +5907,10 @@ fn dispatch_user_terminal_ctrl_c_pending(state_ptr: *mut ActiveUserProcessSyscal
     }
 }
 
-/// Flush-before-power adapter over the mounted RWFS device (if any). With
-/// no volume mounted the flush is a no-op, matching `NoWritableVolumes`.
+/// Flush-before-power adapter over every mounted RWFS volume. With no
+/// volume mounted the flush is a no-op, matching `NoWritableVolumes`.
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
-struct PowerFlush<'a>(
-    Option<&'a mut rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>>,
-);
+struct PowerFlush<'a>(Option<&'a mut DiskStorage>);
 
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 impl rustix_kernel::power::FlushBeforePower for PowerFlush<'_> {
@@ -5488,7 +5918,7 @@ impl rustix_kernel::power::FlushBeforePower for PowerFlush<'_> {
 
     fn flush_all(&mut self) -> Result<(), Self::Error> {
         match &mut self.0 {
-            Some(filesystem) => filesystem.flush_device(),
+            Some(storage) => storage.flush_all(),
             None => Ok(()),
         }
     }
@@ -5607,7 +6037,7 @@ fn dispatch_user_verify_credentials(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => match rustix_kernel::accounts::read_account_tables(fs) {
@@ -5708,7 +6138,7 @@ fn dispatch_user_account_info(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result: Result<([u8; 512], usize), SyscallError> = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => match rustix_kernel::accounts::read_account_tables(fs) {
@@ -5814,7 +6244,7 @@ fn dispatch_user_set_password(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => rustix_kernel::accounts::set_shadow_password(
@@ -5908,7 +6338,7 @@ fn dispatch_user_create_account(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => rustix_kernel::accounts::create_account_on_fs(
@@ -5964,7 +6394,7 @@ fn dispatch_user_remove_account(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => rustix_kernel::accounts::remove_account_on_fs(fs, username)
@@ -6013,7 +6443,7 @@ fn dispatch_user_set_account_admin(
     let roots = unsafe { &mut *roots_ptr };
     switch_process_to_kernel_root(state, roots);
     let result = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => {
@@ -6142,7 +6572,7 @@ fn dispatch_user_sudo_exec(
     // Phase 1: authenticate + audit + elevate. On any failure here the
     // caller is still itself and the kernel root simply switches back.
     let auth_result: Result<(), SyscallError> = {
-        let fs = persistent_fs(state).ok_or(SyscallError::NotSupported);
+        let fs = root_fs(state).ok_or(SyscallError::NotSupported);
         match fs {
             Err(error) => Err(error),
             Ok(fs) => {
@@ -6241,24 +6671,34 @@ fn dispatch_user_sudo_exec(
 }
 
 /// Resolve a launch path: paths containing `/` resolve normally against
-/// cwd; slash-less names use executable search over `/usr/bin`, then
-/// `/bin` (current directory is never searched). Directories and
+/// cwd through the mount table; slash-less names use executable search
+/// over `/usr/bin`, then `/bin` on the boot root volume (current directory
+/// is never searched, and the search path is root-anchored). Returns the
+/// managed slot owning the resolved node. Directories and
 /// not-executable files found during search are skipped unless nothing
 /// else matches (`-EACCES` outranks `-EISDIR`, which outranks `-ENOENT`).
 #[cfg(all(target_os = "none", feature = "boot-userspace"))]
 fn resolve_spawn_target(
-    fs: &rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
+    storage: &mut DiskStorage,
     cwd: &str,
     path: &str,
     credentials: rustix_kernel::permissions::Credentials,
-) -> Result<rustix_kernel::rwfs::RwfsNode, rustix_kernel::syscall::SyscallError> {
+) -> Result<(usize, rustix_kernel::rwfs::RwfsNode), rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::rwfs::CheckpointError;
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
     if path.contains('/') {
+        let (canonical, canonical_len) = canonicalize_fs_path(cwd.as_bytes(), path.as_bytes())?;
+        let (slot, sub) = route_canonical(storage, &canonical[..canonical_len])?;
+        let fs = storage.volume_mut(slot).ok_or(SyscallError::NotSupported)?;
         return fs
-            .resolve_path(cwd, path, credentials)
+            .resolve_path("/", sub, credentials)
+            .map(|node| (slot, node))
             .map_err(rwfs_error_to_syscall);
     }
+    let root_slot = storage.root_slot().ok_or(SyscallError::NotSupported)?;
+    let fs = storage
+        .volume_mut(root_slot)
+        .ok_or(SyscallError::NotSupported)?;
     let mut saw_directory = false;
     let mut saw_nonexecutable = false;
     for directory in ["/usr/bin", "/bin"] {
@@ -6292,7 +6732,7 @@ fn resolve_spawn_target(
                     credentials,
                     rustix_kernel::permissions::Access::Execute,
                 ) {
-                    Ok(()) => return Ok(node),
+                    Ok(()) => return Ok((root_slot, node)),
                     Err(CheckpointError::PermissionDenied) => {
                         saw_nonexecutable = true;
                         continue;
@@ -6331,8 +6771,9 @@ fn load_path_image(
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
     let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
-    let fs = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
-    let node = resolve_spawn_target(fs, cwd, path, credentials)?;
+    let storage = persistent_fs(state).ok_or(SyscallError::NotSupported)?;
+    let (slot, node) = resolve_spawn_target(storage, cwd, path, credentials)?;
+    let fs = storage.volume_mut(slot).ok_or(SyscallError::NotSupported)?;
     let metadata = fs.metadata(node).map_err(rwfs_error_to_syscall)?;
     if metadata.kind == rustix_kernel::rwfs::RwfsNodeKind::Directory {
         return Err(SyscallError::IsDirectory);
@@ -8036,9 +8477,7 @@ fn probe_user_process_root<M: rustix_kernel::paging::CandidatePageTableMemory>(
     cpu_info: &arch::x86_64::cpu::CpuInfo,
     hhdm_offset: u64,
     config: rustix_kernel::paging::PageWalkConfig,
-    persistent_filesystem: *mut Option<
-        rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
-    >,
+    persistent_filesystem: *mut DiskStorage,
     power_control: Option<rustix_kernel::acpi::AcpiPowerControl>,
 ) -> Result<(), &'static str> {
     let mut process_tasks = core::pin::pin!(crate::kernel_threads::new_process_tasks(
@@ -8086,9 +8525,7 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     hhdm_offset: u64,
     config: rustix_kernel::paging::PageWalkConfig,
     mut process_tasks: core::pin::Pin<&mut crate::kernel_threads::PreparedProcessTasks>,
-    persistent_filesystem: *mut Option<
-        rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>,
-    >,
+    persistent_filesystem: *mut DiskStorage,
     power_control: Option<rustix_kernel::acpi::AcpiPowerControl>,
 ) -> Result<(), &'static str> {
     use rustix_kernel::paging::{CachePolicy, MtrrState, PatLayout, ProcessAddressSpaceRoots};
@@ -8451,98 +8888,167 @@ fn probe_user_process_root_with_tasks<M: rustix_kernel::paging::CandidatePageTab
     Ok(())
 }
 
+/// Enumerate supported whole-disk QEMU transitional virtio-blk functions in
+/// PCI-address order and build the bounded storage manager: driver init,
+/// RWFS mount probe, first-volume-becomes-root, and explicit unsupported /
+/// unmanaged reporting. Never formats a disk; blank or foreign devices stay
+/// managed as [`DiskSlot::Device`] for later `diskutil format`.
 #[cfg(feature = "qemu-storage")]
-fn initialize_qemu_rwfs(
+fn initialize_qemu_disks(
+    storage: &mut DiskStorage,
     pci_inventory: Option<&rustix_kernel::pci::PciInventory>,
     memory_map: &rustix_kernel::memory::MemoryMap,
     hhdm_offset: u64,
     physical_address_bits: Option<u8>,
     virtual_address_bits: u8,
     allocator: &mut rustix_kernel::frame::FrameAllocator,
-) -> Option<rustix_kernel::rwfs::Rwfs<arch::x86_64::virtio_blk::VirtioBlkDevice>> {
+) {
     use rustix_kernel::block::WritableBlockDevice;
-    use rustix_kernel::rwfs::mount_rwfs;
+    use rustix_kernel::rwfs::mount_rwfs_or_return;
+    use rustix_kernel::storage::{classify_probe, DiskSlot, MountPoint};
 
-    let device = pci_inventory.and_then(|inventory| {
-        inventory.devices().copied().find(|device| {
-            device.vendor_id == 0x1af4
-                && device.device_id == 0x1001
-                && device.class_code == 0x01
-                && device.subclass == 0x00
-        })
-    });
-    let Some(device) = device else {
-        kprintln!("persistent RWFS unavailable: QEMU transitional virtio-blk device was not found");
-        return None;
+    // The storage slot is compile-time initialized; reset it so repeated
+    // probe builds cannot observe stale slots.
+    *storage = DiskStorage::new();
+    let Some(inventory) = pci_inventory else {
+        kprintln!("disk storage unavailable: PCI inventory missing");
+        return;
     };
     let Some(physical_address_bits) = physical_address_bits else {
-        kprintln!("persistent RWFS unavailable: physical-address width is unknown");
-        return None;
+        kprintln!("disk storage unavailable: physical-address width is unknown");
+        return;
     };
 
-    // SAFETY: `qemu-storage` is enabled only by the interactive q35/OVMF runner,
-    // which attaches this selected transitional device with coherent identity DMA.
-    let driver = match unsafe {
-        arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
-            device,
-            memory_map,
-            hhdm_offset,
-            physical_address_bits,
-            virtual_address_bits,
-            allocator,
-        )
-    } {
-        Ok(driver) => driver,
-        Err(error) => {
-            kprintln!(
-                "persistent RWFS unavailable: virtio-blk init failed: {:?}",
-                error
-            );
-            return None;
+    // Collect candidate functions, bounded by managed + unmanaged capacity.
+    // PCI scan order is already address order; the explicit sort keeps the
+    // disk-index contract stable if inventory order ever changes.
+    const CANDIDATE_CAPACITY: usize =
+        rustix_kernel::storage::MAX_MANAGED_DISKS + rustix_kernel::storage::MAX_UNMANAGED_DISKS;
+    let mut candidates = [None; CANDIDATE_CAPACITY];
+    let mut overflow = 0usize;
+    for device in inventory.devices().copied().filter(|device| {
+        device.vendor_id == 0x1af4
+            && device.device_id == 0x1001
+            && device.class_code == 0x01
+            && device.subclass == 0x00
+    }) {
+        if let Some(slot) = candidates.iter_mut().find(|candidate| candidate.is_none()) {
+            *slot = Some(device);
+        } else {
+            overflow += 1;
         }
-    };
-    if driver.is_write_protected() || !driver.supports_flush() {
-        kprintln!("persistent RWFS unavailable: disk must be writable and support flush");
-        if let Err(error) = driver.shutdown(allocator) {
-            kprintln!(
-                "virtio-blk shutdown after rejected media failed: {:?}",
-                error
-            );
-        }
-        return None;
     }
-    match mount_rwfs(driver) {
-        Ok(mut filesystem) => {
-            kprintln!(
-                "persistent RWFS mounted: generation {}, {}",
-                filesystem.generation(),
-                if filesystem.writable() {
-                    "writable"
-                } else {
-                    "read-only recovery"
-                }
-            );
-            match rustix_kernel::accounts::ensure_default_accounts(&mut filesystem) {
-                Ok(rustix_kernel::accounts::ProvisionOutcome::ProvisionedDefault) => {
-                    kprintln!("account provisioning: created default admin account and homes")
-                }
-                Ok(rustix_kernel::accounts::ProvisionOutcome::AlreadyProvisioned) => {}
-                Err(error) => {
-                    kprintln!(
-                        "account provisioning failed: {:?}; continuing with existing volume",
-                        error
-                    )
-                }
+    candidates.sort_unstable_by_key(|candidate| {
+        candidate.map(|device| {
+            (
+                device.address.segment_group,
+                device.address.bus,
+                device.address.device,
+                device.address.function,
+            )
+        })
+    });
+
+    for (position, device) in candidates
+        .iter()
+        .filter_map(|candidate| *candidate)
+        .enumerate()
+    {
+        if position >= rustix_kernel::storage::MAX_MANAGED_DISKS {
+            storage.add_unmanaged(device.address);
+            continue;
+        }
+        // SAFETY: `qemu-storage` is enabled only by the interactive q35/OVMF
+        // runner, which attaches these selected transitional devices with
+        // coherent identity DMA.
+        let driver = match unsafe {
+            arch::x86_64::virtio_blk::VirtioBlkDevice::initialize(
+                device,
+                memory_map,
+                hhdm_offset,
+                physical_address_bits,
+                virtual_address_bits,
+                allocator,
+            )
+        } {
+            Ok(driver) => driver,
+            Err(error) => {
+                kprintln!("disk{position}: virtio-blk init failed: {error:?}");
+                storage.add(DiskSlot::Unsupported {
+                    address: device.address,
+                    reason: "driver init failed",
+                });
+                continue;
             }
-            Some(filesystem)
+        };
+        if driver.is_write_protected() || !driver.supports_flush() {
+            kprintln!("disk{position}: rejected (write-protected or flush unsupported)");
+            if let Err(error) = driver.shutdown(allocator) {
+                kprintln!("disk{position}: shutdown after rejection failed: {error:?}");
+            }
+            storage.add(DiskSlot::Unsupported {
+                address: device.address,
+                reason: "read-only or flush unsupported",
+            });
+            continue;
         }
-        Err(error) => {
-            kprintln!(
-                "persistent RWFS unavailable: existing volume was not mounted: {:?}",
-                error
-            );
-            None
+        match mount_rwfs_or_return(driver) {
+            Ok(mut filesystem) => {
+                let is_root = storage.root_volume().is_none();
+                kprintln!(
+                    "disk{position}: RWFS mounted: generation {}, {}",
+                    filesystem.generation(),
+                    if filesystem.writable() {
+                        "writable"
+                    } else {
+                        "read-only recovery"
+                    }
+                );
+                if is_root {
+                    match rustix_kernel::accounts::ensure_default_accounts(&mut filesystem) {
+                        Ok(rustix_kernel::accounts::ProvisionOutcome::ProvisionedDefault) => {
+                            kprintln!(
+                                "account provisioning: created default admin account and homes"
+                            )
+                        }
+                        Ok(rustix_kernel::accounts::ProvisionOutcome::AlreadyProvisioned) => {}
+                        Err(error) => {
+                            kprintln!(
+                                "account provisioning failed: {:?}; continuing with existing volume",
+                                error
+                            )
+                        }
+                    }
+                }
+                storage.add(DiskSlot::Volume {
+                    address: device.address,
+                    fs: filesystem,
+                    mountpoint: is_root.then(MountPoint::root),
+                    boot_root: is_root,
+                });
+            }
+            Err((driver, error)) => {
+                let probe = classify_probe(&error);
+                kprintln!("disk{position}: no RWFS volume ({error:?})");
+                storage.add(DiskSlot::Device {
+                    address: device.address,
+                    device: driver,
+                    probe,
+                });
+            }
         }
+    }
+    if overflow > 0 {
+        kprintln!(
+            "disk storage: {overflow} additional virtio-blk function(s) ignored (capacity {})",
+            rustix_kernel::storage::MAX_REPORTED_DISKS
+        );
+    }
+    if storage.ignored_count() > 0 {
+        kprintln!(
+            "disk storage: {} device(s) beyond the unmanaged report table ignored",
+            storage.ignored_count()
+        );
     }
 }
 

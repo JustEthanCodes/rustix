@@ -704,6 +704,24 @@ fn write_fs_metadata<D: WritableBlockDevice>(
 /// This overwrites the root and metadata-bank regions; the caller must choose
 /// the target device intentionally.
 pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, CheckpointError> {
+    let (checkpoint, metadata) = format_rwfs_write(&mut device)?;
+    Ok(Rwfs {
+        device,
+        checkpoint,
+        metadata,
+        protected_extents: [DataExtent::EMPTY; RWFS_MAX_INODES],
+        protected_extent_count: 0,
+        protected_extents_known: true,
+        stale: false,
+    })
+}
+
+/// Format `device` through a mutable borrow so the caller keeps ownership
+/// on failure. On success the checkpoint mount and metadata are returned
+/// for the caller to wrap in an owning `Rwfs`.
+fn format_rwfs_write<D: WritableBlockDevice>(
+    device: &mut D,
+) -> Result<(CheckpointMount, RwfsMetadata), CheckpointError> {
     let geometry = device.geometry();
     if geometry.block_size() != RWFS_SECTOR_SIZE as u32 {
         return Err(CheckpointError::InvalidGeometry);
@@ -717,10 +735,8 @@ pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, Che
 
     let mut root_a = [0; RWFS_SECTOR_SIZE];
     let mut root_b = [0; RWFS_SECTOR_SIZE];
-    read_blocks_checked(&mut device, RWFS_ROOT_A_LBA, &mut root_a)
-        .map_err(CheckpointError::BlockIo)?;
-    read_blocks_checked(&mut device, RWFS_ROOT_B_LBA, &mut root_b)
-        .map_err(CheckpointError::BlockIo)?;
+    read_blocks_checked(device, RWFS_ROOT_A_LBA, &mut root_a).map_err(CheckpointError::BlockIo)?;
+    read_blocks_checked(device, RWFS_ROOT_B_LBA, &mut root_b).map_err(CheckpointError::BlockIo)?;
     if root_a.iter().any(|byte| *byte != 0) || root_b.iter().any(|byte| *byte != 0) {
         return Err(CheckpointError::InvalidRecord);
     }
@@ -735,28 +751,62 @@ pub fn format_rwfs<D: WritableBlockDevice>(mut device: D) -> Result<Rwfs<D>, Che
         let start = index * RWFS_SECTOR_SIZE;
         let end = (start + RWFS_SECTOR_SIZE).min(metadata_len);
         sector[..end - start].copy_from_slice(&encoded[start..end]);
-        write_blocks_checked(&mut device, RWFS_METADATA_A_LBA + index as u64, &sector)
+        write_blocks_checked(device, RWFS_METADATA_A_LBA + index as u64, &sector)
             .map_err(CheckpointError::BlockIo)?;
     }
     device.flush().map_err(CheckpointError::BlockIo)?;
     let mut root_sector = [0; RWFS_SECTOR_SIZE];
     let active = encode_root_record(0, 1, &encoded[..metadata_len], &mut root_sector)?;
-    write_blocks_checked(&mut device, RWFS_ROOT_A_LBA, &root_sector)
+    write_blocks_checked(device, RWFS_ROOT_A_LBA, &root_sector)
         .map_err(CheckpointError::BlockIo)?;
     device.flush().map_err(CheckpointError::BlockIo)?;
-
-    Ok(Rwfs {
-        device,
-        checkpoint: CheckpointMount {
+    Ok((
+        CheckpointMount {
             active,
             writable: true,
         },
         metadata,
-        protected_extents: [DataExtent::EMPTY; RWFS_MAX_INODES],
-        protected_extent_count: 0,
-        protected_extents_known: true,
-        stale: false,
-    })
+    ))
+}
+
+/// [`mount_rwfs`] variant that returns the device on failure so the caller
+/// keeps driver ownership (the multi-disk storage manager needs the device
+/// back to serve a later `mount` or `format` attempt, or to report state).
+pub fn mount_rwfs_or_return<D: WritableBlockDevice>(
+    mut device: D,
+) -> Result<Rwfs<D>, (D, CheckpointError)> {
+    match load_mounted(&mut device) {
+        Ok((checkpoint, metadata)) => Ok(Rwfs {
+            device,
+            checkpoint,
+            metadata,
+            protected_extents: [DataExtent::EMPTY; RWFS_MAX_INODES],
+            protected_extent_count: 0,
+            protected_extents_known: false,
+            stale: false,
+        }),
+        Err(error) => Err((device, error)),
+    }
+}
+
+/// [`format_rwfs`] variant that returns the device on failure for the same
+/// ownership reason as [`mount_rwfs_or_return`]. The destructive write path
+/// is unchanged: root-sector validation still runs before any write.
+pub fn format_rwfs_or_return<D: WritableBlockDevice>(
+    mut device: D,
+) -> Result<Rwfs<D>, (D, CheckpointError)> {
+    match format_rwfs_write(&mut device) {
+        Ok((checkpoint, metadata)) => Ok(Rwfs {
+            device,
+            checkpoint,
+            metadata,
+            protected_extents: [DataExtent::EMPTY; RWFS_MAX_INODES],
+            protected_extent_count: 0,
+            protected_extents_known: true,
+            stale: false,
+        }),
+        Err(error) => Err((device, error)),
+    }
 }
 
 /// Load and decode the mounted checkpoint from `device` without taking
@@ -826,6 +876,12 @@ impl<D: WritableBlockDevice> Rwfs<D> {
 
     pub fn into_device(self) -> D {
         self.device
+    }
+
+    /// Borrow the underlying block device for geometry/capability queries.
+    /// The multi-disk storage manager uses this for `diskutil info`.
+    pub const fn device(&self) -> &D {
+        &self.device
     }
 
     /// Flush the underlying device without a checkpoint commit. Commits

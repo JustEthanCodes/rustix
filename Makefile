@@ -5,7 +5,7 @@ PYTHON ?= python3
 KERNEL_TARGET ?= x86_64-unknown-none
 
 .PHONY: help fmt test check clippy build debug-build debug-image debug-run image smoke uefi-smoke \
-	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke power-smoke login-delay-smoke user-fault-smoke thread-smoke \
+	active-map-smoke frame-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke diskutil-smoke power-smoke login-delay-smoke user-fault-smoke thread-smoke \
 	input-smoke fault-smoke run verify verify-parallel wall-clock-smoke random-smoke \
 	storage-smoke storage-write-smoke storage-rwfs-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke \
 	userspace-failure-smoke acpi-shutdown-smoke acpi-reboot-smoke sdk-build image-budget
@@ -75,6 +75,9 @@ fd0-smoke:
 login-smoke:
 	$(PYTHON) scripts/boot.py login-smoke
 
+diskutil-smoke:
+	$(PYTHON) scripts/boot.py diskutil-smoke
+
 power-smoke:
 	$(PYTHON) scripts/boot.py power-smoke
 
@@ -141,7 +144,7 @@ image-budget: build
 	$(PYTHON) scripts/image-budget.py
 
 # Run sequentially: QEMU probes rebuild shared kernel/image artifacts.
-# Mirrors `just verify` exactly (fmt, test, check, then the 20 QEMU smokes).
+# Mirrors `just verify` exactly (fmt, test, check, then the 21 QEMU smokes).
 verify:
 	$(MAKE) fmt
 	$(MAKE) test
@@ -161,6 +164,7 @@ verify:
 	$(MAKE) sdk-fs-smoke
 	$(MAKE) fd0-smoke
 	$(MAKE) login-smoke
+	$(MAKE) diskutil-smoke
 	$(MAKE) power-smoke
 	$(MAKE) login-delay-smoke
 	$(MAKE) userspace-failure-smoke
