@@ -1,0 +1,136 @@
+# Implementation plan: `diskutil` and userspace disk API
+
+## Confirmed scope
+
+Implement a first version for **whole-disk QEMU transitional virtio-blk devices only**:
+
+- Userspace can list disks and inspect their geometry and mount state.
+- Userspace can mount a formatted RWFS at an existing directory path.
+- Userspace can format an unmounted disk as RWFS, but only with root credentials and explicit confirmation.
+- Formatting a mounted disk is rejected.
+- Do not imply partition support or physical-device support.
+
+## 1. Map and preserve the current contracts
+
+Before editing, review the current source and `AGENTS.md`:
+
+- `src/main.rs`: `initialize_qemu_rwfs`, `ActiveUserProcessSyscallContext`, filesystem syscall dispatch, `persistent_fs`, and `power_control`.
+- `src/arch/x86_64/virtio_blk.rs`: initialization, geometry, DMA ownership, and shutdown.
+- `src/rwfs.rs`: `format_rwfs`, `mount_rwfs`, and RWFS operations.
+- `src/process.rs`: `OpenFileDescription` and its `FileBackend`.
+- `src/vfs.rs`: existing mount router. It is **read-only** and is not currently used by the RWFS syscall path.
+- `src/syscall.rs`, `crates/rustix-user`, and `crates/librustix`: ABI constants, decoding, wrappers, and SDK APIs.
+- `build.rs`, `crates/rustix-init/src/main.rs`, and `scripts/image-budget.py`: utility build and installation path.
+
+Keep the existing boot behavior: boot must not autoformat a disk, and the default RWFS root must remain mounted as before. Preserve the current QEMU-only DMA assumptions.
+
+## 2. Add a bounded multi-disk storage manager
+
+Replace the single-device assumption with a fixed-capacity manager that owns discovered supported devices and their filesystem state.
+
+- Enumerate only the supported transitional virtio-blk functions from the validated PCI inventory.
+- Assign stable per-boot IDs in PCI-address order, such as `disk0`, `disk1`; include the PCI address in inspection output.
+- Set and document a small fixed maximum number of managed disks. Report unsupported/excess devices explicitly.
+- Track each disk as unmounted or mounted, including its RWFS and mount path. The boot root is mounted at `/`; it must never be format-eligible.
+- Keep device and filesystem ownership explicit. Do not retain duplicate mutable access to the same driver or RWFS.
+- Preserve IF-disabled, single-vCPU dispatch assumptions and existing DMA frame ownership/reclamation rules.
+
+A disk formatter must be able to operate on an **unmounted** device without losing driver ownership on errors. Add a separate explicit destructive formatting path; preserve the current blank-disk-safe provisioning behavior for boot/image setup.
+
+## 3. Add writable mount routing for RWFS
+
+Do not use the current read-only `Vfs` mount API as-is for writable RWFS volumes.
+
+Add a fixed-capacity RWFS mount table or extend the filesystem abstraction with an explicit writable backend. It must:
+
+- Mount only a valid RWFS on an existing directory.
+- Reject `/` as a new mountpoint, duplicate mountpoints, nested/ambiguous mounts unless deliberately supported, and a disk already mounted elsewhere.
+- Route paths using the longest matching mountpoint and a documented canonicalization rule.
+- Handle `.` and `..` consistently across mount roots.
+- Preserve mount identity in open-file descriptions so `read`, `write`, `seek`, inherited descriptors, and `dup` continue using the correct volume.
+- Route the applicable path operations through the same mount table: open/create/truncate, read/write by descriptor, metadata/stat, directory listing, `chdir`, mkdir/remove/rename/chmod, and filesystem-backed spawn/exec.
+- Keep account database and system provisioning operations anchored to the root filesystem unless their semantics are deliberately changed.
+
+Do not add unmount in this first version unless implementation requires it. If there is no unmount, document that a mounted disk cannot be reformatted until reboot.
+
+## 4. Extend the syscall ABI and SDK
+
+The current ABI is 1.11. Inspect live constants before choosing syscall numbers; the current ABI documentation and repository status notes may differ about syscall 50. Preserve append-only numbering, bump the ABI minor version, and update the docs and tests together.
+
+Add bounded calls for:
+
+1. Disk listing into a caller-provided buffer.
+2. Disk inspection by disk ID into a fixed-size record.
+3. RWFS mount by disk ID and NUL-terminated mountpoint.
+4. RWFS format by disk ID, with an explicit confirmation value.
+
+Define the wire record explicitly: fixed-width little-endian fields, reserved bytes validated as zero, a documented record size, geometry, capability/state flags, filesystem type, PCI address, and bounded mountpoint data. Do not copy Rust `repr(C)` structs directly across the ABI.
+
+Authorization and failure behavior:
+
+- `list` and `info` may be available to all users.
+- `mount` and `format` must be kernel-authorized for root; never rely on `diskutil` checks alone.
+- `format` requires explicit confirmation and rejects mounted disks before issuing writes.
+- Mounting an unformatted or corrupt disk fails; it must never trigger formatting.
+- Define stable errors for invalid IDs, already-mounted/busy disks, unsupported filesystems, permission failures, invalid mountpoints, and I/O/flush failures. Append new errors only if existing errors cannot represent them.
+- Validate and copy user buffers/paths before side effects.
+
+Expose typed APIs in `crates/rustix-user` and `crates/librustix`, with bounded buffers and no allocation requirement for basic listing. Add host tests for encoding/decoding, limits, errors, invalid paths, and wrapper behavior.
+
+## 5. Add the `diskutil` utility
+
+Add a standalone `crates/rustix-diskutil` application, built against `librustix` and installed by init as `/usr/bin/diskutil`.
+
+Initial command surface:
+
+```text
+diskutil list
+diskutil info <disk-id>
+diskutil mount <disk-id> <mountpoint>
+diskutil format <disk-id> rwfs --yes
+```
+
+- `--yes` is mandatory for format; missing confirmation must not call the destructive syscall.
+- Treat CLI checks as usability safeguards only; kernel authorization and mounted-disk checks remain authoritative.
+- Use conventional exit statuses: success `0`, operation failure `1`, usage error `2`.
+- Print explicit QEMU-only scope and useful geometry/mount state; do not imply partition or physical-device support.
+
+Register the crate in `Cargo.toml` and `build.rs`, embed and install its payload in `crates/rustix-init/src/main.rs`, and ensure image-budget accounting includes it.
+
+## 6. Flush and power transitions
+
+Once multiple RWFS volumes can be mounted, `power_control` must flush **all mounted writable volumes** before shutdown or reboot. A failed flush must prevent the power transition. Update the power/storage contracts and tests; do not continue using a root-only flush path.
+
+## 7. Add host and QEMU validation
+
+Host tests should cover:
+
+- Disk ID ordering/capacity and disk-info encoding.
+- Mountpoint canonicalization, longest-prefix routing, duplicate/missing/non-directory mountpoints, and `..` behavior.
+- Mounted disk format rejection with no device writes.
+- Format confirmation and privilege checks.
+- Descriptor routing to the correct volume through `dup` and process inheritance.
+- Flush-all success and failure behavior.
+
+Add a dedicated disposable `diskutil` QEMU smoke with two whole-disk images: the normal root disk plus a separate data disk. Verify listing and inspection, missing-confirmation and non-root denials, format of the unmounted data disk, mount at an existing directory, file operations through the mount, and rejection of formatting after mount. Verify persistence only across the restart scenario actually tested. Never use or format the user’s normal persistent image in this smoke.
+
+Add the command to `justfile` and keep the `Makefile` mirror in parity.
+
+## 8. Update documentation and report limits accurately
+
+Update:
+
+- `docs/architecture/syscall-abi.md`
+- `docs/architecture/storage.md`
+- `docs/architecture/drivers.md`
+- `docs/development/userspace.md`
+- `docs/development/testing.md`
+- `docs/roadmap/README.md` only for implementation and validation actually completed
+
+Explicitly state: whole-disk only, no partition table, QEMU transitional virtio-blk only, bounded device/mount count, format is destructive and non-atomic on I/O failure, and no physical-hardware claim.
+
+Run focused tests first, then formatting, workspace tests, target check/build, the new smoke, and `just verify` if runtime/storage/driver code changed. Follow the repository rule to record any durable new invariant or gotcha with `entire brain remember`; do not mark roadmap criteria complete before validation passes.
+
+---
+
+continue
