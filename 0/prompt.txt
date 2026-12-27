@@ -1,0 +1,5 @@
+I want to make a custom rust compiler for the os called rustz.
+
+---
+
+continue
