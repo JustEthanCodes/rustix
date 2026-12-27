@@ -1,0 +1,65 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MAWEE50NEBDWPFS8Q87PW5JB",
+  "strategy": "manual-commit",
+  "branch": "dev",
+  "checkpoints_count": 2,
+  "files_touched": [
+    "AGENTS.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "Makefile",
+    "build.rs",
+    "crates/rustix-init/src/main.rs",
+    "crates/rustz/Cargo.toml",
+    "crates/rustz/samples/ring3.rs",
+    "crates/rustz/src/asm.rs",
+    "crates/rustz/src/ast.rs",
+    "crates/rustz/src/check.rs",
+    "crates/rustz/src/codegen.rs",
+    "crates/rustz/src/diag.rs",
+    "crates/rustz/src/driver.rs",
+    "crates/rustz/src/elf.rs",
+    "crates/rustz/src/lexer.rs",
+    "crates/rustz/src/lib.rs",
+    "crates/rustz/src/main.rs",
+    "crates/rustz/src/parser.rs",
+    "docs/architecture/rustz.md",
+    "docs/development/testing.md",
+    "docs/development/userspace.md",
+    "docs/index.md",
+    "docs/roadmap/README.md",
+    "justfile",
+    "scripts/boot.py"
+  ],
+  "sessions": [
+    {
+      "metadata": "/0/metadata.json",
+      "transcript": "/0/full.jsonl",
+      "compact_transcript": "/0/transcript.jsonl",
+      "content_hash": "/0/content_hash.txt",
+      "prompt": "/0/prompt.txt"
+    }
+  ],
+  "token_usage": {
+    "input_tokens": 2644055,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 1245076480,
+    "output_tokens": 1646186,
+    "api_call_count": 1098
+  },
+  "redaction": {
+    "replacements": 62518,
+    "layers": {
+      "betterleaks": 8,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 91158,
+      "key_context": 0,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  }
+}
