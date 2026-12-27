@@ -19,6 +19,7 @@ This roadmap describes an incremental path from the current bare-metal kernel to
 - [Milestone 12 — graphical console and GUI](#milestone-12--graphical-console-and-gui-long-term)
 - [Milestone 13 — Linux guest environments](#milestone-13--linux-guest-environments-wsl-2inspired-exploratory-after-milestone-12)
 - [Milestone 14 — ARM64 platform support](#milestone-14--arm64-aarch64-platform-support-long-term)
+- [Toolchain track — rustz compiler](#toolchain-track--rustz-compiler-in-progress)
 
 ## How to read status
 
@@ -509,6 +510,252 @@ The current implementation targets x86_64. Add ARM64 as a separate platform back
 - [ ] Add host tests for architecture-independent policy and repeatable AArch64 QEMU tests for boot, diagnostics, memory setup, and configured interrupt/timer behavior. Track physical-hardware validation separately.
 
 **Exit criteria:** the documented AArch64 QEMU target boots the Rustix kernel through a validated platform initialization path, runs the explicitly supported kernel services with integration evidence, and leaves the existing x86_64 validation path passing. This milestone does not claim userspace or full feature parity across architectures.
+
+---
+
+## Toolchain track — rustz compiler (in progress)
+
+`crates/rustz` is Rustix's own compiler for a documented Rust subset, intended to make Rustix builds faster and lighter and eventually to run on Rustix and compile itself. It does not build on rustc, LLVM, an assembler, or a linker for the target: it parses source, checks types, encodes x86-64 machine code directly, and writes static Rustix ELF64 executables by hand. See [docs/architecture/rustz.md](../architecture/rustz.md).
+
+### Milestone 0 — bootstrap compiler (DONE locally 2026-12-22)
+
+- [x] `no_std` + `alloc` compiler core: lexer, parser, type checker, x86-64 instruction encoder, code generator, static ELF64 writer, with `hosted` std CLI.
+- [x] Documented Rust subset v0.1: `i64`/`bool`/`str`/`()`/`!`, functions, `let`/`let mut`, `if`/`else`, `while`, `return`, calls, arithmetic/bitwise/shift/comparison/logical operators, builtins `__write`/`__exit`/`__syscall6`, prelude `print`/`eprint`.
+- [x] Output matches the kernel's static ELF64 loader contract (`src/elf.rs`): page-aligned R+X text at `0x40000000`, no dynamic/interp/TLS, entry in RX segment, deterministic bytes.
+- [x] `just rustz-smoke` (QEMU): the kernel build compiles `crates/rustz/samples/ring3.rs` with rustz, init spawns it in Ring 3, and the sample's self-checks pass (exit 42 verified by init). Observed passing on 2026-12-22.
+- [x] Host tests: 78 tests for the core (84 with `hosted`), including lexer/parser/checker/encoder/codegen/ELF-writer and end-to-end compile tests.
+
+### Milestone 1 — typed integers, loops, and statics (DONE locally 2026-12-25)
+
+- [x] Fixed-width integer family (`i8`, `i16`, `i32`, `i64`, `isize`, `u8`, `u16`, `u32`, `u64`, `usize`) with canonical 64-bit representation, width-correct wrapping arithmetic, signed/unsigned division, remainder, comparisons, and shifts, plus `!` complement and `as` casts.
+- [x] Integer literal inference from context (default `i64`) with range validation, including negated literals (`-128` as `i8`).
+- [x] `loop`/`break`/`continue` and `else if` chains; control-flow validation of loop contexts and divergent infinite loops.
+- [x] Compile-time constant evaluator for `const`/`static`/`static mut` scalar initializers, sharing the runtime wrapping/shift/comparison semantics; `static mut` emitted in a read/write ELF data segment via RIP-relative access.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the rustz-compiled sample exercises the new features (including mutable statics and static `str` in the data segment) and exits 42, verified by init.
+- [x] Host tests: 124 tests for the core (130 with `hosted`).
+
+### Milestone 2 — structs (DONE locally 2026-12-25)
+
+- [x] Struct definitions (`struct Name { field: TYPE, ... }`) with scalar or nested struct fields, declaration-order 64-bit word layout, duplicate/primitive-collision/unknown-type/empty-struct/recursive-type validation.
+- [x] Struct literals (`Name { field: expr, ... }`, free field order, duplicate/missing/unknown-field checks, expected-type propagation into field expressions) and field access chains (`p.x`, `p.inner.x`) with unit and multi-word (`str`) field support.
+- [x] Field assignment (`p.x = ...`, `p.inner.y = ...`), whole-struct copies, struct-typed field assignment, and self-referential whole-struct reassignment evaluated into a temporary slot.
+- [x] Codegen frame-slot layout for fields and nested structs, exact static frame sizing, and explicit rejection of unsupported struct positions (function parameters/returns, items, discarded values) with diagnostics.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25 with the sample covering struct literals, field reads/writes, copies, 6-word nested structs, and `str` fields; serial marker `rustz: structs ok` observed.
+- [x] Host tests: 149 tests for the core (155 with `hosted`).
+
+### Milestone 3 — enums and `match` (DONE locally 2026-12-25)
+
+- [x] Enum definitions (`enum Name { Variant, Variant(Type, ...), ... }`) with unit and tuple-payload variants, payload types covering scalars, structs, and other enums, duplicate/empty/primitive-collision/recursive-type validation, and a 6-word size bound (`MAX_RETURN_WORDS`).
+- [x] Fixed tag-plus-payload layout: word 0 is the variant tag, payload fields follow from word 1 in declaration order; enum values are first-class locals, struct fields, function parameters, return values, and match results.
+- [x] `Enum::Variant` / `Enum::Variant(args...)` construction and `match` expressions with enum variant patterns (including payload bindings and `_`), boolean patterns, signed/unsigned integer literal patterns, wildcard `_`, expression arms, and block arms; exhaustiveness checking for enums, booleans, and integers.
+- [x] Concrete, non-generic prelude enums `Option { None, Some(i64) }` and `Result { Ok(i64), Err(i64) }`.
+- [x] Codegen: six-word return/expression register set (`RAX`, `RDX`, `RCX`, `RSI`, `R8`, `R9`), enum materialization into temporary slots, linear match lowering with payload binding copies, and enum fields inside structs.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the sample uses enums, `match`, prelude `Option`/`Result`, enum params/returns, a 5-word enum, struct/`str` payloads, and block arms; serial markers `rustz: match ok` and `rustz: enum str ok` observed, exit 42 verified by init.
+- [x] Host tests: 179 tests for the core (185 with `hosted`).
+
+### Milestone 4 — struct ABI, nested patterns, and `if let` (DONE locally 2026-12-25)
+
+- [x] Struct parameters and returns through the six-word register convention; all structs bounded to 6 words (`MAX_RETURN_WORDS`) like enums; callees receive by-value copies; struct literal field shorthand (`Point { x, y }`).
+- [x] Struct-valued match results and field access on struct-valued rvalues (literals, calls, match results).
+- [x] Recursive patterns: nested enum patterns, literal patterns inside enum payloads, struct patterns with shorthand/explicit fields and omitted-field ignoring, bare binding patterns, and wildcards at any depth.
+- [x] `if let` with `else`/`else if let`, nested patterns, struct patterns, bindings scoped to the then-block, and divergence-aware flow analysis.
+- [x] Recursive pattern-matrix exhaustiveness checking that rejects partially covered nested combinations.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the sample covers struct params/returns (including a 4-word struct), field shorthand, struct patterns, nested enum/struct patterns, literal payload patterns, and `if let`; serial markers `rustz: struct abi ok` and `rustz: nested patterns and if let ok` observed, exit 42 verified by init.
+- [x] Host tests: 194 tests for the core (200 with `hosted`).
+
+### Milestone 5 — fixed-size arrays and indexing (DONE locally 2026-12-25)
+
+- [x] `[T; N]` array type with positive integer-literal length, element types covering scalars/structs/enums/nested arrays, and a 6-word total bound (`MAX_RETURN_WORDS`).
+- [x] Array literals `[e1, e2, ...]` and repeat literals `[value; N]`, with expected-type propagation and non-literal element inference.
+- [x] `usize` indexing reads and writes (`a[i]`, `a[i][j]`, `points[i].x`, `buffer.cells[i]`), dynamic places for computed addresses, and composition with field access.
+- [x] Defined bounds behavior: constant out-of-range indices are compile-time diagnostics; dynamic indices are checked at runtime with an unsigned compare and trap via `ud2` (#UD → kernel process exit status 134) before any memory access.
+- [x] Arrays as parameters/returns, struct fields, enum payloads, and match/`if let` binding scrutinees.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: `ring3.rs` covers array literals, repeat literals, reads/writes, nested arrays, arrays of structs, array fields, array params/returns, dynamic in-bounds indexing, and `[str; 2]`; `bounds.rs` performs a dynamic out-of-bounds access and init observes status 134 without the success marker printing.
+- [x] Host tests: 213 tests for the core (219 with `hosted`).
+
+### Milestone 6 — no_std Rustix-facing driver (DONE locally 2026-12-25)
+
+- [x] Moved command-line parsing, default output naming, and the read/compile/write flow into the no_std compiler core (`crates/rustz/src/cli.rs`) behind a `DriverIo` trait; `crates/rustz/src/driver.rs` is now only a `std::fs`/standard-streams shim for the `hosted` feature.
+- [x] Rustix-targeted binary (`crates/rustz/src/rustix_main.rs`): `_start` captures the initial stack, parses argv, checks the ABI version, and implements `DriverIo` over `rustix_user` `open` (12), `read` (13), `write` (2), and `close` (6) through `int 0x80`.
+- [x] General-purpose bump global allocator (`crates/rustz/src/rustix_allocator.rs`) backed by `rustix_user::mmap_region`, since the SDK's `UserAllocator` is capped at 2048-byte blocks.
+- [x] Kernel build compiles the no_std `rustz` rlib and `rustix_main.rs` into `rustz.elf` (335,000 bytes) using `crates/rustz/linker.ld`; init installs it as `/usr/bin/rustz` and runs it against a disposable RWFS volume.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: rustz running on Rustix compiled `samples/on_rustix.rs` from `/rustz/input.rs` to `/rustz/output`; the produced ELF ran on Rustix, printed `rustz on rustix: compiled on rustix`, and exited 42; a second run on an invalid source exited 1 and rendered `error: expected \`i64\`, found \`bool\`` at ` --> /rustz/bad.rs:2:17` on stderr.
+- [x] Host tests: 221 tests for the core (227 with `hosted`), including mock-`DriverIo` tests of the shared no_std CLI.
+
+### Milestone 7 — references and slices (DONE locally 2026-12-25)
+
+- [x] Reference types `&T` and `&mut T` (one-word pointers), borrow expressions `&place`/`&mut place`, dereference reads/writes `*r`, field/element projection through references (`(*r).x = v;`), and `&str` type resolving to `str` while `&mut str` and `&` of `str` are rejected.
+- [x] Slice types `&[T]` and `&mut [T]` (two-word fat pointer: data pointer, runtime length), slice creation from arrays in slice-typed contexts (`let s: &[T] = &array;`, function arguments), runtime bounds checks on slice indexing (same `#UD`/status 134 trap), mutable slice element writes, slices of `str`/structs/enums, and `.len()` on arrays, slices, and `str`.
+- [x] Mutability tracking for places: `&mut` and writes through `&mut T`/`&mut [T]` require a mutable place or mutable reference; writing through shared references or immutable slices is rejected; references and slices are confined to locals and function parameters (no returns, aggregate fields, enum payloads, array elements, or statics); no borrow checker/lifetimes.
+- [x] Codegen: indirect places through stored pointer addresses, runtime slice length checks, `lea`-based address taking for locals/fields/elements/statics, and register passing for reference/slice parameters within the 6-word limit.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the ring3 sample covers `&mut` to locals/struct fields/array elements, shared refs, refs to statics, `&str` params, immutable/mutable slices, `.len()`, and slices of `str`, with marker `rustz: refs and slices ok`; the on-Rustix sample also compiles and runs using slices and `&mut`.
+- [x] Host tests: 232 tests for the core (238 with `hosted`).
+
+### Milestone 8 — `while let`, `for` ranges, and integer formatting (DONE locally 2026-12-25)
+
+- [x] `while let Pattern = expr { ... }` with nested patterns, bindings scoped to the loop body, re-evaluated scrutinee each iteration, and `break`/`continue`.
+- [x] `for name in start..end` and `start..=end` over integer types, with endpoint evaluation once, type inference from the non-literal endpoint, immutable per-iteration binding, `_` discard, width-correct signed/unsigned comparisons, and overflow-safe inclusive increments; `break`/`continue` with `continue` advancing.
+- [x] `__write_byte(fd, byte) -> i64` compiler builtin over syscall 2, and prelude `write_i64(fd, value)` / `print_i64(value)` decimal formatters (no heap allocation, handling negative values and `i64::MIN`).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25 with while-let/for checks, printed numbers (`12345`, `-42`, `i64::MIN`, `0`), marker `rustz: loops and formatting ok`, and the on-Rustix sample also using `for`/`while let`.
+- [x] Host tests: 242 tests for the core (248 with `hosted`).
+
+### Milestone 9 — modules (DONE locally 2026-12-25)
+
+- [x] Inline modules (`mod name { ... }`, nestable) and `pub` visibility for modules, structs, enums, functions, constants, statics, and struct fields; private-by-default access limited to the declaring module and its descendants, with the crate root as ancestor of every module.
+- [x] `use` declarations with `as` aliases, `crate::`/`self::`/`super::` prefixes, fixed-point import resolution, and explicit rejection of `pub use`, external `mod name;`, grouped/glob imports, and direct enum-variant imports.
+- [x] Qualified paths in types, function calls, item references, struct literals, enum constructors, and patterns; module-scoped constants, statics, and `static mut`.
+- [x] Per-module canonical declaration keys (`module::name`) and codegen labels, so identical private names in different modules do not collide; checker resolves names and rewrites call/item references to canonical keys.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the ring3 sample defines modules with private/public functions and fields, `use` aliases, module `static mut` state, and duplicate private function names, printing marker `rustz: modules ok`; the on-Rustix sample also declares and imports a module.
+- [x] Host tests: 258 tests for the core (264 with `hosted`).
+
+### Milestone 10 — generics and monomorphization (DONE locally 2026-12-25)
+
+- [x] Type parameter lists on `fn`, `struct`, and `enum` declarations (`<T, U>`), parsed with duplicate/primitive-collision diagnostics; generic `const`/`static` rejected.
+- [x] Generic type arguments in type positions (`Pair<i64, bool>`, `Maybe<Maybe<i64>>`), including nested `>>` token splitting and generic arguments in arrays, references, slices, struct fields, and enum payloads.
+- [x] Type-parameter inference for generic function calls (non-integer-literal arguments, expected result type, then integer-literal arguments), generic struct literals (expected type or field initializers), and generic enum constructors (expected type or payload arguments).
+- [x] On-demand monomorphization with cached concrete struct/enum layouts and function instances (`identity<i64>`, `Pair<i64, bool>`), per-instance signatures and codegen labels, recursive-instantiation detection, and a 256-instance limit.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the ring3 sample exercises generic functions (`identity`, `make_pair`, `first_item`, `maybe_value`, `set_value`), generic struct `Pair<T, U>`, generic enum `Maybe<T>` with payload/unit variants and match, and generic slice inference, printing `rustz: generics ok` and exiting 42; the on-Rustix sample also calls a generic `identity<T>`.
+- [x] Host tests: 270 tests for the core (276 with `hosted`).
+
+### Milestone 11 — multi-file modules (`mod name;`) (DONE locally 2026-12-25)
+
+- [x] `mod name;` and `pub mod name;` external file modules, including nested external modules inside inline or external modules, with the deterministic `<base>/<module segments>.rs` path convention.
+- [x] `compile_with_loader(source, base_directory, loader)` in the no_std core; `compile(source)` rejects external modules when no loader is configured; hosted and Rustix CLIs implement the loader over their `DriverIo` (`std::fs` or `int 0x80` `open`/`read`).
+- [x] Spans carry a file id (0 = root input, 1+ = loaded modules); the CLI renders diagnostics against the correct loaded source file for parse and type errors.
+- [x] `rustz.elf` built with `-Copt-level=s` and `--strip-all` (386,272 bytes) so the probe init carrier stays within the 512-page image/mapping limits (471 pages observed).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: `ring3.rs` declares `mod external;` resolved from `crates/rustz/samples/external.rs`, printing `rustz: external module ok`; the on-Rustix compile loads `/rustz/helpers.rs` for `mod helpers;` (containing a nested inline module) and runs the produced program.
+- [x] Host tests: 279 tests for the core (285 with `hosted`).
+
+### Milestone 12 — aggregate constants/statics and array patterns (DONE locally 2026-12-25)
+
+- [x] `const`, `static`, and `static mut` items of struct, enum, and array types (including embedded `str` values and nested aggregates), with field/element reads and writes on statics and `const` items emitted as read-only rodata slots.
+- [x] Extended constant evaluation: struct literals, enum constructors, array and repeat literals, field access, array indexing, and `.len()`, with aggregate `ConstValue` trees flattened into exact memory words (enum padding zero-filled, `str` fields/array elements storing string-pool pointers + lengths).
+- [x] Array patterns `[p1, p2, ...]` for fixed-size arrays, with literal/binding/wildcard/enum/struct/nested-array subpatterns, element-wise codegen tests, length diagnostics, and recursive pattern-matrix exhaustiveness.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the ring3 sample uses aggregate `const`/`static`/`static mut` values (`BASE_POINT`, `COEFFICIENTS`, `DEFAULT_SIGNAL`, `DEFAULT_ARRAY_STATE`, `SCRATCH_LABEL`, `SCRATCH`) and array patterns (literal/binding, nested `[[a,b],[c,d]]`, struct pattern with literal, enum payload array), printing `rustz: aggregate consts and array patterns ok`; the on-Rustix sample also uses `const BASE: Point`, `const OFFSETS: [i64; 3]`, and a `[a, b, c]` pattern.
+- [x] Host tests: 287 tests for the core (293 with `hosted`).
+
+### Milestone 13 — traits, methods, and trait bounds (DONE locally 2026-12-25)
+
+- [x] `trait Name { ... }` definitions with `self`, `&self`, and `&mut self` receivers, trait names in the type namespace (`pub trait`, paths, `use` imports), and no default bodies/associated items/receiver-less methods.
+- [x] `impl Trait for Type { ... }` and inherent `impl Type { ... }` blocks (concrete targets including generic instances), with full method-set checking, exact receiver/parameter/return-type agreement, duplicate impl/method rejection, and synthetic `<Target as Trait>::method` / `Target::method` function lowering.
+- [x] Method call syntax `receiver.method(args...)` with static dispatch (inherent methods first, ambiguity error across multiple trait impls), auto-borrow of value receivers (`&self`/`&mut self`, mutability-checked), reference auto-deref for method lookup and field access (`self.x`, `value.bump()` through `&mut T`), and built-in `.len()` fallback.
+- [x] Trait bounds on generic function type parameters (`fn f<T: Trait>`, multiple bounds with `+`), validated at definition time and checked against the complete trait impl table during monomorphization (`type X does not implement trait T`).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: the ring3 sample defines `trait Score` with three receivers, implements it for `Point` plus an inherent `Point::product`, and uses generic bounded helpers `total_score<T: Score>`, `add_score<T: Score>`, and `bump_score<T: Score>(&mut T)`, printing `rustz: traits and methods ok`; the on-Rustix sample defines `trait Scale`, `impl Scale for Point`, and `fn scaled<T: Scale>`.
+- [x] Host tests: 294 tests for the core (300 with `hosted`).
+
+### Milestone 14 — general formatting intrinsic (`__format`) (DONE locally 2026-12-25)
+
+- [x] New `crates/rustz/src/format.rs` compile-time format-string parser supporting literal text, `{{`/`}}` escapes, `{}` display, `{:x}`/`{:X}` hex, `{:b}` binary, and `{:o}` octal, with malformed-brace and unsupported-specifier diagnostics.
+- [x] `__format(fd, "fmt", args...)` compiler builtin validated in the checker: literal-only format string, exact placeholder count, display for integers/`bool`/`str`, radix specs for integers only, reserved name (cannot be redefined).
+- [x] Codegen evaluates fd and all arguments left to right into frame slots before output, emits literal segments as direct `write` syscalls, and calls allocation-free prelude helpers (`write_str`, `write_bool`, `write_u64_base`, `write_u64`, `write_i64`, `write_hex_lower`, `write_hex_upper`, `write_binary`, `write_octal`), width-normalizing signed/narrow values before radix formatting.
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: `ring3.rs` prints `rustz: format=-42 hex=ff upper=FF bin=101 oct=10 bool=true text=ok`, `rustz: narrow=ff wide=ffffffffffffffff braces={} ok`, and `rustz: format intrinsic ok`; the on-Rustix sample prints `rustz on rustix: format=42 hex=ff`.
+- [x] Host tests: 305 tests for the core (311 with `hosted`).
+
+### Milestone 15 — `Self`, default trait methods, and associated functions (DONE locally 2026-12-25)
+
+- [x] `Self` type resolution in trait/impl signatures (including `&Self`), local annotations, `Self { ... }` struct literals, and `Self::function()`/`Self::Variant` paths; trait signature validation defers `Self`-mentioning types to concrete impl matching.
+- [x] Default trait method bodies (`fn m(...) -> T { ... }`); impls may omit them and get a per-target materialized function using the trait's module for name resolution, or override them with a signature-checked implementation.
+- [x] Associated functions (receiver-less trait/impl methods) with `Type::function(...)` and `Self::function(...)` path-call resolution, generic-bound dispatch via `T::function(...)`, and separation from receiver method lookup (dot calls only find receiver methods; path calls only find associated functions).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: `ring3.rs` adds `Score::from_parts` (associated function), a default `Score::doubled` method, `build_point<T: Score>`, and `Self` usage, printing `rustz: Self, defaults, and associated functions ok`; the on-Rustix sample adds `Scale::origin` and a default `Scale::scale_twice` method.
+- [x] Host tests: 310 tests for the core (316 with `hosted`).
+
+### Milestone 16 — generic `impl` blocks (DONE locally 2026-12-25)
+
+- [x] Generic `impl<T, ...> Target { ... }` blocks for inherent methods/associated functions and generic trait implementations (`impl<T: Score> Score for Pair<T, T>`), with parser support for type parameters and bounds on impl blocks, and rejection of generic methods (`fn method<U>`) and bare type-parameter targets.
+- [x] Template-based method lookup: concrete impl entries first, then `GenericImplTemplate` matching via `match_template_type`, impl type-parameter bound checking via `template_bounds_hold`, trait bound satisfaction through `type_implements_trait` (including generic trait impls), and on-demand method/associated-function instantiation (`instantiate_impl_method` + `register_method_function`) with concrete function keys and per-instance pending functions.
+- [x] Expected-type inference for associated functions on generic type templates (`let p: Pair<u8, i64> = Pair::make(250, -5);`).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-25: `ring3.rs` uses generic inherent `Pair<T, U>` methods/associated functions (`first`, `make`, `swap`) plus generic trait impl `impl<T: Quantity> Quantity for Pair<T, T>` and bounded `impl<T: Quantity> Pair<T, T>`, printing `rustz: generic impls ok`; the on-Rustix sample adds a generic `Holder<T>` inherent impl and `impl<T: Amount> Amount for Holder<T>`.
+- [x] Host tests: 317 tests for the core (323 with `hosted`).
+
+### Milestone 17 — trait objects and dynamic dispatch (DONE locally 2026-12-27)
+
+- [x] `&dyn Trait` / `&mut dyn Trait` two-word fat pointers `(data pointer, vtable pointer)`; `Ty::Dyn { trait_index, mutable }` with interned trait keys, `TypeExprKind::DynRef` parsing (`&dyn`/`&mut dyn` only — bare `dyn Trait` and `as &dyn` casts rejected), and object-safety validation (every method needs a `self`/`&self`/`&mut self` receiver; no `Self` in parameter/return types).
+- [x] Coercion from `&Concrete`/`&mut Concrete` to `&dyn Trait`/`&mut dyn Trait` at expected-type positions (let annotations, call arguments, assignments, match arms), verifying the concrete type implements the trait including through generic trait impls, and recording vtable method function keys in trait declaration order in `Analysis.dyn_vtables`.
+- [x] One read-only vtable per `(trait, concrete type)` emitted in the text segment's read-only tail with absolute method addresses; dyn method calls rewrite to `ExprKind::DynCall`, loading the vtable entry through `R11`/`R10` and calling indirectly; `&mut self` methods require `&mut dyn`, inherent methods are unavailable on trait objects, and trait objects are restricted to locals/parameters (no struct/enum/array/static storage, no matching, no returning `&dyn` past the frame).
+- [x] `just rustz-smoke` (QEMU) passed on 2026-12-27: `ring3.rs` coerces two concrete types to `&dyn DynamicValue` and `&mut dyn DynamicCounter` (shared and mutable vtable dispatch through parameters and locals) printing `rustz: trait objects ok`; the on-Rustix sample dispatches a `&dyn Measured` object.
+- [x] Host tests: 329 tests for the core (335 with `hosted`).
+
+### Planned work
+
+- [ ] Grow the language subset toward self-hosting: borrow checking/lifetimes, heap allocation/`String` and buffer formatting, advanced traits (generic traits, associated types/constants, trait objects in aggregates), and dynamic formatting beyond `__format`'s fixed specifier set.
+- [ ] Generic traits, associated types/constants, and trait bounds on struct/enum type parameters; `Box<dyn Trait>`/by-value `dyn Trait` if heap allocation lands.
+- [ ] Explicit turbofish type arguments at expression call sites if needed.
+- [ ] `pub use` re-exports, grouped/glob `use` imports.
+- [ ] Slice array patterns/rest patterns (`[a, ..]`); matching on `str`.
+- [ ] Improve code generation: direct operand handling, constant folding, dead-code elimination, and compact addressing modes; measure output size and compile time against rustc-built equivalents.
+- [ ] Self-compile milestone: rustz running on Rustix compiles `crates/rustz` into a working Rustix binary that runs in QEMU and reproduces its output.
+- [ ] Integrate rustz outputs with the Rustix payload/image workflow (beyond the opt-in `probe-rustz` smoke) once the subset covers real applications.
+
+**Exit criteria:** rustz compiles its own source on Rustix, the produced compiler runs in QEMU and compiles a program that runs on Rustix, and host tests plus QEMU smokes cover the documented subset and output contract.
+
+### Rustc-replacement track (planned)
+
+Long-term goal, stated by the project owner: rustz becomes a drop-in, full
+replacement for `rustc` — able to build arbitrary Rust projects quickly, on
+Rustix and on macOS, Windows, and Linux hosts. This is a multi-stage program,
+not a committed schedule; each stage below has its own exit criteria and none
+of it is validated yet. The near-term ordering is deliberate: language
+completeness first, then self-hosting, then the Rustix tree, then the
+driver/ecosystem surface, then non-x86_64 and non-Rustix targets, then
+performance. Reaching "builds all Rust projects" requires the full language
+(macros, async, unsafe/FFI, the standard library) plus every target ABI — the
+milestones below sequence that work but do not claim it is small.
+
+- [ ] **RC-1 — borrow checking and lifetimes.** Region inference for
+  references/slices, borrow/move checking for locals and aggregates,
+  lifetime parameters on functions/structs/enums/traits, and `'static`.
+  Prerequisite for compiling real-world Rust; largest single language gap.
+  First increment landed 2026-12-27 (344 host tests plus `just rustz-smoke`):
+  lexical borrow checking with statement-region temporary loans and
+  last-use-expiring scope loans on place roots; no regions, lifetime
+  parameters, `'static`, or move checking yet.
+- [ ] **RC-2 — heap allocation and owned types.** `Box<T>`, `Vec<T>`,
+  `String`, and buffer formatting (`format!`-style) over a Rustix allocator
+  shim; required before rustz can compile `alloc`-dependent code including
+  itself.
+- [ ] **RC-3 — remaining trait system.** Generic traits, associated
+  types/constants, trait objects in aggregates and return position,
+  struct/enum type-parameter bounds, and the remaining object-safety/dyn
+  corners.
+- [ ] **RC-4 — macros.** `macro_rules!` with hygiene, then the std macros
+  (`format!`, `vec!`, `println!`-family); proc macros are a separate later
+  decision (a proc-macro host is effectively a second compiler).
+- [ ] **RC-5 — unsafe and FFI surface.** Raw pointer arithmetic/casts,
+  unions, `extern "C"` declarations and calls, inline assembly or a documented
+  substitute, `transmute`-class intrinsics with safety diagnostics, and
+  target-feature attributes — the substrate `core`/`std` and OS crates need.
+- [ ] **RC-6 — self-host.** rustz (running natively on Rustix and as a host
+  binary) compiles `crates/rustz` into a working compiler whose output
+  reproduces its own behavior; dogfoods RC-1 through RC-5.
+- [ ] **RC-7 — Rustix tree on rustz.** `librustix`, `rustix-user`, the
+  userspace shell, and all standalone utilities build with rustz instead of
+  rustc inside `build.rs`; `just verify-parallel`-equivalent QEMU validation
+  passes on rustz-produced payloads.
+- [ ] **RC-8 — rustc-compatible driver surface.** rustc-style CLI (crate
+  inputs, `--extern`, `-C`/`-O`/`--edition`/`--cfg`, crate name/metadata), a
+  crate-graph model so multi-crate projects build, rustc-compatible
+  diagnostic rendering (including `--error-format=json`), and panic/runtime
+  shims so compiled programs have defined startup/teardown.
+- [ ] **RC-9 — `core`/`alloc`/`std` coverage.** Enough of the standard
+  library for real crates: start with `core`/`alloc` subsets on Rustix, then a
+  documented hosted-`std` subset per OS; maintain an explicit crate-compat
+  matrix of what builds and what does not.
+- [ ] **RC-10 — non-x86_64 and non-Rustix targets.** AArch64 backend first
+  (Linux/macOS), then Windows (MSVC and GNU ABIs) with OS shims; each target
+  gets its own ABI lowering, panic/runtime, and QEMU/hardware validation.
+- [ ] **RC-11 — performance.** Optimizing pipeline (inlining,
+  constant propagation/folding, dead-code elimination, register allocation,
+  compact addressing), parallel compilation, and incremental builds; measured
+  against rustc on a defined benchmark suite with published numbers.
+- [ ] **RC-12 — ecosystem gate.** A defined set of real-world crates builds
+  and runs on every supported target; "drop-in replacement" is only claimed
+  once this gate passes, not before.
+
+**Rustc-replacement exit criteria (aspirational):** rustz builds the Rustix
+userspace tree and a documented set of external crates on Rustix, macOS,
+Linux, and Windows without rustc/LLVM, at a compile-time and output-quality
+level competitive with rustc, with diagnostics and driver behavior
+compatible enough to substitute in existing build workflows.
 
 ---
 

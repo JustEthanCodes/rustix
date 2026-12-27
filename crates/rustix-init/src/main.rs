@@ -1,5 +1,9 @@
 #![no_std]
 #![no_main]
+// The probe-rustz diagnostic image omits the command utilities (and their
+// embedded payloads) to keep its init carrier within the kernel's 512-page
+// image/mapping limits while embedding the rustz compiler.
+#![cfg_attr(rustix_rustz_probe, allow(dead_code))]
 
 extern crate alloc;
 
@@ -62,6 +66,27 @@ const EXEC_TARGET_IMAGE: &[u8] =
     not(rustix_pipe_probe)
 ))]
 const SDK_HELLO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustix-hello.elf"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_HELLO_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustz-hello.elf"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_BOUNDS_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustz-bounds.elf"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_COMPILER_IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustz.elf"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_INPUT_PATH: &[u8] = b"/rustz/input.rs\0";
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_OUTPUT_PATH: &[u8] = b"/rustz/output\0";
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_BAD_INPUT_PATH: &[u8] = b"/rustz/bad.rs\0";
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rustz-on-rustix.rs"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_HELPERS_SOURCE: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/rustz-on-rustix-helpers.rs"));
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_HELPERS_PATH: &[u8] = b"/rustz/helpers.rs\0";
+#[cfg(rustix_rustz_probe)]
+const RUSTZ_BAD_SOURCE: &[u8] = b"fn main() {\n    let x = 1 + true;\n}\n";
 #[cfg(all(
     not(rustix_child_probe),
     not(rustix_fault_probe),
@@ -1320,6 +1345,93 @@ fn init_main() -> i32 {
             exit(205);
         }
 
+        // Rustz sample: an x86-64 Rustix ELF produced by the repository's
+        // own `rustz` compiler (`crates/rustz`) instead of rustc. The sample
+        // checks the language subset it exercises and exits 42 on success.
+        #[cfg(rustix_rustz_probe)]
+        {
+            let rustz_region = match rustix_user::mmap_region(RUSTZ_HELLO_IMAGE.len()) {
+                Ok(region) => region,
+                Err(_) => exit(271),
+            };
+            // SAFETY: The region is writable and large enough for the embedded ELF.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    RUSTZ_HELLO_IMAGE.as_ptr(),
+                    rustz_region.as_mut_ptr(),
+                    RUSTZ_HELLO_IMAGE.len(),
+                );
+            }
+            let rustz_pid = {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(rustz_region.as_mut_ptr(), RUSTZ_HELLO_IMAGE.len())
+                };
+                match rustix_user::spawn(bytes, 2) {
+                    Ok(pid) => pid,
+                    Err(_) => exit(272),
+                }
+            };
+            if rustix_user::munmap_region(rustz_region).is_err() {
+                exit(273);
+            }
+            let mut rustz_status = i32::MIN;
+            match rustix_user::wait(rustz_pid, Some(&mut rustz_status)) {
+                Ok(pid) if pid == rustz_pid && rustz_status == 42 => {}
+                _ => exit(274),
+            }
+            if rustix_user::write_all(
+                rustix_user::STDOUT,
+                b"rustix-init: rustz-compiled sample spawned, waited, and exited 42\n",
+            )
+            .is_err()
+            {
+                exit(275);
+            }
+
+            // Bounds-check sample: a dynamic out-of-bounds array index must
+            // trap (#UD) and terminate the child with status 134 (128 + 6).
+            let bounds_region = match rustix_user::mmap_region(RUSTZ_BOUNDS_IMAGE.len()) {
+                Ok(region) => region,
+                Err(_) => exit(276),
+            };
+            // SAFETY: The region is writable and large enough for the embedded ELF.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    RUSTZ_BOUNDS_IMAGE.as_ptr(),
+                    bounds_region.as_mut_ptr(),
+                    RUSTZ_BOUNDS_IMAGE.len(),
+                );
+            }
+            let bounds_pid = {
+                let bytes = unsafe {
+                    core::slice::from_raw_parts(
+                        bounds_region.as_mut_ptr(),
+                        RUSTZ_BOUNDS_IMAGE.len(),
+                    )
+                };
+                match rustix_user::spawn(bytes, 2) {
+                    Ok(pid) => pid,
+                    Err(_) => exit(277),
+                }
+            };
+            if rustix_user::munmap_region(bounds_region).is_err() {
+                exit(278);
+            }
+            let mut bounds_status = i32::MIN;
+            match rustix_user::wait(bounds_pid, Some(&mut bounds_status)) {
+                Ok(pid) if pid == bounds_pid && bounds_status == 134 => {}
+                _ => exit(279),
+            }
+            if rustix_user::write_all(
+                rustix_user::STDOUT,
+                b"rustix-init: rustz bounds-check sample trapped with status 134\n",
+            )
+            .is_err()
+            {
+                exit(280);
+            }
+        }
+
         // Filesystem launch round (ABI v1.3): ensure /usr/bin, write the SDK
         // sample there through open/write (or reuse the persisted file),
         // spawn it by path with argv, spawn it again by executable search,
@@ -1616,7 +1728,10 @@ fn init_main() -> i32 {
                 // Install the command utilities into /usr/bin so the
                 // userspace shell finds them through PATH (the shell's
                 // ls/cat/cp/mv/mkdir/touch/rm/rmdir are external commands,
-                // not builtins, since Milestone 6b utilities).
+                // not builtins, since Milestone 6b utilities). The probe-rustz
+                // diagnostic image skips them to keep the embedded rustz
+                // compiler within the init carrier limits.
+                #[cfg(not(rustix_rustz_probe))]
                 if !install_utilities() {
                     exit(252);
                 }
@@ -1731,6 +1846,7 @@ fn init_main() -> i32 {
                     // parks in the sleep syscall), then run the kill
                     // utility against it. The parent blocks in wait for
                     // the killer first, so neither side spins.
+                    #[cfg(not(rustix_rustz_probe))]
                     {
                         let sleep_path =
                             match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/sleep\0") {
@@ -1874,9 +1990,132 @@ fn init_main() -> i32 {
             }
         }
 
+        #[cfg(rustix_rustz_probe)]
+        rustz_on_rustix_round();
+
         fd0_probe_round();
 
         42
+    }
+}
+
+/// Install and run the Rustix-targeted `rustz` compiler inside Rustix: write a
+/// source file to RWFS, run `rustz input -o output`, then execute the ELF it
+/// produced and verify the exit status. Also checks a compile-error source.
+#[cfg(rustix_rustz_probe)]
+#[inline(never)]
+fn rustz_on_rustix_round() {
+    let directory =
+        match core::ffi::CStr::from_bytes_with_nul(b"/rustz\0") {
+            Ok(path) => path,
+            Err(_) => exit(281),
+        };
+    match rustix_user::mkdir(directory) {
+        Ok(()) | Err(rustix_user::SyscallError::AlreadyExists) => {}
+        Err(rustix_user::SyscallError::NotSupported) => {
+            let _ = rustix_user::write_all(
+                rustix_user::STDOUT,
+                b"rustix-init: rustz on rustix skipped (no persistent volume)\n",
+            );
+            return;
+        }
+        Err(_) => exit(281),
+    }
+
+    let write_source = |path_bytes: &[u8], source: &[u8]| -> bool {
+        let Ok(path) = core::ffi::CStr::from_bytes_with_nul(path_bytes) else {
+            return false;
+        };
+        let flags = rustix_user::OPEN_FLAG_WRITE
+            | rustix_user::OPEN_FLAG_CREATE
+            | rustix_user::OPEN_FLAG_TRUNCATE;
+        let Ok(descriptor) = rustix_user::open(path, flags) else {
+            return false;
+        };
+        let written = rustix_user::write_all(descriptor, source).is_ok();
+        let closed = rustix_user::close(descriptor).is_ok();
+        written && closed
+    };
+    if !write_source(RUSTZ_INPUT_PATH, RUSTZ_SOURCE) {
+        exit(282);
+    }
+    if !write_source(RUSTZ_HELPERS_PATH, RUSTZ_HELPERS_SOURCE) {
+        exit(295);
+    }
+    if !write_source(RUSTZ_BAD_INPUT_PATH, RUSTZ_BAD_SOURCE) {
+        exit(283);
+    }
+
+    let compiler_path = match core::ffi::CStr::from_bytes_with_nul(b"/usr/bin/rustz\0") {
+        Ok(path) => path,
+        Err(_) => exit(284),
+    };
+    if !install_embedded_cstr(compiler_path, RUSTZ_COMPILER_IMAGE) {
+        exit(285);
+    }
+
+    // Compile /rustz/input.rs into /rustz/output, then run the written ELF.
+    let compile_pid = match rustix_user::spawn_path_argv(
+        compiler_path,
+        &["rustz", "/rustz/input.rs", "-o", "/rustz/output"],
+        &[],
+        8,
+    ) {
+        Ok(pid) => pid,
+        Err(_) => exit(286),
+    };
+    let mut compile_status = i32::MIN;
+    match rustix_user::wait(compile_pid, Some(&mut compile_status)) {
+        Ok(pid) if pid == compile_pid && compile_status == 0 => {}
+        _ => exit(287),
+    }
+    let output_path = match core::ffi::CStr::from_bytes_with_nul(RUSTZ_OUTPUT_PATH) {
+        Ok(path) => path,
+        Err(_) => exit(288),
+    };
+    if rustix_user::chmod(output_path, 0o755).is_err() {
+        exit(288);
+    }
+    let run_pid = match rustix_user::spawn_path_argv(output_path, &["rustz-output"], &[], 2) {
+        Ok(pid) => pid,
+        Err(_) => exit(289),
+    };
+    let mut run_status = i32::MIN;
+    match rustix_user::wait(run_pid, Some(&mut run_status)) {
+        Ok(pid) if pid == run_pid && run_status == 42 => {}
+        _ => exit(290),
+    }
+    if rustix_user::write_all(
+        rustix_user::STDOUT,
+        b"rustix-init: rustz compiled and ran a program on rustix (exit 42)\n",
+    )
+    .is_err()
+    {
+        exit(291);
+    }
+
+    // Compile-error path: exit status 1 and a rendered diagnostic on stderr.
+    let reject_pid = match rustix_user::spawn_path_argv(
+        compiler_path,
+        &["rustz", "/rustz/bad.rs", "-o", "/rustz/bad-output"],
+        &[],
+        8,
+    ) {
+        Ok(pid) => pid,
+        Err(_) => exit(292),
+    };
+    let mut reject_status = i32::MIN;
+    match rustix_user::wait(reject_pid, Some(&mut reject_status)) {
+        Ok(pid) if pid == reject_pid && reject_status == 1 => {}
+        _ => exit(293),
+    }
+    if rustix_user::write_all(
+        rustix_user::STDOUT,
+        b"rustix-init: rustz rejected an invalid program on rustix (exit 1)\n",
+    )
+    .is_err()
+    {
+        exit(294);
     }
 }
 

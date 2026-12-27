@@ -1,0 +1,20 @@
+[package]
+name = "rustz"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustz: a from-scratch compiler for a documented Rust subset targeting Rustix"
+
+[features]
+# Host-side command-line driver (std: argument parsing and file I/O).
+# The compiler core stays no_std + alloc so it can eventually run on Rustix.
+hosted = []
+
+[[bin]]
+name = "rustz"
+path = "src/main.rs"
+required-features = ["hosted"]
+
+[lib]
+path = "src/lib.rs"

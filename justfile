@@ -96,6 +96,10 @@ shell-pipeline-smoke:
 process-smoke:
     python3 scripts/boot.py process-smoke
 
+# Compile a sample with rustz, run it in Ring 3 in QEMU, then restore the default image.
+rustz-smoke:
+    python3 scripts/boot.py rustz-smoke
+
 # Verify ABI v1.2 open/write and spawn-by-path launch from persistent RWFS across two boots.
 sdk-fs-smoke:
     python3 scripts/boot.py sdk-fs-smoke
@@ -167,7 +171,7 @@ watch-test:
     RUST_MIN_STACK=67108864 cargo watch --locked -x 'test --workspace --lib'
 
 # Run formatting, host tests, target checks, and boot, storage, scheduler, input, process, and power QEMU smokes.
-verify: fmt test check image-budget smoke uefi-smoke storage-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke sdk-fs-smoke fd0-smoke login-smoke diskutil-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
+verify: fmt test check image-budget smoke uefi-smoke storage-smoke storage-rwfs-powercut-smoke storage-boot-smoke shell-pipeline-smoke active-map-smoke thread-smoke input-smoke fault-smoke process-smoke rustz-smoke sdk-fs-smoke fd0-smoke login-smoke diskutil-smoke power-smoke login-delay-smoke userspace-failure-smoke user-fault-smoke acpi-shutdown-smoke acpi-reboot-smoke
 
 # Run fmt/tests/checks, then every QEMU smoke concurrently; each smoke builds in an isolated target dir.
 verify-parallel: fmt test check
