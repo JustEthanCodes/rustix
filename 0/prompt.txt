@@ -1,0 +1,37 @@
+continue building rustz
+
+---
+
+setup the roadmap for rustz to become a drop in replacement for rustc
+
+---
+
+get building
+
+---
+
+quick stop: there are unpushed changes from a unrelated commit, i tried to push it but there are remote changes. what are they
+
+---
+
+yes. first stash current rustz work
+
+---
+
+continue
+
+---
+
+what doing
+
+---
+
+i pushed, continue
+
+---
+
+move rustz to a entire trail with branch name rustz-dev
+
+---
+
+all uncommited stuff btw
