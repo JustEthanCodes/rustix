@@ -100,6 +100,7 @@ When code and documentation disagree, inspect the implementation, resolve the di
 4. Update tests and documentation alongside behavior changes.
 5. Do not change unrelated code, rename files gratuitously, add speculative features, or rewrite project history.
 6. Do not commit or create branches unless the user explicitly asks.
+7. Never leave unfinished work or known limitations in the tree unless they are explicitly planned to be fixed later — every documented limitation must map to a tracked roadmap item or planned follow-up, and work-in-progress must not be presented as complete.
 
 ### Rust and dependency policy
 

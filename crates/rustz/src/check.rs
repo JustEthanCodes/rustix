@@ -1329,6 +1329,34 @@ fn same_borrow_shape(actual: Ty, expected: Ty) -> Option<(Region, Region, bool)>
     }
 }
 
+/// Whether `ty` is a mutable borrow (`&mut T`, `&mut [T]`, `&mut dyn Trait`).
+/// Mutable borrows are the only non-`Copy` types in rustz's subset: shared
+/// references, integers, booleans, `str`, structs, enums, and arrays are all
+/// bitwise-copyable values.
+fn is_mut_borrow_ty(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Ref { mutable: true, .. }
+            | Ty::Slice { mutable: true, .. }
+            | Ty::Dyn { mutable: true, .. }
+    )
+}
+
+/// Whether `ty` is a non-`Copy` type whose binding is tracked for moves.
+fn is_noncopy_ty(ty: Ty) -> bool {
+    is_mut_borrow_ty(ty)
+}
+
+/// Whether `expr` is a place expression whose root binding is read in place
+/// context (used to decide whether a method receiver or call argument gets
+/// implicit reborrow rather than move semantics).
+fn expr_is_place(expr: &Expr) -> bool {
+    matches!(
+        expr.kind,
+        ExprKind::Var(_) | ExprKind::Deref { .. } | ExprKind::Field { .. } | ExprKind::Index { .. }
+    )
+}
+
 /// Replaces a top-level [`Region::Named`] region with [`Region::Infer`] so a
 /// call argument is not rejected for a region the callee will bind; `Static`
 /// and concrete regions are preserved.
@@ -2486,6 +2514,8 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         next_var_id: 0,
         last_uses: BTreeMap::new(),
         stmt_seq: 0,
+        moved_vars: BTreeSet::new(),
+        place_depth: 0,
     };
 
     let mut item_order = Vec::new();
@@ -2818,6 +2848,16 @@ struct Checker {
     last_uses: BTreeMap<String, u64>,
     /// Sequence number of the statement currently being checked.
     stmt_seq: u64,
+    /// Bindings whose non-`Copy` value (`&mut` references, mutable slices,
+    /// and `&mut dyn` trait objects) has been moved out for the current
+    /// function. Reads in place context still report moved bindings but do
+    /// not move them again.
+    moved_vars: BTreeSet<u32>,
+    /// Nesting depth of place-expression context: dereference operands,
+    /// field/index bases, reference operands, and `.len()` receivers are
+    /// places, so reading a mutable reference there borrows or reborrows it
+    /// rather than moving it.
+    place_depth: u32,
 }
 
 impl Checker {
@@ -2943,6 +2983,8 @@ impl Checker {
         self.scopes.clear();
         self.loans.clear();
         self.last_uses.clear();
+        self.moved_vars.clear();
+        self.place_depth = 0;
         self.stmt_seq = 0;
         let mut seq = 0;
         scan_block_uses(&function.body, &mut seq, &mut self.last_uses);
@@ -3124,6 +3166,49 @@ impl Checker {
                 loan.depth = depth;
             }
         }
+    }
+
+    /// Checks an expression that forms (part of) a place — a dereference
+    /// operand, field/index base, reference operand, or `.len()` receiver.
+    /// Reading a mutable reference binding in place context borrows or
+    /// reborrows it rather than moving it, so the read is exempt from move
+    /// tracking while still reporting already-moved bindings.
+    fn check_place_expr(&mut self, expr: &mut Expr) -> Result<Ty, Diagnostic> {
+        self.place_depth += 1;
+        let result = self.check_expr(expr, None);
+        self.place_depth -= 1;
+        result
+    }
+
+    /// Checks a call argument against its parameter type. A place expression
+    /// of mutable-reference type passed to a mutable-reference parameter is
+    /// implicitly reborrowed (`f(r)` behaves as `f(&mut *r)`): the binding is
+    /// not moved, and the reborrow conflicts with other live borrows of the
+    /// same place for the duration of the call. Non-place arguments and
+    /// shared-reference parameters keep ordinary move/copy semantics.
+    /// `expected` is passed to [`Checker::check_expr`] unchanged; callers
+    /// erase named parameter regions before calling when the callee binds
+    /// them per call.
+    fn check_call_argument(
+        &mut self,
+        argument: &mut Expr,
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<Ty, Diagnostic> {
+        let reborrow = expected.is_some_and(is_mut_borrow_ty) && expr_is_place(argument);
+        let argument_ty = if reborrow {
+            self.place_depth += 1;
+            let result = self.check_expr(argument, expected);
+            self.place_depth -= 1;
+            result?
+        } else {
+            self.check_expr(argument, expected)?
+        };
+        if reborrow && let Some((root, name)) = self.place_root(argument) {
+            self.check_borrow_create(&root, &name, true, span)?;
+            self.record_loan(root, true);
+        }
+        Ok(argument_ty)
     }
 
     /// The lifetime region a `&expr`/`&mut expr` borrow of `expr`'s place
@@ -4424,7 +4509,13 @@ impl Checker {
         span: Span,
     ) -> Result<Ty, Diagnostic> {
         let receiver_span = receiver.span;
-        let receiver_ty = self.check_expr(receiver, None)?;
+        // A method receiver is a place: auto-borrow/auto-deref reads it
+        // without moving a mutable reference binding.
+        let receiver_ty = if expr_is_place(receiver) {
+            self.check_place_expr(receiver)?
+        } else {
+            self.check_expr(receiver, None)?
+        };
         if matches!(receiver_ty, Ty::Dyn { .. }) {
             return self.check_dyn_method_call(
                 receiver,
@@ -4493,7 +4584,8 @@ impl Checker {
         }
         let mut arg_regions = Vec::with_capacity(args.len());
         for (argument, parameter_ty) in args.iter_mut().zip(&signature.params[1..]) {
-            let argument_ty = self.check_expr(argument, Some(erase_top_region(*parameter_ty)))?;
+            let argument_ty =
+                self.check_call_argument(argument, Some(erase_top_region(*parameter_ty)), span)?;
             arg_regions.push(top_region(argument_ty));
         }
         let expected_receiver = signature.params[0];
@@ -4915,7 +5007,8 @@ impl Checker {
             self.bind_call_region(&mut bindings, *self_param, Some(receiver_region), span)?;
         }
         for (argument, parameter_ty) in arg_iter.zip(param_iter) {
-            let argument_ty = self.check_expr(argument, Some(erase_top_region(*parameter_ty)))?;
+            let argument_ty =
+                self.check_call_argument(argument, Some(erase_top_region(*parameter_ty)), span)?;
             self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument_ty), span)?;
         }
         let ret = substitute_ret_region(ret, &bindings);
@@ -5042,6 +5135,30 @@ impl Checker {
                             loan.holder = Some(holder.clone());
                         }
                     }
+                }
+                // `target = source` copies the reference value, so every loan
+                // held by `source` gains `target` as an additional holder —
+                // mirroring `let target = source`.
+                if value_ty.is_borrow()
+                    && let ExprKind::Var(source) = &value.kind
+                    && let ExprKind::Var(holder) = &target.kind
+                {
+                    let source = source.clone();
+                    let holder = holder.clone();
+                    let extra: Vec<Loan> = self
+                        .loans
+                        .iter()
+                        .filter(|loan| {
+                            loan.region == LoanRegion::Scope
+                                && loan.holder.as_deref() == Some(source.as_str())
+                        })
+                        .cloned()
+                        .map(|mut loan| {
+                            loan.holder = Some(holder.clone());
+                            loan
+                        })
+                        .collect();
+                    self.loans.extend(extra);
                 }
                 Ok(Flow::FallsThrough)
             }
@@ -5480,12 +5597,30 @@ impl Checker {
     fn check_expr(&mut self, expr: &mut Expr, expected: Option<Ty>) -> Result<Ty, Diagnostic> {
         let span = expr.span;
         let mut replacement: Option<ExprKind> = None;
-        let ty = self.check_expr_kind(expr, expected, &mut replacement)?;
+        let mut ty = self.check_expr_kind(expr, expected, &mut replacement)?;
         if let Some(replacement) = replacement {
             expr.kind = replacement;
         }
         if let Some(expected) = expected {
-            self.expect_type(ty, expected, span)?;
+            expr.ty = ty;
+            if let Err(original) = self.expect_type(ty, expected, span) {
+                // `&T` to `&dyn Trait` and `&array` to `&[T]` unsizing apply
+                // at any expected-type position (`let`, `return`,
+                // assignment, match arms), not only call arguments and
+                // struct fields. On success the expression's type becomes
+                // the coerced borrow type with the region preserved. When
+                // the shapes match but the coercion itself fails (e.g. the
+                // trait bound), its diagnostic is more specific than the
+                // plain type mismatch.
+                match self.coerce_checked_value(expr, expected) {
+                    Ok(()) => ty = expr.ty,
+                    Err(coercion) => {
+                        let unsizing = matches!(expr.ty, Ty::Ref { .. })
+                            && matches!(expected, Ty::Slice { .. } | Ty::Dyn { .. });
+                        return Err(if unsizing { coercion } else { original });
+                    }
+                }
+            }
         }
         expr.ty = ty;
         Ok(ty)
@@ -5803,7 +5938,7 @@ impl Checker {
     ) -> Result<Ty, Diagnostic> {
         let expected =
             self.expected_param_type(module, parameter_type, template_params, substitutions)?;
-        let actual = self.check_expr(argument, expected)?;
+        let actual = self.check_call_argument(argument, expected, argument.span)?;
         self.unify_type(
             module,
             template_params,
@@ -6416,9 +6551,22 @@ impl Checker {
             ExprKind::Str(_) => Ok(Ty::Str),
             ExprKind::Var(name) => {
                 if let Some(var) = self.lookup_local(name) {
-                    let root = LoanRoot::Local(var.id);
+                    let var_ty = var.ty;
+                    let var_id = var.id;
+                    let root = LoanRoot::Local(var_id);
                     self.check_borrow_use(&root, name, false, span)?;
-                    return Ok(var.ty);
+                    if is_noncopy_ty(var_ty) {
+                        if self.moved_vars.contains(&var_id) {
+                            return Err(Diagnostic::new(
+                                format!("use of moved value `{name}`"),
+                                span,
+                            ));
+                        }
+                        if self.place_depth == 0 {
+                            self.moved_vars.insert(var_id);
+                        }
+                    }
+                    return Ok(var_ty);
                 }
                 match self
                     .env
@@ -6585,8 +6733,11 @@ impl Checker {
                         let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
                         for (argument, expected_argument) in args.iter_mut().zip(&signature.params)
                         {
-                            let argument_ty = self
-                                .check_expr(argument, Some(erase_top_region(*expected_argument)))?;
+                            let argument_ty = self.check_call_argument(
+                                argument,
+                                Some(erase_top_region(*expected_argument)),
+                                span,
+                            )?;
                             self.bind_call_region(
                                 &mut bindings,
                                 *expected_argument,
@@ -6833,7 +6984,7 @@ impl Checker {
                 field,
                 field_span,
             } => {
-                let original_ty = self.check_expr(base, None)?;
+                let original_ty = self.check_place_expr(base)?;
                 let mut base_ty = original_ty;
                 while let Ty::Ref { inner, .. } = base_ty {
                     base_ty = self.env.type_table[inner as usize];
@@ -7030,7 +7181,7 @@ impl Checker {
                 count_span,
             } => self.check_array_repeat(value, *count, *count_span, expected, span),
             ExprKind::Index { base, index } => {
-                let base_ty = self.check_expr(base, None)?;
+                let base_ty = self.check_place_expr(base)?;
                 let (element_ty, literal_length) = match base_ty {
                     Ty::Array {
                         element, length, ..
@@ -7058,7 +7209,7 @@ impl Checker {
                 Ok(element_ty)
             }
             ExprKind::Deref { expr: inner } => {
-                let operand_ty = self.check_expr(inner, None)?;
+                let operand_ty = self.check_place_expr(inner)?;
                 match operand_ty {
                     Ty::Ref { inner: target, .. } => Ok(self.env.type_table[target as usize]),
                     Ty::Str => Err(Diagnostic::new("cannot dereference `str`", inner.span)),
@@ -7075,7 +7226,7 @@ impl Checker {
                 mutable,
                 expr: inner,
             } => {
-                let inner_ty = self.check_expr(inner, None)?;
+                let inner_ty = self.check_place_expr(inner)?;
                 if inner_ty == Ty::Str {
                     let message = if *mutable {
                         "mutable references to `str` are not supported"
@@ -7160,7 +7311,7 @@ impl Checker {
                 make_ref_type(&mut self.env.type_table, inner_ty, *mutable, region, span)
             }
             ExprKind::Len { base } => {
-                let base_ty = self.check_expr(base, None)?;
+                let base_ty = self.check_place_expr(base)?;
                 match base_ty {
                     Ty::Array { .. } | Ty::Slice { .. } | Ty::Str => Ok(Ty::Int(IntType::Usize)),
                     other => Err(Diagnostic::new(
@@ -10421,6 +10572,57 @@ fn main() -> i64 {
 }",
         )
         .expect("trait objects check");
+        // `&T` to `&dyn Trait` coercion applies at `let`, `return`, and
+        // assignment positions for already-checked reference values, keeping
+        // the borrow's region so lifetime binding still works.
+        analyze_source(
+            "\
+trait T { fn f(&self); }
+struct N { x: i64 }
+impl T for N { fn f(&self) {} }
+fn main() {
+    let n = N { x: 1 };
+    let r = &n;
+    let o: &dyn T = r;
+    o.f();
+}",
+        )
+        .expect("let-position dyn coercion of a reference value");
+        analyze_source(
+            "\
+trait T { fn f(&self); }
+struct N { x: i64 }
+impl T for N { fn f(&self) {} }
+fn wrap<'a>(n: &'a N) -> &'a dyn T { let r = n; return r; }
+fn main() { let n = N { x: 1 }; let o = wrap(&n); o.f(); }",
+        )
+        .expect("return-position dyn coercion preserves the parameter region");
+        analyze_source(
+            "\
+trait T { fn f(&self); }
+struct N { x: i64 }
+impl T for N { fn f(&self) {} }
+fn main() {
+    let n = N { x: 1 };
+    let mut o: &dyn T = &n;
+    let r = &n;
+    o = r;
+    o.f();
+}",
+        )
+        .expect("assignment-position dyn coercion checks");
+        // `&array` to `&[T]` unsizing also applies at `let` for a stored
+        // reference value.
+        analyze_source(
+            "fn main() { let a = [1, 2, 3]; let r = &a; let s: &[i64] = r; let v = s[0]; }",
+        )
+        .expect("let-position slice coercion of a reference value");
+        // A failed trait bound reports the coercion diagnostic.
+        assert!(
+            error("trait T { fn f(&self); } struct N { x: i64 } fn main() { let n = N { x: 1 }; let r = &n; let o: &dyn T = r; }")
+                .message
+                .contains("does not implement trait `T`")
+        );
     }
 
     #[test]
@@ -10725,5 +10927,74 @@ fn main() -> i64 {
             "static Y: i64 = 9; fn pick<'a>(a: &'a i64, b: &'a i64) -> i64 { return pick(a, &Y); } fn main() { let x = 1; pick(&x, &Y); }",
         )
         .expect("static meets a local region");
+    }
+
+    #[test]
+    fn checks_move_semantics() {
+        // Dereferences, indexing, reborrows, and `&mut` call arguments read a
+        // mutable reference binding without moving it; shared references are
+        // `Copy` and never move.
+        analyze_source(
+            "fn bump(r: &mut i64) { *r = *r + 1; } fn main() { let mut x = 1; let r = &mut x; *r = 5; *r = 6; bump(r); bump(r); let mut arr = [1, 2]; let s: &mut [i64] = &mut arr; s[0] = 7; s[1] = 8; let v = s[0] + s[1]; }",
+        )
+        .expect("place uses and implicit reborrows do not move");
+        analyze_source(
+            "fn take(r: &mut i64) -> &mut i64 { return r; } fn main() { let mut x = 1; let r = take(&mut x); let r2 = r; *r2 = 9; let v = *r2; }",
+        )
+        .expect("moving a returned mutable reference into a new binding checks");
+        analyze_source(
+            "struct C { v: i64 } impl C { fn bump(&mut self) { self.v = self.v + 1; } } fn main() { let mut c = C { v: 0 }; let r = &mut c; r.bump(); r.bump(); }",
+        )
+        .expect("method receivers reborrow rather than move");
+        analyze_source(
+            "fn shared(r: &i64) -> &i64 { return r; } fn main() { let x = 1; let a = shared(&x); let b = a; let c = a; let v = *b + *c; }",
+        )
+        .expect("shared references are Copy");
+        // `let r2 = r` moves the `&mut`; the pointee stays borrowed through
+        // `r2`'s propagated loans.
+        assert!(
+            error("fn main() { let mut x = 1; let r = &mut x; let r2 = r; let v = *r; }")
+                .message
+                .contains("use of moved value `r`")
+        );
+        assert!(
+            error("fn bump(r: &mut i64) {} fn main() { let mut x = 1; let r = &mut x; let r2 = r; bump(r); }")
+                .message
+                .contains("use of moved value `r`")
+        );
+        assert!(
+            error("fn main() { let mut x = 1; let mut y = 2; let mut r2 = &mut y; let r = &mut x; r2 = r; let v = *r; }")
+                .message
+                .contains("use of moved value `r`")
+        );
+        assert!(
+            error("fn f(r: &mut i64) -> &mut i64 { let q = r; return r; } fn main() {}")
+                .message
+                .contains("use of moved value `r`")
+        );
+        assert!(
+            error("fn main() { let mut x = 1; let r = &mut x; let a = [r, r]; }")
+                .message
+                .contains("use of moved value `r`")
+        );
+        // A moved `&mut` still holds its pointee loan through the new
+        // binding: writing `x` while `r2` is live is rejected.
+        assert!(error(
+            "fn main() { let mut x = 1; let r = &mut x; let r2 = r; x = 5; let v = *r2; }"
+        )
+        .message
+        .contains("because it is borrowed"));
+        // Two `&mut` reborrows of one place in a single call conflict.
+        assert!(
+            error("fn two(a: &mut i64, b: &mut i64) {} fn main() { let mut x = 1; let r = &mut x; two(r, r); }")
+                .message
+                .contains("mutably borrowed")
+        );
+        // Moving into an array element then using the binding again fails.
+        assert!(
+            error("fn main() { let mut x = 1; let r = &mut x; let a = [r]; let b = r; }")
+                .message
+                .contains("use of moved value `r`")
+        );
     }
 }

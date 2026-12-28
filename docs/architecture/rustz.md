@@ -303,21 +303,33 @@ is rejected with a diagnostic rather than silently approximated.
   normalized to first-appearance indices, so alpha-equivalent lifetimes
   match while different region structure (including `'static`) does not.
   `&dyn Trait` values carry a region, dyn receivers bind it at the call so
-  elided `&self` returns adopt it, and `&T`→`&dyn Trait` unsizing coercion
-  works on call arguments and struct fields as well as `&expr` positions.
-  This replaces the earlier provenance approximation: region ids are unique
-  across all signatures, generic instantiations normalize call-site
-  `Local`/`Temp` regions inside inferred type arguments to fresh named
-  regions, and slice (`&[T]`/`&mut [T]`) and trait-object returns are
-  region-checked like references. Remaining limits: no variance or
-  subtyping beyond the meet/`'static` rules (distinct named regions never
-  unify, so `f(&'x a, &'y b)` into one `'a` is rejected where Rust infers
-  the intersection), no higher-ranked or lifetime bounds on generic
-  parameters, regions are checked at the top level only (no nested
-  `&'a &'b T` reasoning), and `let`/`return` positions do not unsize
-  `&T` values to `&dyn Trait` (only `&expr` syntax and call/field
-  coercion sites do). References in struct fields, enum payloads, arrays,
-  and `const`/`static` items remain rejected.
+  elided `&self` returns adopt it, and `&T`→`&dyn Trait` plus `&array`→`&[T]`
+  unsizing coercion works at every expected-type position — `&expr` syntax,
+  call arguments, struct fields, `let` annotations, `return`, and
+  assignments — preserving the borrow's region. This replaces the earlier
+  provenance approximation: region ids are unique across all signatures,
+  generic instantiations normalize call-site `Local`/`Temp` regions inside
+  inferred type arguments to fresh named regions, and slice (`&[T]`/`&mut
+  [T]`) and trait-object returns are region-checked like references.
+  Mutable borrows are the only non-`Copy` types in rustz's subset, so the
+  checker tracks moves: reading a `&mut`/`&mut [T]`/`&mut dyn` binding in
+  value position (`let r2 = r`, `r2 = r`, `return r`, array elements, match
+  tails) moves it and later reads report "use of moved value"; place-context
+  reads — dereference operands, field/index bases, reference operands,
+  `.len()` receivers, method receivers, and `&mut` call arguments — borrow or
+  reborrow instead. `f(r)` into a `&mut` parameter is an implicit reborrow
+  (`&mut *r`) that conflicts with other live borrows of the place for the
+  call, matching Rust; moved bindings keep their pointee loans alive through
+  the new holder via the same loan-propagation `let r2 = r1` already used.
+  Remaining limits: no variance or subtyping beyond the meet/`'static`
+  rules (distinct named regions never unify, so `f(&'x a, &'y b)` into one
+  `'a` is rejected where Rust infers the intersection), no higher-ranked or
+  lifetime bounds on generic parameters, regions are checked at the top
+  level only (no nested `&'a &'b T` reasoning), moves out of aggregates
+  (`a[0]` of `[&mut T; N]`, `*p` behind `&&mut T`) are not tracked, and
+  reinitializing a moved `let mut` binding is allowed. References in
+  struct fields, enum payloads, arrays, and `const`/`static` items remain
+  rejected.
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to
