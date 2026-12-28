@@ -52,6 +52,9 @@ pub enum Receiver {
 pub struct TraitMethodSig {
     pub name: String,
     pub name_span: Span,
+    /// Lifetime parameters declared on the method (`fn m<'a>(...)`).
+    /// Type parameters on methods remain unsupported.
+    pub lifetime_params: Vec<String>,
     /// `None` for an associated function without a `self` receiver.
     pub receiver: Option<Receiver>,
     pub params: Vec<Param>,
@@ -75,6 +78,8 @@ pub struct TraitDef {
 pub struct ImplMethod {
     pub name: String,
     pub name_span: Span,
+    /// Lifetime parameters declared on the method (`fn m<'a>(...)`).
+    pub lifetime_params: Vec<String>,
     /// `None` for an associated function without a `self` receiver.
     pub receiver: Option<Receiver>,
     pub params: Vec<Param>,
@@ -247,9 +252,11 @@ pub enum TypeExprKind {
         lifetime: Option<String>,
         element: Box<TypeExpr>,
     },
-    /// `&dyn Trait` or `&mut dyn Trait`.
+    /// `&'a dyn Trait` or `&'a mut dyn Trait`; `lifetime` is `None` when
+    /// elided.
     DynRef {
         mutable: bool,
+        lifetime: Option<String>,
         path: String,
     },
 }

@@ -705,16 +705,20 @@ milestones below sequence that work but do not claim it is small.
   references/slices, borrow/move checking for locals and aggregates,
   lifetime parameters on functions/structs/enums/traits, and `'static`.
   Prerequisite for compiling real-world Rust; largest single language gap.
-  First increments landed 2026-12-27/28 (346 host tests plus
+  First increments landed 2026-12-27/28 (348 host tests plus
   `just rustz-smoke`): lexical borrow checking with statement-region
   temporary loans promoted to last-use-expiring scope loans on place roots;
-  provenance-based reference returns; and lifetime parameters — `'a` syntax
-  on functions, region-tagged `&`/`&mut`/`&[..]` types, `'static`, Rust's
-  elision rules, unused/undeclared-lifetime diagnostics, and call-site
-  region binding with return-type substitution (which subsumed the
-  provenance approximation). Remaining: lifetime parameters on
-  structs/enums/traits/methods, variance/subtyping, dyn receiver regions,
-  slice/dyn returns, and move checking.
+  provenance-based reference returns; lifetime parameters — `'a` syntax,
+  region-tagged `&`/`&mut`/`&[..]`/`&dyn` types, `'static`, Rust's elision
+  rules, unused/undeclared-lifetime diagnostics, and call-site region
+  binding with return-type substitution (which subsumed the provenance
+  approximation); and method lifetimes with alpha-equivalent trait/impl
+  signature matching, region-carrying `&dyn` receivers, slice and
+  trait-object returns, `&T`→`&dyn` coercion at call/field sites, and
+  meet-based region binding (`Temp < Local < Named < Static`). Remaining:
+  lifetime parameters on structs/enums/traits/impls with aggregate
+  reference storage, full variance/subtyping (distinct named regions never
+  unify), dyn coercion in `let`/`return` positions, and move checking.
 - [ ] **RC-2 — heap allocation and owned types.** `Box<T>`, `Vec<T>`,
   `String`, and buffer formatting (`format!`-style) over a Rustix allocator
   shim; required before rustz can compile `alloc`-dependent code including

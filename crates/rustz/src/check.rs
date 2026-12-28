@@ -1255,7 +1255,7 @@ fn make_slice_type(
 /// The top-level lifetime region of a reference or slice type.
 fn top_region(ty: Ty) -> Option<Region> {
     match ty {
-        Ty::Ref { region, .. } | Ty::Slice { region, .. } => Some(region),
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => Some(region),
         _ => None,
     }
 }
@@ -1263,7 +1263,7 @@ fn top_region(ty: Ty) -> Option<Region> {
 /// Mutable access to a type's top-level lifetime region.
 fn top_region_mut(ty: &mut Ty) -> Option<&mut Region> {
     match ty {
-        Ty::Ref { region, .. } | Ty::Slice { region, .. } => Some(region),
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => Some(region),
         _ => None,
     }
 }
@@ -1311,6 +1311,20 @@ fn same_borrow_shape(actual: Ty, expected: Ty) -> Option<(Region, Region, bool)>
         {
             Some((actual_region, expected_region, actual_mutable))
         }
+        (
+            Ty::Dyn {
+                trait_index: actual_trait,
+                mutable: actual_mutable,
+                region: actual_region,
+            },
+            Ty::Dyn {
+                trait_index: expected_trait,
+                mutable: expected_mutable,
+                region: expected_region,
+            },
+        ) if actual_trait == expected_trait && actual_mutable == expected_mutable => {
+            Some((actual_region, expected_region, actual_mutable))
+        }
         _ => None,
     }
 }
@@ -1339,6 +1353,15 @@ fn erase_top_region(ty: Ty) -> Ty {
         } => Ty::Slice {
             element,
             element_words,
+            mutable,
+            region: Region::Infer,
+        },
+        Ty::Dyn {
+            trait_index,
+            mutable,
+            region: Region::Named(_),
+        } => Ty::Dyn {
+            trait_index,
             mutable,
             region: Region::Infer,
         },
@@ -1377,6 +1400,15 @@ fn set_top_region(ty: Ty, region: Region) -> Ty {
             mutable,
             region,
         },
+        Ty::Dyn {
+            trait_index,
+            mutable,
+            ..
+        } => Ty::Dyn {
+            trait_index,
+            mutable,
+            region,
+        },
         _ => ty,
     }
 }
@@ -1387,7 +1419,7 @@ fn set_top_region(ty: Ty, region: Region) -> Ty {
 /// satisfy it, which `Temp` approximates conservatively.
 fn substitute_ret_region(ret: Ty, bindings: &BTreeMap<u32, Region>) -> Ty {
     let region = match ret {
-        Ty::Ref { region, .. } | Ty::Slice { region, .. } => region,
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => region,
         _ => return ret,
     };
     let Region::Named(id) = region else {
@@ -1417,8 +1449,101 @@ fn substitute_ret_region(ret: Ty, bindings: &BTreeMap<u32, Region>) -> Ty {
             mutable,
             region: resolved,
         },
+        Ty::Dyn {
+            trait_index,
+            mutable,
+            ..
+        } => Ty::Dyn {
+            trait_index,
+            mutable,
+            region: resolved,
+        },
         _ => unreachable!("region came from a borrow type"),
     }
+}
+
+/// Resolves a method or trait-method signature under its declared lifetime
+/// parameters: elided regions are interned, the return region is elided,
+/// and unused/undeclared lifetimes are diagnosed. Returns the parameter
+/// types (with a leading `self` type when the method has a receiver) and
+/// the return type.
+#[allow(clippy::too_many_arguments)]
+fn resolve_method_signature(
+    env: &mut TypeEnv,
+    module: &str,
+    lifetime_params: &[String],
+    receiver: Option<Receiver>,
+    target: Ty,
+    params: &[Param],
+    ret: &Option<TypeExpr>,
+    parameters: &BTreeMap<String, Ty>,
+    span: Span,
+) -> Result<(Vec<Ty>, Ty), Diagnostic> {
+    let lifetimes = env.begin_signature_lifetimes(lifetime_params);
+    let has_self_receiver = matches!(receiver, Some(Receiver::Shared) | Some(Receiver::Mutable));
+    let mut param_tys = Vec::with_capacity(params.len() + usize::from(receiver.is_some()));
+    if let Some(receiver_kind) = receiver {
+        let receiver_ty = match receiver_kind {
+            Receiver::Value => target,
+            Receiver::Shared => {
+                make_ref_type(&mut env.type_table, target, false, Region::Infer, span)?
+            }
+            Receiver::Mutable => {
+                make_ref_type(&mut env.type_table, target, true, Region::Infer, span)?
+            }
+        };
+        param_tys.push(receiver_ty);
+    }
+    for param in params {
+        let ty = env.resolve(module, &param.ty, parameters)?;
+        if ty == Ty::Never {
+            return Err(Diagnostic::new(
+                "the never type `!` cannot be used as a parameter type",
+                param.ty.span,
+            ));
+        }
+        param_tys.push(ty);
+    }
+    let mut ret_ty = match ret {
+        Some(ty) => env.resolve(module, ty, parameters)?,
+        None => Ty::Unit,
+    };
+    env.elide_lifetimes(&mut param_tys, &mut ret_ty, has_self_receiver, span)?;
+    env.finish_signature_lifetimes(&lifetimes, span)?;
+    Ok((param_tys, ret_ty))
+}
+
+/// Replaces a type's top-level [`Region::Named`] id with its de Bruijn-style
+/// index in `map`, assigning fresh indices in first-appearance order. Used
+/// to compare two method signatures whose lifetime parameters may be named
+/// differently but must share the same region structure.
+fn remap_region(ty: Ty, map: &mut BTreeMap<u32, u32>, next: &mut u32) -> Ty {
+    let Some(Region::Named(id)) = top_region(ty) else {
+        return ty;
+    };
+    let new_id = match map.get(&id) {
+        Some(&mapped) => mapped,
+        None => {
+            let mapped = *next;
+            *next += 1;
+            map.insert(id, mapped);
+            mapped
+        }
+    };
+    set_top_region(ty, Region::Named(new_id))
+}
+
+/// Normalizes the top-level regions of a resolved method signature so two
+/// signatures with alpha-equivalent lifetimes compare equal.
+fn normalize_signature_regions(param_tys: &[Ty], ret: Ty) -> (Vec<Ty>, Ty) {
+    let mut map = BTreeMap::new();
+    let mut next = 0u32;
+    let params = param_tys
+        .iter()
+        .map(|ty| remap_region(*ty, &mut map, &mut next))
+        .collect();
+    let ret = remap_region(ret, &mut map, &mut next);
+    (params, ret)
 }
 
 /// Generic declaration templates (canonical path -> AST definition).
@@ -1757,7 +1882,11 @@ impl TypeEnv {
                     type_expr.span,
                 )
             }
-            TypeExprKind::DynRef { mutable, path } => {
+            TypeExprKind::DynRef {
+                mutable,
+                lifetime,
+                path,
+            } => {
                 let Some(trait_key) =
                     self.names
                         .resolve_trait_path(module, path, type_expr.span)?
@@ -1809,9 +1938,11 @@ impl TypeEnv {
                     ));
                 }
                 let trait_index = self.intern_trait_key(&trait_key);
+                let region = self.resolve_region(lifetime.as_deref(), type_expr.span)?;
                 Ok(Ty::Dyn {
                     trait_index,
                     mutable: *mutable,
+                    region,
                 })
             }
         }
@@ -2174,8 +2305,10 @@ impl TypeEnv {
             Ty::Dyn {
                 trait_index,
                 mutable,
+                region,
             } => format!(
-                "&{}dyn {}",
+                "&{}{}dyn {}",
+                self.region_name(region),
                 if mutable { "mut " } else { "" },
                 self.trait_keys[trait_index as usize]
             ),
@@ -2308,16 +2441,7 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
             params.push(ty);
         }
         let mut ret = match &function.ret {
-            Some(ty) => {
-                let resolved = env.resolve(&function.module, ty, &empty_params)?;
-                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
-                    return Err(Diagnostic::new(
-                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
-                        ty.span,
-                    ));
-                }
-                resolved
-            }
+            Some(ty) => env.resolve(&function.module, ty, &empty_params)?,
             None => Ty::Unit,
         };
         env.elide_lifetimes(&mut params, &mut ret, false, function.name_span)?;
@@ -3044,9 +3168,39 @@ impl Checker {
         }
     }
 
+    /// Computes the meet (shorter) of two regions for repeated bindings of
+    /// one lifetime parameter: the parameter region must not outlive any
+    /// argument, so `Temp < Local < Named(_) < Static`. Two different named
+    /// regions have no expressible meet and are incompatible; `Infer`
+    /// adopts the other side.
+    fn meet_regions(&self, a: Region, b: Region, span: Span) -> Result<Region, Diagnostic> {
+        use Region::*;
+        Ok(match (a, b) {
+            (Infer, other) | (other, Infer) => other,
+            (x, y) if x == y => x,
+            (Named(_), Named(_)) => {
+                return Err(Diagnostic::new(
+                    "arguments have incompatible regions for the same lifetime parameter",
+                    span,
+                ));
+            }
+            (Static, other) | (other, Static) => other,
+            (Named(_), Local | Temp) | (Local | Temp, Named(_)) => {
+                if matches!(a, Local | Temp) {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Local, Temp) | (Temp, Local) => Temp,
+            _ => a,
+        })
+    }
+
     /// Records the region binding for one call argument: when the parameter
     /// type's top-level region is a named lifetime, the argument's region is
-    /// bound to it, and repeated uses of the same lifetime must agree.
+    /// bound to it; repeated uses of the same lifetime take the meet of the
+    /// argument regions.
     fn bind_call_region(
         &self,
         bindings: &mut BTreeMap<u32, Region>,
@@ -3057,18 +3211,10 @@ impl Checker {
         let (Some(Region::Named(id)), Some(arg_region)) = (top_region(param_ty), arg_region) else {
             return Ok(());
         };
-        let mutable = matches!(
-            param_ty,
-            Ty::Ref { mutable: true, .. } | Ty::Slice { mutable: true, .. }
-        );
         match bindings.get(&id) {
             Some(&bound) => {
-                if !self.region_compatible(arg_region, bound, mutable) {
-                    return Err(Diagnostic::new(
-                        "arguments have incompatible regions for the same lifetime parameter",
-                        span,
-                    ));
-                }
+                let merged = self.meet_regions(arg_region, bound, span)?;
+                bindings.insert(id, merged);
             }
             None => {
                 bindings.insert(id, arg_region);
@@ -3154,6 +3300,9 @@ impl Checker {
                         method.name_span,
                     ));
                 }
+                // Resolve under the method's lifetime parameters so `'a`
+                // annotations are in scope; also validates unused lifetimes.
+                let lifetimes = self.env.begin_signature_lifetimes(&method.lifetime_params);
                 for param in &method.params {
                     if param.ty.mentions_self() {
                         continue;
@@ -3167,17 +3316,12 @@ impl Checker {
                     }
                 }
                 if let Some(ret) = &method.ret {
-                    if ret.mentions_self() {
-                        continue;
-                    }
-                    let resolved = self.env.resolve(&definition.module, ret, &empty)?;
-                    if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
-                        return Err(Diagnostic::new(
-                            "slice and trait-object types cannot be returned from functions in rustz 0.1",
-                            ret.span,
-                        ));
+                    if !ret.mentions_self() {
+                        self.env.resolve(&definition.module, ret, &empty)?;
                     }
                 }
+                self.env
+                    .finish_signature_lifetimes(&lifetimes, method.name_span)?;
             }
         }
         Ok(())
@@ -3246,34 +3390,70 @@ impl Checker {
                 method.name_span,
             ));
         }
-        for (position, (impl_param, trait_param)) in
-            method.params.iter().zip(&trait_method.params).enumerate()
-        {
-            let impl_ty = self.env.resolve(impl_module, &impl_param.ty, parameters)?;
-            let trait_ty = self
-                .env
-                .resolve(trait_module, &trait_param.ty, parameters)?;
+        // Resolve both signatures under their own lifetime parameters and
+        // compare with regions normalized to first-appearance indices, so
+        // alpha-equivalent lifetimes match but different region structure
+        // (including `'static`) does not.
+        let Some(&target) = parameters.get("Self") else {
+            return Err(Diagnostic::new(
+                "internal error: `Self` type parameter missing during impl check",
+                method.name_span,
+            ));
+        };
+        let (trait_params, trait_ret) = resolve_method_signature(
+            &mut self.env,
+            trait_module,
+            &trait_method.lifetime_params,
+            trait_method.receiver,
+            target,
+            &trait_method.params,
+            &trait_method.ret,
+            parameters,
+            trait_method.name_span,
+        )?;
+        let (impl_params, impl_ret) = resolve_method_signature(
+            &mut self.env,
+            impl_module,
+            &method.lifetime_params,
+            method.receiver,
+            target,
+            &method.params,
+            &method.ret,
+            parameters,
+            method.name_span,
+        )?;
+        let (trait_params, trait_ret) = normalize_signature_regions(&trait_params, trait_ret);
+        let (impl_params, impl_ret) = normalize_signature_regions(&impl_params, impl_ret);
+        if trait_params.len() != impl_params.len() {
+            return Err(Diagnostic::new(
+                format!(
+                    "method `{}` parameter count does not match trait `{trait_name}`",
+                    method.name
+                ),
+                method.name_span,
+            ));
+        }
+        // `impl_params`/`trait_params` include a leading `self` type when the
+        // method has a receiver; `method.params` does not.
+        let self_offset = usize::from(method.receiver.is_some());
+        for (position, (impl_ty, trait_ty)) in impl_params.iter().zip(&trait_params).enumerate() {
             if impl_ty != trait_ty {
+                let param_index = position.saturating_sub(self_offset);
                 return Err(Diagnostic::new(
                     format!(
                         "method `{}` parameter {} does not match trait `{trait_name}`: expected `{}`, found `{}`",
                         method.name,
-                        position + 1,
-                        self.env.type_name(trait_ty),
-                        self.env.type_name(impl_ty)
+                        param_index + 1,
+                        self.env.type_name(*trait_ty),
+                        self.env.type_name(*impl_ty)
                     ),
-                    impl_param.ty.span,
+                    method
+                        .params
+                        .get(param_index)
+                        .map_or(method.name_span, |param| param.ty.span),
                 ));
             }
         }
-        let impl_ret = match &method.ret {
-            Some(ty) => self.env.resolve(impl_module, ty, parameters)?,
-            None => Ty::Unit,
-        };
-        let trait_ret = match &trait_method.ret {
-            Some(ty) => self.env.resolve(trait_module, ty, parameters)?,
-            None => Ty::Unit,
-        };
         if impl_ret != trait_ret {
             return Err(Diagnostic::new(
                 format!(
@@ -3407,6 +3587,7 @@ impl Checker {
                                 ImplMethod {
                                     name: trait_method.name.clone(),
                                     name_span: trait_method.name_span,
+                                    lifetime_params: trait_method.lifetime_params.clone(),
                                     receiver: trait_method.receiver,
                                     params: trait_method.params.clone(),
                                     ret: trait_method.ret.clone(),
@@ -3483,9 +3664,7 @@ impl Checker {
         display_name: String,
     ) -> Result<MethodEntry, Diagnostic> {
         let function_key = qualified_name(source_module, &display_name);
-        // Methods cannot declare lifetime parameters; elided regions are
-        // still interned so `&self` receivers and elided returns work.
-        let lifetimes = self.env.begin_signature_lifetimes(&[]);
+        let lifetimes = self.env.begin_signature_lifetimes(&method.lifetime_params);
         let has_self_receiver = matches!(
             method.receiver,
             Some(Receiver::Shared) | Some(Receiver::Mutable)
@@ -3524,16 +3703,7 @@ impl Checker {
             param_types.push(ty);
         }
         let mut ret = match &method.ret {
-            Some(ty) => {
-                let resolved = self.env.resolve(source_module, ty, parameters)?;
-                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
-                    return Err(Diagnostic::new(
-                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
-                        ty.span,
-                    ));
-                }
-                resolved
-            }
+            Some(ty) => self.env.resolve(source_module, ty, parameters)?,
             None => Ty::Unit,
         };
         self.env.elide_lifetimes(
@@ -3574,7 +3744,7 @@ impl Checker {
             module: String::from(source_module),
             public: true,
             type_params: Vec::new(),
-            lifetime_params: Vec::new(),
+            lifetime_params: method.lifetime_params.clone(),
             name: display_name,
             name_span: method.name_span,
             params,
@@ -3825,6 +3995,7 @@ impl Checker {
                 ImplMethod {
                     name: trait_method.name.clone(),
                     name_span: trait_method.name_span,
+                    lifetime_params: trait_method.lifetime_params.clone(),
                     receiver: trait_method.receiver,
                     params: trait_method.params.clone(),
                     ret: trait_method.ret.clone(),
@@ -4649,6 +4820,7 @@ impl Checker {
         let Ty::Dyn {
             trait_index,
             mutable,
+            region: receiver_region,
         } = receiver.ty
         else {
             unreachable!("caller checked for a trait-object receiver")
@@ -4686,14 +4858,31 @@ impl Checker {
                 span,
             ));
         }
-        // Trait method signatures have no declared lifetimes, but elided
-        // regions still need interning. The dyn receiver carries no region,
-        // so an elided return on a `&self`/`&mut self` method gets a fresh
-        // region that remains unbound (Temp) at the call — conservative.
+        // Resolve the trait method signature under its own lifetime
+        // parameters. The dyn receiver's region stands in for the `&self`
+        // region so elided returns adopt it, then call-site binding
+        // substitutes the concrete region.
         let saved_lifetimes = core::mem::take(&mut self.env.current_lifetimes);
         self.env.used_regions.clear();
+        let lifetimes = self
+            .env
+            .begin_signature_lifetimes(&signature.lifetime_params);
         let empty: BTreeMap<String, Ty> = BTreeMap::new();
-        let mut param_tys = Vec::with_capacity(signature.params.len());
+        let mut param_tys = Vec::with_capacity(signature.params.len() + 1);
+        if matches!(
+            signature.receiver,
+            Some(Receiver::Shared) | Some(Receiver::Mutable)
+        ) {
+            // A synthetic `&self` parameter with an elided region lets
+            // elision assign it a fresh named region, which the receiver's
+            // concrete region then binds — mirroring `register_method_function`.
+            let self_mutable = signature.receiver == Some(Receiver::Mutable);
+            param_tys.push(Ty::Dyn {
+                trait_index,
+                mutable: self_mutable,
+                region: Region::Infer,
+            });
+        }
         for param in &signature.params {
             param_tys.push(self.env.resolve(&trait_def.module, &param.ty, &empty)?);
         }
@@ -4701,21 +4890,31 @@ impl Checker {
             Some(ty) => self.env.resolve(&trait_def.module, ty, &empty)?,
             None => Ty::Unit,
         };
+        self.env.elide_lifetimes(
+            &mut param_tys,
+            &mut ret,
+            matches!(
+                signature.receiver,
+                Some(Receiver::Shared) | Some(Receiver::Mutable)
+            ),
+            span,
+        )?;
+        self.env
+            .finish_signature_lifetimes(&lifetimes, method_span)?;
+        self.env.current_lifetimes = saved_lifetimes;
+        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
+        // The receiver binds `params[0]` when the method has a `self`
+        // receiver; its region is already concrete.
+        let arg_iter = args.iter_mut();
+        let mut param_iter = param_tys.iter();
         if matches!(
             signature.receiver,
             Some(Receiver::Shared) | Some(Receiver::Mutable)
-        ) && let Some(region) = top_region_mut(&mut ret)
-            && *region == Region::Infer
-        {
-            let id = self.env.fresh_region("_");
-            *region = Region::Named(id);
+        ) {
+            let self_param = param_iter.next().expect("synthetic self param");
+            self.bind_call_region(&mut bindings, *self_param, Some(receiver_region), span)?;
         }
-        self.env
-            .elide_lifetimes(&mut param_tys, &mut ret, false, span)?;
-        self.env.used_regions.clear();
-        self.env.current_lifetimes = saved_lifetimes;
-        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
-        for (argument, parameter_ty) in args.iter_mut().zip(&param_tys) {
+        for (argument, parameter_ty) in arg_iter.zip(param_iter) {
             let argument_ty = self.check_expr(argument, Some(erase_top_region(*parameter_ty)))?;
             self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument_ty), span)?;
         }
@@ -5682,6 +5881,44 @@ impl Checker {
                 return Ok(());
             }
         }
+        // `&T` to `&dyn Trait` unsizing on an already-checked reference
+        // value (call arguments, struct fields). The fat pointer keeps the
+        // reference's region.
+        if let (
+            Ty::Dyn {
+                trait_index,
+                mutable: dyn_mutable,
+                ..
+            },
+            Ty::Ref {
+                inner,
+                mutable: reference_mutable,
+                region,
+                ..
+            },
+        ) = (expected, expr.ty)
+            && reference_mutable == dyn_mutable
+        {
+            let inner_ty = self.env.type_table[inner as usize];
+            let trait_key = self.env.trait_keys[trait_index as usize].clone();
+            if !self.type_implements_trait(&trait_key, inner_ty, expr.span, 0)? {
+                return Err(Diagnostic::new(
+                    format!(
+                        "type `{}` does not implement trait `{trait_key}`",
+                        self.env.type_name(inner_ty)
+                    ),
+                    expr.span,
+                ));
+            }
+            let methods = self.resolve_vtable_methods(&trait_key, inner_ty, expr.span)?;
+            self.dyn_vtables.insert((trait_index, inner_ty), methods);
+            expr.ty = Ty::Dyn {
+                trait_index,
+                mutable: dyn_mutable,
+                region,
+            };
+            return Ok(());
+        }
         Err(Diagnostic::new(
             format!(
                 "expected `{}`, found `{}`",
@@ -5773,16 +6010,7 @@ impl Checker {
             params.push(ty);
         }
         let mut ret = match &template.ret {
-            Some(ty) => {
-                let resolved = self.env.resolve(&template.module, ty, &substitutions)?;
-                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
-                    return Err(Diagnostic::new(
-                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
-                        ty.span,
-                    ));
-                }
-                resolved
-            }
+            Some(ty) => self.env.resolve(&template.module, ty, &substitutions)?,
             None => Ty::Unit,
         };
         self.env
@@ -6906,6 +7134,7 @@ impl Checker {
                     expected_ty @ Ty::Dyn {
                         trait_index,
                         mutable: dyn_mutable,
+                        ..
                     },
                 ) = expected
                     && *mutable == dyn_mutable
@@ -6922,7 +7151,10 @@ impl Checker {
                     }
                     let methods = self.resolve_vtable_methods(&trait_key, inner_ty, span)?;
                     self.dyn_vtables.insert((trait_index, inner_ty), methods);
-                    return Ok(expected_ty);
+                    // The fat pointer keeps the borrow's real region, not the
+                    // expected type's (which may be an erased `Infer`).
+                    let region = self.borrow_region(inner);
+                    return Ok(set_top_region(expected_ty, region));
                 }
                 let region = self.borrow_region(inner);
                 make_ref_type(&mut self.env.type_table, inner_ty, *mutable, region, span)
@@ -9149,9 +9381,10 @@ enum Payload { Data([i64; 2]), Empty }",
         )
         .message
         .contains("immutable variable `values`"));
+        // `-> &[i64]` with no input lifetime cannot be elided.
         assert!(error("fn f() -> &[i64] { } fn main() {}")
             .message
-            .contains("cannot be returned"));
+            .contains("missing lifetime specifier"));
         assert!(error("struct S { data: &[i64] } fn main() {}")
             .message
             .contains("cannot hold a slice"));
@@ -10251,10 +10484,11 @@ fn main() -> i64 {
                 .message
                 .contains("cannot call a `&mut self` method through a shared `&dyn C`")
         );
+        // `-> &dyn T` with no input lifetime cannot be elided.
         assert!(
             error("trait T { fn f(&self); } fn make() -> &dyn T { __exit(1); } fn main() {}")
                 .message
-                .contains("cannot be returned")
+                .contains("missing lifetime specifier")
         );
         assert!(
             error("trait T { fn f(&self); } struct S { value: &dyn T } fn main() {}")
@@ -10403,11 +10637,93 @@ fn main() -> i64 {
                 .message
                 .contains("incompatible regions")
         );
-        // Slice and trait-object returns remain rejected.
+        // Slice returns elide like references: the single input region is
+        // adopted, and a local-derived slice is rejected on return.
+        analyze_source("fn f(s: &[i64]) -> &[i64] { return s; } fn main() {}")
+            .expect("elided slice return checks");
+        analyze_source(
+            "fn first<'a>(s: &'a [i64]) -> &'a i64 { return &s[0]; } fn main() { let a = [1, 2]; let r = first(&a); let v = *r; }",
+        )
+        .expect("explicit-lifetime slice element return checks");
         assert!(
-            error("fn f(s: &[i64]) -> &[i64] { return s; } fn main() {}")
+            error("fn f() -> &'static [i64] { let a = [1]; return &a; } fn main() {}")
                 .message
-                .contains("cannot be returned")
+                .contains("cannot return a reference to a local variable")
         );
+        // Trait-object returns are region-checked like other borrows; the
+        // `&*n` reborrow carries the parameter's region through the `&dyn`
+        // coercion.
+        analyze_source(
+            "trait T { fn f(&self); } struct N { x: i64 } impl T for N { fn f(&self) {} } fn wrap<'a>(n: &'a N) -> &'a dyn T { return &*n; } fn main() { let n = N { x: 1 }; let o = wrap(&n); o.f(); }",
+        )
+        .expect("trait-object return through a parameter checks");
+        analyze_source(
+            "trait T { fn f(&self); } struct N { x: i64 } impl T for N { fn f(&self) {} } static N: N = N { x: 1 }; fn make() -> &'static dyn T { return &N; } fn main() { let o = make(); o.f(); }",
+        )
+        .expect("static trait-object return checks");
+        assert!(
+            error("trait T { fn f(&self); } struct N { x: i64 } impl T for N { fn f(&self) {} } fn make() -> &'static dyn T { let n = N { x: 1 }; return &n; } fn main() {}")
+                .message
+                .contains("cannot return a reference to a local variable")
+        );
+    }
+
+    #[test]
+    fn checks_method_lifetime_parameters() {
+        // Inherent method with an explicit lifetime parameter.
+        analyze_source(
+            "struct S { x: i64 } impl S { fn pick<'a>(&self, a: &'a i64, b: &'a i64) -> &'a i64 { return a; } } fn main() { let s = S { x: 1 }; let x = 2; let y = 3; let r = s.pick(&x, &y); let v = *r; }",
+        )
+        .expect("inherent method lifetime parameters check");
+        // Trait and impl may name the lifetime differently; the region
+        // structure must still match.
+        analyze_source(
+            "trait Get { fn get<'a>(&self, other: &'a i64) -> &'a i64; } struct N { x: i64 } impl Get for N { fn get<'b>(&self, other: &'b i64) -> &'b i64 { return other; } } fn main() { let n = N { x: 1 }; let y = 2; let r = n.get(&y); let v = *r; }",
+        )
+        .expect("alpha-equivalent trait/impl lifetimes check");
+        // A different region structure is rejected.
+        assert!(
+            error("trait Get { fn get<'a>(&self, other: &'a i64) -> &'a i64; } struct N { x: i64 } impl Get for N { fn get(&self, other: &i64) -> &i64 { return other; } } fn main() {}")
+                .message
+                .contains("does not match trait")
+        );
+        // `&'a dyn Trait` carries a region; elided `&self` returns adopt the
+        // receiver's region at the call.
+        analyze_source(
+            "trait Get { fn get(&self) -> &i64; } struct N { x: i64 } impl Get for N { fn get(&self) -> &i64 { return &self.x; } } fn wrap<'a>(n: &'a N) -> &'a dyn Get { return &*n; } fn main() { let n = N { x: 1 }; let o = wrap(&n); let v = *o.get(); }",
+        )
+        .expect("dyn receiver region propagates to elided returns");
+        // Unused and undeclared method lifetimes are diagnosed.
+        assert!(
+            error("struct S { x: i64 } impl S { fn f<'a>(&self) {} } fn main() {}")
+                .message
+                .contains("lifetime parameter `'a` is never used")
+        );
+        assert!(
+            error("struct S { x: i64 } impl S { fn f(&self, r: &'a i64) {} } fn main() {}")
+                .message
+                .contains("undeclared lifetime")
+        );
+    }
+
+    #[test]
+    fn checks_region_meet_binding() {
+        // Repeated bindings of one lifetime take the meet: a named region
+        // and a local borrow resolve to the local region, which cannot
+        // escape through the return.
+        analyze_source(
+            "fn pick<'a>(a: &'a i64, b: &'a i64) -> i64 { let x = 1; return pick(a, &x) + *b; } fn main() {}",
+        )
+        .expect("named/local meet binds the shorter region");
+        assert!(
+            error("fn pick<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; } fn wrap<'x>(a: &'x i64) -> &'x i64 { let y = 2; return pick(a, &y); } fn main() {}")
+                .message
+                .contains("cannot return a reference to a local variable")
+        );
+        // `'static` meets any region to the shorter one.
+        analyze_source(
+            "static Y: i64 = 9; fn pick<'a>(a: &'a i64, b: &'a i64) -> i64 { return pick(a, &Y); } fn main() { let x = 1; pick(&x, &Y); }",
+        )
+        .expect("static meets a local region");
     }
 }

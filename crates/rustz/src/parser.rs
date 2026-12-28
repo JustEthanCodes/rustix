@@ -344,7 +344,7 @@ impl Parser {
             }
             if matches!(self.kind(), TokenKind::Lifetime(_)) {
                 return Err(Diagnostic::new(
-                    "lifetime parameters are only supported on functions in rustz 0.1",
+                    "lifetime parameters are only supported on functions and methods in rustz 0.1",
                     self.span(),
                 ));
             }
@@ -418,6 +418,20 @@ impl Parser {
             ));
         }
         Ok((lifetimes, parameters))
+    }
+
+    /// Parses the generic parameter list of a trait or impl method:
+    /// lifetime parameters only (`fn m<'a>(...)`). Type parameters on
+    /// methods remain unsupported in rustz 0.1.
+    fn parse_method_generics(&mut self) -> Result<Vec<String>, Diagnostic> {
+        let (lifetimes, type_params) = self.parse_function_generics()?;
+        if !type_params.is_empty() {
+            return Err(Diagnostic::new(
+                "type parameters on methods are not supported in rustz 0.1",
+                self.span(),
+            ));
+        }
+        Ok(lifetimes)
     }
 
     /// Parses one `ident (":" bound ("+" bound)*)?` type parameter into
@@ -599,12 +613,7 @@ impl Parser {
     fn parse_trait_method(&mut self) -> Result<TraitMethodSig, Diagnostic> {
         self.expect(&TokenKind::Fn)?;
         let (name, name_span) = self.expect_ident()?;
-        if same_tag(self.kind(), &TokenKind::Lt) {
-            return Err(Diagnostic::new(
-                "generic methods are not supported in rustz 0.1",
-                self.span(),
-            ));
-        }
+        let lifetime_params = self.parse_method_generics()?;
         let (receiver, params) = self.parse_method_parameters()?;
         let ret = if self.eat(&TokenKind::Arrow).is_some() {
             Some(self.parse_type()?)
@@ -620,6 +629,7 @@ impl Parser {
         Ok(TraitMethodSig {
             name,
             name_span,
+            lifetime_params,
             receiver,
             params,
             ret,
@@ -671,12 +681,7 @@ impl Parser {
     fn parse_impl_method(&mut self) -> Result<ImplMethod, Diagnostic> {
         self.expect(&TokenKind::Fn)?;
         let (name, name_span) = self.expect_ident()?;
-        if same_tag(self.kind(), &TokenKind::Lt) {
-            return Err(Diagnostic::new(
-                "generic methods are not supported in rustz 0.1",
-                self.span(),
-            ));
-        }
+        let lifetime_params = self.parse_method_generics()?;
         let (receiver, params) = self.parse_method_parameters()?;
         let ret = if self.eat(&TokenKind::Arrow).is_some() {
             Some(self.parse_type()?)
@@ -687,6 +692,7 @@ impl Parser {
         Ok(ImplMethod {
             name,
             name_span,
+            lifetime_params,
             receiver,
             params,
             ret,
@@ -880,15 +886,13 @@ impl Parser {
                 };
                 let mutable = self.eat(&TokenKind::Mut).is_some();
                 if self.eat(&TokenKind::Dyn).is_some() {
-                    if lifetime.is_some() {
-                        return Err(Diagnostic::new(
-                            "lifetimes on trait objects are not supported in rustz 0.1",
-                            start.cover(self.span()),
-                        ));
-                    }
                     let (path, end) = self.parse_path_string()?;
                     return Ok(TypeExpr {
-                        kind: TypeExprKind::DynRef { mutable, path },
+                        kind: TypeExprKind::DynRef {
+                            mutable,
+                            lifetime,
+                            path,
+                        },
                         span: start.cover(end),
                     });
                 }
@@ -2051,7 +2055,13 @@ impl<T: Score> Score for Pair<T, T> { fn score(self) -> i64 { return 1; } }
         let error = parse_source("struct S { x: i64 } impl S { fn f<T>(self) {} }")
             .err()
             .expect("parse fails");
-        assert!(error.message.contains("generic methods are not supported"));
+        assert!(error.message.contains("type parameters on methods"));
+        // Lifetime parameters on methods parse; type parameters still fail.
+        let program = parse_source(
+            "struct S { x: i64 } impl S { fn get<'a>(&self, other: &'a i64) -> &'a i64 { return other; } }",
+        )
+        .expect("lifetime-parameterized method parses");
+        assert_eq!(program.impls[0].methods[0].lifetime_params, ["a"]);
     }
 
     #[test]

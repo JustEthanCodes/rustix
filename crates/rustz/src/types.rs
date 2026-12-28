@@ -187,11 +187,13 @@ pub enum Ty {
         region: Region,
     },
     /// A two-word fat pointer `(data pointer, vtable pointer)` to a trait
-    /// object: index into the trait table and whether mutable access is
-    /// allowed.
+    /// object: index into the trait table, whether mutable access is
+    /// allowed, and its lifetime region (the `&'a`/`&'a mut` in front of
+    /// `dyn Trait`).
     Dyn {
         trait_index: u32,
         mutable: bool,
+        region: Region,
     },
 }
 
@@ -214,8 +216,9 @@ impl Ty {
         }
     }
 
-    /// True when the type is a reference, slice, or trait object (borrowed
-    /// values that cannot be stored in aggregates, items, or returns).
+    /// True when the type is a borrow (reference, slice, or trait object)
+    /// that cannot be stored in aggregates or items. Returns are allowed
+    /// under region checking.
     pub const fn is_borrow(self) -> bool {
         matches!(self, Ty::Ref { .. } | Ty::Slice { .. } | Ty::Dyn { .. })
     }
