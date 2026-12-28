@@ -322,25 +322,28 @@ is rejected with a diagnostic rather than silently approximated.
   call, matching Rust; moved bindings keep their pointee loans alive through
   the new holder via the same loan-propagation `let r2 = r1` already used,
   and a `&mut` moved into an aggregate field or another binding transfers
-  its held loans to the destination. Aggregates may store shared `'static`
-  borrows: `struct` fields and enum payloads accept `&'static T`,
-  `&'static [T]`, and `&'static dyn Trait` (shared only — a mutable borrow
-  stored in a `Copy` aggregate could alias until place-level move tracking
-  exists), resolved without leaking signature lifetimes into field types.
-  Loans created inside an aggregate initializer are promoted to the binding
-  like borrow-typed initializers, so a stored borrow keeps its pointee
-  borrowed until the aggregate's last use. Remaining limits: no variance or
-  subtyping beyond the meet/`'static` rules (distinct named regions never
-  unify, so `f(&'x a, &'y b)` into one `'a` is rejected where Rust infers
-  the intersection), no higher-ranked or lifetime bounds on generic
-  parameters, lifetime parameters on structs/enums/traits/impls and mutable
-  borrows in aggregates, regions are checked at the top level only (no
-  nested `&'a &'b T` reasoning), moves out of aggregates (`a[0]` of `[&mut
-  T; N]`, `*p` behind `&&mut T`, `h.field` of a borrow field) are not
-  tracked, and reinitializing a moved `let mut` binding is allowed.
-  Non-`'static` borrows in struct fields, enum payloads, arrays, and
-  `const`/`static` items remain rejected, as do borrow fields in constant
-  initializers (constant evaluation rejects `&` expressions).
+  its held loans to the destination. Move tracking is place-level: each
+  moved place is a root binding plus a path of field/index/dereference
+  steps, so `let r = p.a` moves only `p.a` (sibling `p.b` stays live),
+  `let r = *p` moves the whole pointee, and reinitializing a moved
+  `let mut` place (`p.a = ...`, `a[0] = ...`) revives it. Aggregates may
+  store `'static` borrows: `struct` fields and enum payloads accept
+  `&'static T`, `&'static mut T`, `&'static [T]`, `&'static mut [T]`, and
+  `&'static dyn Trait`, resolved without leaking signature lifetimes into
+  field types; aggregates containing mutable borrows are non-`Copy`, so
+  storing one cannot alias. Loans created inside an aggregate initializer
+  are promoted to the binding like borrow-typed initializers, so a stored
+  borrow keeps its pointee borrowed until the aggregate's last use.
+  Remaining limits: no variance or subtyping beyond the meet/`'static`
+  rules (distinct named regions never unify, so `f(&'x a, &'y b)` into one
+  `'a` is rejected where Rust infers the intersection), no higher-ranked
+  or lifetime bounds on generic parameters, lifetime parameters on
+  structs/enums/traits/impls, regions are checked at the top level only
+  (no nested `&'a &'b T` reasoning), array-literal type inference checks
+  candidate elements once and rolls back their loans/move marks before
+  the real pass, non-`'static` borrows in struct fields, enum payloads,
+  arrays, and `const`/`static` items remain rejected, as do borrow fields
+  in constant initializers (constant evaluation rejects `&` expressions).
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to

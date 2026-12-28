@@ -1340,30 +1340,21 @@ fn borrow_kind_name(ty: Ty) -> Option<&'static str> {
     }
 }
 
-/// Validates a borrow-typed aggregate field or payload: only shared
-/// (`!mutable`) `'static` borrows may be stored until aggregates support
-/// lifetime parameters and place-level move tracking. Returns the
-/// diagnostic to emit, or `None` when the field type is storable.
+/// Validates a borrow-typed aggregate field or payload: only `'static`
+/// borrows may be stored until aggregates support lifetime parameters.
+/// Mutable `'static` borrows are allowed because aggregates containing them
+/// are non-`Copy` and place-level move tracking keeps the borrow single-owned.
+/// Returns the diagnostic to emit, or `None` when the field type is storable.
 fn aggregate_borrow_field_error(ty: Ty) -> Option<String> {
-    let (mutable, region) = match ty {
-        Ty::Ref {
-            mutable, region, ..
-        }
-        | Ty::Slice {
-            mutable, region, ..
-        }
-        | Ty::Dyn {
-            mutable, region, ..
-        } => (mutable, region),
+    let region = match ty {
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => region,
         _ => return None,
     };
-    let kind = borrow_kind_name(ty)?;
     if region != Region::Static {
         Some(format!(
-            "cannot hold a {kind} without a `'static` region in rustz 0.1"
+            "cannot hold a {} without a `'static` region in rustz 0.1",
+            borrow_kind_name(ty)?
         ))
-    } else if mutable {
-        Some(format!("cannot hold a mutable {kind} in rustz 0.1"))
     } else {
         None
     }
@@ -2543,8 +2534,9 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         next_var_id: 0,
         last_uses: BTreeMap::new(),
         stmt_seq: 0,
-        moved_vars: BTreeMap::new(),
+        moved_places: BTreeSet::new(),
         place_depth: 0,
+        assign_target_depth: 0,
     };
 
     let mut item_order = Vec::new();
@@ -2877,17 +2869,75 @@ struct Checker {
     last_uses: BTreeMap<String, u64>,
     /// Sequence number of the statement currently being checked.
     stmt_seq: u64,
-    /// Bindings whose non-`Copy` value (`&mut` references, mutable slices,
-    /// and `&mut dyn` trait objects) has been moved out for the current
-    /// function, keyed by binding id with the binding name kept for loan
-    /// re-holding. Reads in place context still report moved bindings but do
-    /// not move them again.
-    moved_vars: BTreeMap<u32, String>,
+    /// Place expressions whose non-`Copy` value has been moved out for the
+    /// current function. A place key is the root binding id plus the
+    /// projection path (auto-derefs, field names, indexing, dereferences)
+    /// taken to reach it; moved places conflict with reads of the same
+    /// place, any place containing it, and any place inside it.
+    moved_places: BTreeSet<PlaceKey>,
     /// Nesting depth of place-expression context: dereference operands,
     /// field/index bases, reference operands, and `.len()` receivers are
     /// places, so reading a mutable reference there borrows or reborrows it
     /// rather than moving it.
     place_depth: u32,
+    /// Nesting depth of assignment-target context: the target of `=` is
+    /// written, not read, so move tracking is suppressed while it is checked
+    /// (reinitialization clears moved marks afterwards instead).
+    assign_target_depth: u32,
+}
+
+/// One projection step in a [`PlaceKey`]: a field access, an index, or a
+/// dereference. Field auto-derefs through references are recorded as
+/// `Deref` steps so `r.f` and `(*r).f` name the same place.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum PlaceStep {
+    Field(String),
+    Index,
+    Deref,
+}
+
+/// The identity of a place expression for move tracking: the root local
+/// binding (`id` for precision across shadowing, `name` for diagnostics and
+/// loan re-holding) plus the projection path from that root.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PlaceKey {
+    id: u32,
+    name: String,
+    steps: Vec<PlaceStep>,
+}
+
+/// Whether two place keys can refer to overlapping storage: same root
+/// binding and one projection path is a prefix of the other. Sibling fields
+/// (`h.a` vs `h.b`) do not conflict. Used for value-position reads, where
+/// consuming an ancestor also consumes every moved descendant.
+fn place_keys_conflict(moved: &PlaceKey, read: &PlaceKey) -> bool {
+    moved.id == read.id
+        && (moved.steps.starts_with(&read.steps) || read.steps.starts_with(&moved.steps))
+}
+
+/// Whether `read` navigates through or borrows `moved`: same root and the
+/// read path extends the moved path (the read is the moved place or lies
+/// inside it). Used for place-context uses (field/index bases, dereference
+/// and reference operands, reborrow arguments), where reading an ancestor
+/// to reach a sibling subtree is not a use of the moved place.
+fn place_key_within(moved: &PlaceKey, read: &PlaceKey) -> bool {
+    moved.id == read.id && read.steps.starts_with(&moved.steps)
+}
+
+/// Renders a place key for diagnostics: `h.field`, `a[i]`, `*p`.
+fn place_key_display(key: &PlaceKey) -> String {
+    let mut text = key.name.clone();
+    for step in &key.steps {
+        match step {
+            PlaceStep::Field(field) => {
+                text.push('.');
+                text.push_str(field);
+            }
+            PlaceStep::Index => text.push_str("[i]"),
+            PlaceStep::Deref => text = format!("*{text}"),
+        }
+    }
+    text
 }
 
 impl Checker {
@@ -3013,8 +3063,9 @@ impl Checker {
         self.scopes.clear();
         self.loans.clear();
         self.last_uses.clear();
-        self.moved_vars.clear();
+        self.moved_places.clear();
         self.place_depth = 0;
+        self.assign_target_depth = 0;
         self.stmt_seq = 0;
         let mut seq = 0;
         scan_block_uses(&function.body, &mut seq, &mut self.last_uses);
@@ -3232,6 +3283,124 @@ impl Checker {
         }
     }
 
+    /// The [`PlaceKey`] for a place expression rooted at a local binding,
+    /// or `None` for non-place expressions and item-rooted places (statics
+    /// are addressable forever and are never moved). Field accesses record
+    /// the reference dereferences the checker performs implicitly so `r.f`
+    /// and `(*r).f` produce the same key.
+    fn expr_place_key(&self, expr: &Expr) -> Option<PlaceKey> {
+        match &expr.kind {
+            ExprKind::Var(name) => {
+                let var = self.lookup_local(name)?;
+                Some(PlaceKey {
+                    id: var.id,
+                    name: name.clone(),
+                    steps: Vec::new(),
+                })
+            }
+            ExprKind::Field { base, field, .. } => {
+                let mut key = self.expr_place_key(base)?;
+                let mut base_ty = base.ty;
+                while let Ty::Ref { inner, .. } = base_ty {
+                    key.steps.push(PlaceStep::Deref);
+                    base_ty = self.env.type_table[inner as usize];
+                }
+                key.steps.push(PlaceStep::Field(field.clone()));
+                Some(key)
+            }
+            ExprKind::Index { base, .. } => {
+                let mut key = self.expr_place_key(base)?;
+                key.steps.push(PlaceStep::Index);
+                Some(key)
+            }
+            ExprKind::Deref { expr: inner } => {
+                let mut key = self.expr_place_key(inner)?;
+                key.steps.push(PlaceStep::Deref);
+                Some(key)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `ty` is non-`Copy`: a top-level mutable borrow, or an
+    /// aggregate containing one (struct fields, enum payloads, array
+    /// elements). Aggregates of shared borrows and scalars stay `Copy`.
+    fn ty_is_noncopy(&self, ty: Ty) -> bool {
+        is_noncopy_ty(ty) || self.ty_contains_mut_borrow(ty, 0)
+    }
+
+    fn ty_contains_mut_borrow(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Ty::Ref { mutable: true, .. }
+            | Ty::Slice { mutable: true, .. }
+            | Ty::Dyn { mutable: true, .. } => true,
+            Ty::Struct { index, .. } => self
+                .env
+                .struct_layout(index)
+                .fields
+                .iter()
+                .any(|field| self.ty_contains_mut_borrow(field.ty, depth + 1)),
+            Ty::Enum { index, .. } => self.env.enum_layout(index).variants.iter().any(|variant| {
+                variant
+                    .fields
+                    .iter()
+                    .any(|field| self.ty_contains_mut_borrow(*field, depth + 1))
+            }),
+            Ty::Array { element, .. } => {
+                self.ty_contains_mut_borrow(self.env.type_table[element as usize], depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Reports a read of a place whose non-`Copy` value was already moved:
+    /// the read conflicts when it is the moved place, contains it, or lies
+    /// inside it.
+    fn check_place_moved(&self, key: &PlaceKey, span: Span) -> Result<(), Diagnostic> {
+        if self
+            .moved_places
+            .iter()
+            .any(|moved| place_keys_conflict(moved, key))
+        {
+            return Err(Diagnostic::new(
+                format!("use of moved value `{}`", place_key_display(key)),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reports a place-context use (navigation or borrow) of a moved place:
+    /// conflicts only when the use lies inside the moved place, so sibling
+    /// projections through a shared ancestor remain allowed.
+    fn check_place_used(&self, key: &PlaceKey, span: Span) -> Result<(), Diagnostic> {
+        if self
+            .moved_places
+            .iter()
+            .any(|moved| place_key_within(moved, key))
+        {
+            return Err(Diagnostic::new(
+                format!("use of moved value `{}`", place_key_display(key)),
+                span,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Clears moved marks for `target` and everything inside it: assigning
+    /// to a place reinitializes it (and any moved sub-place), matching
+    /// Rust's reinitialization rules for `let mut` bindings.
+    fn clear_moved_place(&mut self, target: &Expr) {
+        let Some(key) = self.expr_place_key(target) else {
+            return;
+        };
+        self.moved_places
+            .retain(|moved| !(moved.id == key.id && moved.steps.starts_with(&key.steps)));
+    }
+
     /// Transfers loans held by bindings that were moved while checking the
     /// current initializer/assigned value to `new_holder`. When a mutable
     /// reference moves into an aggregate or another binding, the pointee
@@ -3239,14 +3408,14 @@ impl Checker {
     /// binding's last use.
     fn reholder_moved_loans(
         &mut self,
-        moved_before: &BTreeMap<u32, String>,
+        moved_before: &BTreeSet<PlaceKey>,
         new_holder: Option<&str>,
     ) {
         let moved: Vec<String> = self
-            .moved_vars
+            .moved_places
             .iter()
-            .filter(|(id, _)| !moved_before.contains_key(*id))
-            .map(|(_, name)| name.clone())
+            .filter(|key| !moved_before.contains(*key))
+            .map(|key| key.name.clone())
             .collect();
         if moved.is_empty() {
             return;
@@ -3272,7 +3441,17 @@ impl Checker {
         self.place_depth += 1;
         let result = self.check_expr(expr, None);
         self.place_depth -= 1;
-        result
+        let ty = result?;
+        // Navigating through or borrowing a moved mutable-reference place is
+        // a use of the moved value. Aggregate-typed places are skipped here:
+        // their borrow fields are tracked individually in value position.
+        if self.assign_target_depth == 0
+            && is_noncopy_ty(ty)
+            && let Some(key) = self.expr_place_key(expr)
+        {
+            self.check_place_used(&key, expr.span)?;
+        }
+        Ok(ty)
     }
 
     /// Checks a call argument against its parameter type. A place expression
@@ -3295,7 +3474,14 @@ impl Checker {
             self.place_depth += 1;
             let result = self.check_expr(argument, expected);
             self.place_depth -= 1;
-            result?
+            let ty = result?;
+            // Reborrowing a moved place is a use of the moved value.
+            if is_noncopy_ty(ty)
+                && let Some(key) = self.expr_place_key(argument)
+            {
+                self.check_place_used(&key, argument.span)?;
+            }
+            ty
         } else {
             self.check_expr(argument, expected)?
         };
@@ -5141,7 +5327,7 @@ impl Checker {
                     None => None,
                 };
                 let loans_start = self.loans.len();
-                let moved_before = self.moved_vars.clone();
+                let moved_before = self.moved_places.clone();
                 let init_result = self.check_expr(init, declared);
                 let init_ty = init_result?;
                 // A value that may contain borrows — a borrow itself or an
@@ -5225,7 +5411,7 @@ impl Checker {
                 // scope-region loans at function depth, held by the target's
                 // root binding when it has one.
                 let loans_start = self.loans.len();
-                let moved_before = self.moved_vars.clone();
+                let moved_before = self.moved_places.clone();
                 let value_ty = self.check_expr(value, Some(target_ty))?;
                 if self.ty_may_contain_borrow(value_ty) {
                     self.promote_loans(loans_start, 1);
@@ -5266,6 +5452,9 @@ impl Checker {
                 // A mutable reference moved into the assigned value transfers
                 // its held loans to the target's root binding.
                 self.reholder_moved_loans(&moved_before, target_holder.as_deref());
+                // Assigning to a place reinitializes it and any moved
+                // sub-places.
+                self.clear_moved_place(target);
                 Ok(Flow::FallsThrough)
             }
             Stmt::If {
@@ -5575,7 +5764,10 @@ impl Checker {
                 }
             }
             ExprKind::Field { .. } | ExprKind::Index { .. } | ExprKind::Deref { .. } => {
-                let ty = self.check_expr(target, None)?;
+                self.assign_target_depth += 1;
+                let result = self.check_expr(target, None);
+                self.assign_target_depth -= 1;
+                let ty = result?;
                 self.check_place_mutability(target).map_err(|failure| {
                     self.assignment_mutability_error(&target.kind, failure, target.span)
                 })?;
@@ -5706,6 +5898,18 @@ impl Checker {
         let mut ty = self.check_expr_kind(expr, expected, &mut replacement)?;
         if let Some(replacement) = replacement {
             expr.kind = replacement;
+        }
+        // Move tracking: reading a place that yields a non-`Copy` value in
+        // value position moves it and reports already-moved places. Place-
+        // context reads are handled by `check_place_expr`/`check_call_argument`,
+        // and assignment targets are writes, not reads.
+        if self.place_depth == 0
+            && self.assign_target_depth == 0
+            && self.ty_is_noncopy(ty)
+            && let Some(key) = self.expr_place_key(expr)
+        {
+            self.check_place_moved(&key, span)?;
+            self.moved_places.insert(key);
         }
         if let Some(expected) = expected {
             expr.ty = ty;
@@ -6658,20 +6862,8 @@ impl Checker {
             ExprKind::Var(name) => {
                 if let Some(var) = self.lookup_local(name) {
                     let var_ty = var.ty;
-                    let var_id = var.id;
-                    let root = LoanRoot::Local(var_id);
+                    let root = LoanRoot::Local(var.id);
                     self.check_borrow_use(&root, name, false, span)?;
-                    if is_noncopy_ty(var_ty) {
-                        if self.moved_vars.contains_key(&var_id) {
-                            return Err(Diagnostic::new(
-                                format!("use of moved value `{name}`"),
-                                span,
-                            ));
-                        }
-                        if self.place_depth == 0 {
-                            self.moved_vars.insert(var_id, name.clone());
-                        }
-                    }
                     return Ok(var_ty);
                 }
                 match self
@@ -7524,7 +7716,12 @@ impl Checker {
             None => {
                 // Find a non-literal element to drive inference so `[1, x]`
                 // with `x: u8` types the literal as `u8`; all-literal arrays
-                // default to `i64` (Rust's integer default here).
+                // default to `i64` (Rust's integer default here). The
+                // inference pass is rolled back before the real pass so
+                // loans and move marks from it do not poison the second
+                // check of the same expression.
+                let loans_start = self.loans.len();
+                let moved_before = self.moved_places.clone();
                 let mut inferred: Option<Ty> = None;
                 for element in elements.iter_mut() {
                     if is_literal_expr(element) {
@@ -7536,6 +7733,8 @@ impl Checker {
                         break;
                     }
                 }
+                self.loans.truncate(loans_start);
+                self.moved_places = moved_before;
                 let element_ty = inferred.unwrap_or(Ty::I64);
                 for element in elements.iter_mut() {
                     self.check_expr(element, Some(element_ty))?;
@@ -11102,6 +11301,52 @@ fn main() -> i64 {
                 .message
                 .contains("use of moved value `r`")
         );
+        // Moves out of aggregates are tracked per place: reading a
+        // `&mut` field moves it, siblings stay usable, and the whole
+        // aggregate or the moved field cannot be read again.
+        analyze_source(
+            "struct Pair { a: &'static mut i64, b: &'static mut i64 } static mut X: i64 = 1; static mut Y: i64 = 2; fn main() { let mut p = Pair { a: &mut X, b: &mut Y }; let r = p.a; *r = 5; let s = p.b; *s = 6; }",
+        )
+        .expect("sibling mutable fields move independently");
+        assert!(
+            error("struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; fn main() { let mut p = Pair { a: &mut X, b: 2 }; let r = p.a; let v = p.a; }")
+                .message
+                .contains("use of moved value `p.a`")
+        );
+        assert!(
+            error("struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; fn main() { let p = Pair { a: &mut X, b: 2 }; let r = p.a; let q = p; }")
+                .message
+                .contains("use of moved value `p`")
+        );
+        // Auto-deref and explicit deref name the same place.
+        assert!(
+            error("struct Pair { a: &'static mut i64 } static mut X: i64 = 1; fn f(p: &mut Pair) { let r = p.a; let s = (*p).a; } fn main() {}")
+                .message
+                .contains("use of moved value")
+        );
+        // Moving through a dereference is tracked: `*p` yields the `&mut`
+        // stored behind `p`, and reading it again conflicts.
+        analyze_source(
+            "fn main() { let mut x = 1; let mut y = 2; let mut inner = &mut x; let p = &mut inner; let r = *p; *r = 5; let q = &mut y; *p = q; let z = *p; *z = 7; }",
+        )
+        .expect("deref place moves check");
+        assert!(
+            error("fn main() { let mut x = 1; let mut inner = &mut x; let p = &mut inner; let r = *p; let s = *p; }")
+                .message
+                .contains("use of moved value `*p`")
+        );
+        // Indexing moves the element place (index-insensitive: any index
+        // move marks the array's element place).
+        assert!(
+            error("fn main() { let mut x = 1; let mut y = 2; let a = [&mut x, &mut y]; let r = a[0]; let s = a[1]; }")
+                .message
+                .contains("use of moved value `a[i]`")
+        );
+        // Reinitializing a moved `let mut` binding is allowed.
+        analyze_source(
+            "fn main() { let mut x = 1; let mut y = 2; let mut r = &mut x; let a = r; r = &mut y; *r = 5; }",
+        )
+        .expect("reinitializing a moved binding checks");
     }
 
     #[test]
@@ -11138,14 +11383,37 @@ fn main() -> i64 {
             "struct Holder { r: &'static i64 } static X: i64 = 1; fn main() { let h = Holder { r: &X }; let h2 = h; let v = *h.r + *h2.r; }",
         )
         .expect("shared-'static aggregates are Copy");
-        // Mutable `'static` borrows cannot be stored: they would alias
-        // through `Copy` until place-level move tracking exists.
-        assert!(error("struct Holder { r: &'static mut i64 } fn main() {}")
-            .message
-            .contains("cannot hold a mutable reference"));
-        assert!(error("enum E { V(&'static mut [i64]) } fn main() {}")
-            .message
-            .contains("cannot hold a mutable slice"));
+        // Mutable `'static` borrows are allowed: aggregates containing them
+        // are non-`Copy` and place-level move tracking keeps them
+        // single-owned.
+        analyze_source(
+            "struct Holder { r: &'static mut i64 } static mut X: i64 = 1; fn main() { let h = Holder { r: &mut X }; *h.r = 5; }",
+        )
+        .expect("mutable 'static struct field checks");
+        analyze_source("enum E { V(&'static mut [i64]) } fn main() {}")
+            .expect("mutable 'static enum payload checks");
+        // Reading the field moves the `&mut` out; the aggregate's other
+        // fields stay usable.
+        analyze_source(
+            "struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; fn main() { let mut p = Pair { a: &mut X, b: 2 }; let r = p.a; *r = 5; let v = p.b; }",
+        )
+        .expect("moving a mutable field out of an aggregate checks");
+        assert!(
+            error("struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; fn main() { let mut p = Pair { a: &mut X, b: 2 }; let r = p.a; let s = p.a; }")
+                .message
+                .contains("use of moved value `p.a`")
+        );
+        // Moving the whole aggregate moves every borrow field inside it.
+        assert!(
+            error("struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; fn main() { let p = Pair { a: &mut X, b: 2 }; let q = p; let r = p.a; }")
+                .message
+                .contains("use of moved value")
+        );
+        // Reinitializing a moved place revives it.
+        analyze_source(
+            "struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; static mut Y: i64 = 2; fn main() { let mut p = Pair { a: &mut X, b: 2 }; let r = p.a; p.a = &mut Y; *p.a = 5; }",
+        )
+        .expect("reinitializing a moved field checks");
         // Non-'static borrows remain rejected in aggregate storage.
         assert!(error("struct S { r: &i64 } fn main() {}")
             .message
