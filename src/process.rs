@@ -980,6 +980,16 @@ pub enum FileBackend {
     PipeWrite,
 }
 
+/// Backend-local identity resolved for a new open file description.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileIdentity {
+    pub backend: FileBackend,
+    pub node: u64,
+    pub node_generation: u64,
+    /// Managed disk slot for RWFS; zero for other backends.
+    pub volume: u32,
+}
+
 /// Maximum simultaneously live kernel pipes across all processes.
 pub const MAX_PIPES: usize = 8;
 /// Byte capacity of one pipe ring buffer. Nonblocking semantics: reads
@@ -1509,20 +1519,25 @@ impl ProcessTable {
         readable: bool,
         writable: bool,
     ) -> Result<u64, ProcessTableError> {
-        self.open_file_with_volume(pid, backend, node, node_generation, 0, readable, writable)
+        self.open_file_with_volume(
+            pid,
+            FileIdentity {
+                backend,
+                node,
+                node_generation,
+                volume: 0,
+            },
+            readable,
+            writable,
+        )
     }
 
-    /// [`Self::open_file_with_generation`] plus the managed disk slot that
-    /// owns the RWFS volume (`FileBackend::Rwfs` only; ignored otherwise).
-    /// Dispatch uses the slot to route reads/writes/seeks to the volume the
-    /// path resolved to at open time.
+    /// Open a backend node using its resolved identity, including its RWFS
+    /// volume slot when applicable.
     pub fn open_file_with_volume(
         &mut self,
         pid: ProcessId,
-        backend: FileBackend,
-        node: u64,
-        node_generation: u64,
-        volume: u32,
+        identity: FileIdentity,
         readable: bool,
         writable: bool,
     ) -> Result<u64, ProcessTableError> {
@@ -1552,10 +1567,10 @@ impl ProcessTable {
             .ok_or(ProcessTableError::DescriptorTableFull)?;
         self.descriptions[description_slot] = Some(OpenDescriptionRecord {
             description: OpenFileDescription {
-                backend,
-                node,
-                node_generation,
-                volume,
+                backend: identity.backend,
+                node: identity.node,
+                node_generation: identity.node_generation,
+                volume: identity.volume,
                 offset: 0,
                 readable,
                 writable,
@@ -2263,9 +2278,9 @@ impl Default for ProcessTable {
 #[cfg(test)]
 mod tests {
     use super::{
-        can_signal, join_path_into, FileBackend, OpenFileDescription, ProcessId, ProcessState,
-        ProcessTable, ProcessTableError, Signal, UserRegionError, UserRegionKind, UserRegionTable,
-        WaitResult, KERNEL_PROCESS_ID, MAX_PROCESSES, MAX_PROCESS_CWD_BYTES,
+        can_signal, join_path_into, FileBackend, FileIdentity, OpenFileDescription, ProcessId,
+        ProcessState, ProcessTable, ProcessTableError, Signal, UserRegionError, UserRegionKind,
+        UserRegionTable, WaitResult, KERNEL_PROCESS_ID, MAX_PROCESSES, MAX_PROCESS_CWD_BYTES,
         MAX_PROCESS_DESCRIPTORS, USER_ANONYMOUS_MAP_START,
     };
 
@@ -2728,6 +2743,38 @@ mod tests {
                 .unwrap()
                 .offset,
             8
+        );
+    }
+
+    #[test]
+    fn open_file_with_volume_preserves_resolved_identity() {
+        let mut processes = ProcessTable::new();
+        let process = processes.create_initial().unwrap();
+        let fd = processes
+            .open_file_with_volume(
+                process,
+                FileIdentity {
+                    backend: FileBackend::Rwfs,
+                    node: 9,
+                    node_generation: 13,
+                    volume: 2,
+                },
+                true,
+                false,
+            )
+            .unwrap();
+
+        assert_eq!(
+            processes.file_description(process, fd),
+            Some(OpenFileDescription {
+                backend: FileBackend::Rwfs,
+                node: 9,
+                node_generation: 13,
+                volume: 2,
+                offset: 0,
+                readable: true,
+                writable: false,
+            })
         );
     }
 
