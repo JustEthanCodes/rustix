@@ -237,6 +237,28 @@ impl Ty {
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
+    /// Bitmask over `params` marking which borrowed parameters the return
+    /// value may derive its provenance from. Only meaningful when `ret` is a
+    /// plain `Ty::Ref`; computed as "every borrowed parameter" because rustz
+    /// has no lifetime parameters yet, so callers must unify the candidate
+    /// provenances. A zero mask on a reference return means the value can
+    /// only come from a static item.
+    pub ret_params: u32,
+}
+
+/// Computes [`FnSig::ret_params`]: the set of borrowed parameter positions a
+/// reference return may derive from.
+pub fn ret_param_mask(params: &[Ty], ret: Ty) -> u32 {
+    if !matches!(ret, Ty::Ref { .. }) {
+        return 0;
+    }
+    let mut mask = 0u32;
+    for (index, ty) in params.iter().enumerate() {
+        if ty.is_borrow() && index < 32 {
+            mask |= 1 << index;
+        }
+    }
+    mask
 }
 
 impl FnSig {
@@ -359,18 +381,22 @@ pub fn builtin_signature(name: &str) -> Option<FnSig> {
         "__write" => FnSig {
             params: alloc::vec![Ty::I64, Ty::Str],
             ret: Ty::I64,
+            ret_params: 0,
         },
         "__write_byte" => FnSig {
             params: alloc::vec![Ty::I64, Ty::I64],
             ret: Ty::I64,
+            ret_params: 0,
         },
         "__exit" => FnSig {
             params: alloc::vec![Ty::I64],
             ret: Ty::Never,
+            ret_params: 0,
         },
         "__syscall6" => FnSig {
             params: alloc::vec![Ty::I64; 7],
             ret: Ty::I64,
+            ret_params: 0,
         },
         _ => return None,
     };

@@ -705,10 +705,13 @@ milestones below sequence that work but do not claim it is small.
   references/slices, borrow/move checking for locals and aggregates,
   lifetime parameters on functions/structs/enums/traits, and `'static`.
   Prerequisite for compiling real-world Rust; largest single language gap.
-  First increment landed 2026-12-27 (344 host tests plus `just rustz-smoke`):
-  lexical borrow checking with statement-region temporary loans and
-  last-use-expiring scope loans on place roots; no regions, lifetime
-  parameters, `'static`, or move checking yet.
+  First increments landed 2026-12-27/28 (346 host tests plus
+  `just rustz-smoke`): lexical borrow checking with statement-region
+  temporary loans promoted to last-use-expiring scope loans on place roots,
+  and provenance-based reference returns (`&T`/`&mut T` may be returned when
+  derived from a borrow parameter or static). No regions, lifetime
+  parameters, `'a` syntax, `'static`, slice/dyn returns, or move checking
+  yet.
 - [ ] **RC-2 — heap allocation and owned types.** `Box<T>`, `Vec<T>`,
   `String`, and buffer formatting (`format!`-style) over a Rustix allocator
   shim; required before rustz can compile `alloc`-dependent code including

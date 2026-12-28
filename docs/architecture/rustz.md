@@ -261,20 +261,31 @@ is rejected with a diagnostic rather than silently approximated.
   reference is written `(*r).field`. Assigning through `*r` or `(*r).field`
   requires the reference to be `&mut`, but does not require the reference
   binding itself to be `mut`. References can appear as locals and function
-  parameters only: they cannot be returned from functions, stored in struct
-  fields, enum payloads, arrays, or `const`/`static` items. rustz tracks
-  mutability and performs lexical borrow checking (the first RC-1 increment):
+  parameters. rustz tracks mutability and performs lexical borrow checking:
   loans are recorded on place roots — locals by binding id, items by canonical
   name — with Rust's shared/mutable conflict rules. Borrows that cannot be
   stored (call arguments and other statement temporaries) expire at the end of
-  their statement; borrows stored by a `let` binding or assignment target
-  expire after the storing binding's last use, approximated by a per-function
-  scan of variable reads keyed by name, or when the binding's scope ends.
-  This is deliberately weaker than NLL: loans are tracked per place root
-  rather than per place, `let r2 = r1` propagates loans by name, uses of
-  shadowed bindings share one last-use entry, and writes through `*r` or
-  `r.field` check the reference variable's root rather than the pointee's
-  loans. There are still no lifetime parameters, regions, or `'static`.
+  their statement; when a `let` initializer or assignment produces a
+  borrow-typed result, the surviving loans are promoted to scope-region loans
+  held by the binding, expiring after the holder's last use — approximated by
+  a per-function scan of variable reads keyed by name — or when the binding's
+  scope ends. This is deliberately weaker than NLL: loans are tracked per
+  place root rather than per place, `let r2 = r1` propagates loans by name,
+  uses of shadowed bindings share one last-use entry, and writes through `*r`
+  or `r.field` check the reference variable's root rather than the pointee's
+  loans.
+  References may also be returned from functions when their provenance is
+  provable: a `Prov` analysis tracks whether a borrow-typed value derives
+  from a borrow-typed parameter (`Param`), a static item (`Static`), a local
+  (`Local`), or a temporary/unprovable mix (`Temp`). `return` of a `&T` /
+  `&mut T` requires `Param` or `Static`; calls propagate provenance through
+  `FnSig::ret_params`, a bitmask of borrowed parameter positions that all
+  candidate arguments must agree on. This stands in for lifetime parameters,
+  which rustz still does not have: there is no `'a` syntax, no elision rules,
+  no variance, and ambiguous multi-parameter returns are rejected as
+  temporaries rather than resolved by annotation. Slice (`&[T]`) and
+  trait-object returns remain rejected, as do references in struct fields,
+  enum payloads, arrays, and `const`/`static` items.
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to
@@ -1180,9 +1191,9 @@ trait system, macros, unsafe/FFI, self-host, the Rustix tree, a
 rustc-compatible driver surface, `core`/`alloc`/`std` coverage, non-x86_64 and
 non-Rustix targets, performance, and an ecosystem gate) live in
 [docs/roadmap/README.md](../roadmap/README.md) under "Rustc-replacement
-track"; RC-1 has only its first increment (lexical borrow checking, covered
-by host tests and `just rustz-smoke` on 2026-12-27) so far — the rest is
-unvalidated.
+track"; RC-1 has two increments so far — lexical borrow checking and
+provenance-based reference returns, covered by host tests and
+`just rustz-smoke` on 2026-12-28 — the rest is unvalidated.
 
 Current status is milestone 17: rustz runs natively on Rustix, reads source
 and external module files and writes ELF output through the versioned syscall

@@ -34,8 +34,9 @@ use crate::const_eval;
 use crate::diag::{Diagnostic, Span};
 use crate::format::{parse_format_string, FormatSegment, FormatSpec};
 use crate::types::{
-    builtin_signature, is_builtin_name, ConstValue, EnumLayout, EnumVariant, FnSig, IntType,
-    ItemInfo, ItemKind, StructField, StructLayout, Ty, MAX_ARGUMENT_WORDS, MAX_RETURN_WORDS,
+    builtin_signature, is_builtin_name, ret_param_mask, ConstValue, EnumLayout, EnumVariant, FnSig,
+    IntType, ItemInfo, ItemKind, StructField, StructLayout, Ty, MAX_ARGUMENT_WORDS,
+    MAX_RETURN_WORDS,
 };
 
 /// Validated program facts consumed by the code generator.
@@ -1956,9 +1957,9 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         let ret = match &function.ret {
             Some(ty) => {
                 let resolved = env.resolve(&function.module, ty, &empty_params)?;
-                if resolved.is_borrow() {
+                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
                     return Err(Diagnostic::new(
-                        "reference, slice, and trait-object types cannot be returned from functions in rustz 0.1",
+                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
                         ty.span,
                     ));
                 }
@@ -1966,7 +1967,12 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
             }
             None => Ty::Unit,
         };
-        let signature = FnSig { params, ret };
+        let ret_params = ret_param_mask(&params, ret);
+        let signature = FnSig {
+            params,
+            ret,
+            ret_params,
+        };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
                 format!(
@@ -2000,7 +2006,6 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         scopes: Vec::new(),
         loans: Vec::new(),
         next_var_id: 0,
-        escapable_ref_depth: None,
         last_uses: BTreeMap::new(),
         stmt_seq: 0,
     };
@@ -2091,6 +2096,25 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
     })
 }
 
+/// Where the value behind a reference-typed binding ultimately comes from.
+/// Used to decide whether a function may return a reference: only values
+/// provably derived from a reference parameter (`Param`) or a static item
+/// (`Static`) may escape the frame; `Local` and `Temp` may not. This is a
+/// provenance approximation standing in for lifetime parameters, which
+/// rustz does not have yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Prov {
+    /// Derived from the borrow-typed function parameter at this index.
+    Param(u32),
+    /// Borrows the storage of the local binding with this id.
+    Local(u32),
+    /// Derived from a static item.
+    Static,
+    /// A temporary or an unprovable mix (for example a call whose candidate
+    /// provenances disagree).
+    Temp,
+}
+
 #[derive(Clone, Copy)]
 struct Var {
     ty: Ty,
@@ -2098,6 +2122,8 @@ struct Var {
     /// Unique binding id used by borrow checking to distinguish shadowed
     /// locals that share a name.
     id: u32,
+    /// Borrow provenance; meaningful only when `ty` is a borrow type.
+    prov: Prov,
 }
 
 /// Root place a borrow loan is attached to. Loans are tracked per root
@@ -2134,19 +2160,6 @@ struct Loan {
     holder: Option<String>,
     /// Statement sequence number at which the loan was created.
     seq: u64,
-}
-
-/// True when `kind` can produce a reference value in tail position, meaning a
-/// `let`/assignment initializer of this shape may store a borrow that must
-/// outlive the statement.
-fn expr_may_yield_ref(kind: &ExprKind) -> bool {
-    matches!(
-        kind,
-        ExprKind::Ref { .. }
-            | ExprKind::Match { .. }
-            | ExprKind::StructLiteral { .. }
-            | ExprKind::ArrayLiteral { .. }
-    )
 }
 
 /// Records the current statement sequence number of every variable read in
@@ -2341,10 +2354,6 @@ struct Checker {
     loans: Vec<Loan>,
     /// Next unique [`Var::id`]; monotonically increasing across functions.
     next_var_id: u32,
-    /// When set, newly created loans are scope-region loans expiring at this
-    /// `scopes.len()` depth: used while checking `let` initializers and
-    /// assignment values that can store a reference.
-    escapable_ref_depth: Option<usize>,
     /// Last statement sequence number at which each name is read, collected
     /// by a pre-pass over the function body; drives last-use expiry of
     /// scope-region loans. Keyed by name only, so shadowed bindings share an
@@ -2480,7 +2489,7 @@ impl Checker {
         let mut seq = 0;
         scan_block_uses(&function.body, &mut seq, &mut self.last_uses);
         self.push_scope();
-        for (param, ty) in function.params.iter().zip(&signature.params) {
+        for (index, (param, ty)) in function.params.iter().zip(&signature.params).enumerate() {
             let id = self.next_var_id;
             self.next_var_id += 1;
             if self.scopes[0]
@@ -2490,6 +2499,11 @@ impl Checker {
                         ty: *ty,
                         mutable: false,
                         id,
+                        prov: if ty.is_borrow() {
+                            Prov::Param(index as u32)
+                        } else {
+                            Prov::Local(id)
+                        },
                     },
                 )
                 .is_some()
@@ -2627,23 +2641,117 @@ impl Checker {
         Ok(())
     }
 
-    /// Records a new borrow loan. Inside `let` initializers and assignment
-    /// values that can store a reference (see [`expr_may_yield_ref`]), the
-    /// loan is scope-region and expires with the binding's scope; otherwise
-    /// it is a statement-region temporary.
+    /// Records a new borrow loan. Loans start as statement-region temporaries;
+    /// when a `let` initializer or assignment value produces a borrow-typed
+    /// result, surviving loans from that expression are promoted to
+    /// scope-region loans held by the binding (see `promote_loans`).
     fn record_loan(&mut self, root: LoanRoot, mutable: bool) {
-        let (region, depth) = match self.escapable_ref_depth {
-            Some(depth) => (LoanRegion::Scope, depth),
-            None => (LoanRegion::Statement, self.scopes.len()),
-        };
         self.loans.push(Loan {
             root,
             mutable,
-            region,
-            depth,
+            region: LoanRegion::Statement,
+            depth: self.scopes.len(),
             holder: None,
             seq: self.stmt_seq,
         });
+    }
+
+    /// Promotes statement-region loans created while checking an expression
+    /// whose result is borrow-typed: the borrow may be stored in a binding or
+    /// assignment target, so the loans must live until that holder's last use
+    /// (or `depth` for assignment targets outside the current scope).
+    /// `loans_start` is the loan count captured before the expression was
+    /// checked; surviving loans before that index belong to enclosing
+    /// statements and are untouched.
+    fn promote_loans(&mut self, loans_start: usize, depth: usize) {
+        for loan in &mut self.loans[loans_start..] {
+            if loan.region == LoanRegion::Statement {
+                loan.region = LoanRegion::Scope;
+                loan.depth = depth;
+            }
+        }
+    }
+
+    /// Provenance of a checked expression's value: where the data behind a
+    /// reference ultimately comes from. Only meaningful for borrow-typed
+    /// expressions; anything that cannot be a borrow yields [`Prov::Temp`].
+    /// `Call` provenances resolve through [`FnSig::ret_params`]: the return
+    /// may derive from any borrowed parameter, so the candidate argument
+    /// provenances must all agree.
+    fn expr_prov(&self, expr: &Expr) -> Prov {
+        match &expr.kind {
+            ExprKind::Var(name) => {
+                if let Some(var) = self.lookup_local(name) {
+                    if var.ty.is_borrow() {
+                        var.prov
+                    } else {
+                        Prov::Local(var.id)
+                    }
+                } else {
+                    Prov::Static
+                }
+            }
+            ExprKind::Field { base, .. }
+            | ExprKind::Index { base, .. }
+            | ExprKind::Deref { expr: base } => self.expr_prov(base),
+            ExprKind::Ref { expr: inner, .. } => self.expr_prov(inner),
+            ExprKind::Call { callee, args } => {
+                let signature = self.signatures.get(callee).or_else(|| {
+                    self.env
+                        .names
+                        .resolve_value_path(&self.current_module, callee, expr.span)
+                        .ok()
+                        .flatten()
+                        .and_then(|target| match target {
+                            ValueTarget::Function(key) => self.signatures.get(&key),
+                            _ => None,
+                        })
+                });
+                let Some(signature) = signature else {
+                    return Prov::Temp;
+                };
+                if !matches!(signature.ret, Ty::Ref { .. }) {
+                    return Prov::Temp;
+                }
+                if signature.ret_params == 0 {
+                    // No borrowed parameters: a surviving reference return can
+                    // only come from a static item.
+                    return Prov::Static;
+                }
+                let mut prov = Prov::Temp;
+                let mut seen = false;
+                for (index, arg) in args.iter().enumerate() {
+                    if index >= 32 || signature.ret_params & (1u32 << index) == 0 {
+                        continue;
+                    }
+                    let candidate = self.expr_prov(arg);
+                    if !seen {
+                        prov = candidate;
+                        seen = true;
+                    } else if prov != candidate {
+                        return Prov::Temp;
+                    }
+                }
+                prov
+            }
+            ExprKind::Match { arms, .. } => {
+                let mut prov = Prov::Temp;
+                let mut seen = false;
+                for arm in arms {
+                    if let MatchBody::Expr(body) = &arm.body {
+                        let candidate = self.expr_prov(body);
+                        if !seen {
+                            prov = candidate;
+                            seen = true;
+                        } else if prov != candidate {
+                            return Prov::Temp;
+                        }
+                    }
+                }
+                prov
+            }
+            _ => Prov::Temp,
+        }
     }
 
     fn expect_type(&self, actual: Ty, expected: Ty, span: Span) -> Result<(), Diagnostic> {
@@ -2734,9 +2842,9 @@ impl Checker {
                         continue;
                     }
                     let resolved = self.env.resolve(&definition.module, ret, &empty)?;
-                    if resolved.is_borrow() {
+                    if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
                         return Err(Diagnostic::new(
-                            "reference, slice, and trait-object types cannot be returned from functions in rustz 0.1",
+                            "slice and trait-object types cannot be returned from functions in rustz 0.1",
                             ret.span,
                         ));
                     }
@@ -3080,9 +3188,9 @@ impl Checker {
         let ret = match &method.ret {
             Some(ty) => {
                 let resolved = self.env.resolve(source_module, ty, parameters)?;
-                if resolved.is_borrow() {
+                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
                     return Err(Diagnostic::new(
-                        "reference, slice, and trait-object types cannot be returned from functions in rustz 0.1",
+                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
                         ty.span,
                     ));
                 }
@@ -3090,9 +3198,11 @@ impl Checker {
             }
             None => Ty::Unit,
         };
+        let ret_params = ret_param_mask(&param_types, ret);
         let signature = FnSig {
             params: param_types,
             ret,
+            ret_params,
         };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
@@ -4251,22 +4361,23 @@ impl Checker {
                     }
                     None => None,
                 };
-                // References produced in tail position of the initializer may
-                // be stored in the new binding, so their loans must live for
-                // the binding's scope rather than ending at this statement.
-                // An enclosing escapable context already covers nested
-                // initializers, so only the outermost one sets the depth.
-                let prior_ref_depth = self.escapable_ref_depth;
-                if prior_ref_depth.is_none() && expr_may_yield_ref(&init.kind) {
-                    self.escapable_ref_depth = Some(self.scopes.len());
-                }
                 let loans_start = self.loans.len();
                 let init_result = self.check_expr(init, declared);
-                self.escapable_ref_depth = prior_ref_depth;
                 let init_ty = init_result?;
+                // A borrow-typed initializer may store its loans in the new
+                // binding: promote the surviving statement loans to
+                // scope-region loans held by `name`.
+                if init_ty.is_borrow() {
+                    self.promote_loans(loans_start, self.scopes.len());
+                }
                 let resolved = declared.unwrap_or(init_ty);
                 let id = self.next_var_id;
                 self.next_var_id += 1;
+                let prov = if resolved.is_borrow() {
+                    self.expr_prov(init)
+                } else {
+                    Prov::Local(id)
+                };
                 let scope = self.scopes.last_mut().expect("a scope is open");
                 if scope
                     .insert(
@@ -4275,6 +4386,7 @@ impl Checker {
                             ty: resolved,
                             mutable: *mutable,
                             id,
+                            prov,
                         },
                     )
                     .is_some()
@@ -4320,22 +4432,32 @@ impl Checker {
             Stmt::Assign { target, value } => {
                 let target_ty = self.check_assign_target(target)?;
                 // A reference stored by assignment may outlive the statement;
-                // its loan is held by the target binding when the target is a
-                // plain variable, and otherwise lives for the whole function.
-                let prior_ref_depth = self.escapable_ref_depth;
-                if expr_may_yield_ref(&value.kind) {
-                    self.escapable_ref_depth = Some(1);
-                }
+                // surviving loans from the value are promoted to scope-region
+                // loans at function depth (the target binding may live in an
+                // outer scope), held by the target name when it is a plain
+                // variable.
                 let loans_start = self.loans.len();
-                let value_result = self.check_expr(value, Some(target_ty));
-                self.escapable_ref_depth = prior_ref_depth;
-                value_result?;
-                if let ExprKind::Var(holder) = &target.kind {
+                let value_ty = self.check_expr(value, Some(target_ty))?;
+                if value_ty.is_borrow() {
+                    self.promote_loans(loans_start, 1);
+                }
+                if value_ty.is_borrow()
+                    && let ExprKind::Var(holder) = &target.kind
+                {
                     let holder = holder.clone();
+                    let prov = self.expr_prov(value);
                     for loan in &mut self.loans[loans_start..] {
                         if loan.region == LoanRegion::Scope {
                             loan.holder = Some(holder.clone());
                         }
+                    }
+                    if let Some(var) = self
+                        .scopes
+                        .iter_mut()
+                        .rev()
+                        .find_map(|scope| scope.get_mut(&holder))
+                    {
+                        var.prov = prov;
                     }
                 }
                 Ok(Flow::FallsThrough)
@@ -4370,6 +4492,7 @@ impl Checker {
                 let mut bindings = Vec::new();
                 let mut seen = BTreeMap::new();
                 self.check_pattern(pattern, scrutinee_ty, &mut bindings, &mut seen)?;
+                let scrutinee_prov = self.expr_prov(scrutinee);
                 self.push_scope();
                 {
                     let scope = self.scopes.last_mut().expect("a scope is open");
@@ -4382,6 +4505,11 @@ impl Checker {
                                 ty: *ty,
                                 mutable: false,
                                 id,
+                                prov: if ty.is_borrow() {
+                                    scrutinee_prov
+                                } else {
+                                    Prov::Local(id)
+                                },
                             },
                         );
                     }
@@ -4417,6 +4545,7 @@ impl Checker {
                 let mut bindings = Vec::new();
                 let mut seen = BTreeMap::new();
                 self.check_pattern(pattern, scrutinee_ty, &mut bindings, &mut seen)?;
+                let scrutinee_prov = self.expr_prov(scrutinee);
                 self.push_scope();
                 {
                     let scope = self.scopes.last_mut().expect("a scope is open");
@@ -4429,6 +4558,11 @@ impl Checker {
                                 ty: *ty,
                                 mutable: false,
                                 id,
+                                prov: if ty.is_borrow() {
+                                    scrutinee_prov
+                                } else {
+                                    Prov::Local(id)
+                                },
                             },
                         );
                     }
@@ -4489,6 +4623,7 @@ impl Checker {
                             ty: loop_ty,
                             mutable: false,
                             id,
+                            prov: Prov::Local(id),
                         },
                     );
                 }
@@ -4529,7 +4664,27 @@ impl Checker {
                 match value {
                     Some(expr) => {
                         let current_ret = self.current_ret;
-                        self.check_expr(expr, Some(current_ret))?;
+                        let value_ty = self.check_expr(expr, Some(current_ret))?;
+                        // A returned reference must provably derive from a
+                        // borrow-typed parameter or a static item; references
+                        // to locals or temporaries cannot escape the frame.
+                        if matches!(current_ret, Ty::Ref { .. }) && value_ty != Ty::Never {
+                            match self.expr_prov(expr) {
+                                Prov::Param(_) | Prov::Static => {}
+                                Prov::Local(_) => {
+                                    return Err(Diagnostic::new(
+                                        "cannot return a reference to a local variable",
+                                        expr.span,
+                                    ));
+                                }
+                                Prov::Temp => {
+                                    return Err(Diagnostic::new(
+                                        "cannot return a reference to a temporary value",
+                                        expr.span,
+                                    ));
+                                }
+                            }
+                        }
                     }
                     None => {
                         if self.current_ret != Ty::Unit {
@@ -5229,9 +5384,9 @@ impl Checker {
         let ret = match &template.ret {
             Some(ty) => {
                 let resolved = self.env.resolve(&template.module, ty, &substitutions)?;
-                if resolved.is_borrow() {
+                if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
                     return Err(Diagnostic::new(
-                        "reference, slice, and trait-object types cannot be returned from functions in rustz 0.1",
+                        "slice and trait-object types cannot be returned from functions in rustz 0.1",
                         ty.span,
                     ));
                 }
@@ -5239,7 +5394,12 @@ impl Checker {
             }
             None => Ty::Unit,
         };
-        let signature = FnSig { params, ret };
+        let ret_params = ret_param_mask(&params, ret);
+        let signature = FnSig {
+            params,
+            ret,
+            ret_params,
+        };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
                 format!(
@@ -6924,6 +7084,7 @@ impl Checker {
                             ty: *ty,
                             mutable: false,
                             id,
+                            prov: Prov::Local(id),
                         },
                     );
                 }
@@ -8492,8 +8653,11 @@ enum Payload { Data([i64; 2]), Empty }",
         assert!(
             error("fn f() -> &i64 { let x = 1; return &x; } fn main() {}")
                 .message
-                .contains("cannot be returned")
+                .contains("cannot return a reference to a local variable")
         );
+        assert!(error("fn f() -> &i64 { return &1; } fn main() {}")
+            .message
+            .contains("cannot return a reference to a temporary value"));
         assert!(error("struct S { r: &i64 } fn main() {}")
             .message
             .contains("cannot hold a reference"));
@@ -9127,10 +9291,16 @@ fn main() -> i64 {
                 .message
                 .contains("cannot infer type parameter `T`")
         );
+        // A generic identity instantiated at a reference type returns a
+        // parameter-derived reference, which provenance tracking allows.
+        analyze_source(
+            "fn identity<T>(value: T) -> T { return value; } fn main() { let x = 1; let r = identity(&x); let v = *r; }",
+        )
+        .expect("identity over a reference checks");
         assert!(
-            error("fn identity<T>(value: T) -> T { return value; } fn main() { let x = 1; let r = identity(&x); }")
+            error("fn identity<T>(value: T) -> T { return value; } fn main() { let mut x = 1; let r = identity(&x); x = 2; let v = *r; }")
                 .message
-                .contains("cannot be returned")
+                .contains("cannot assign to `x`")
         );
         assert!(error(
             "fn identity<T>(value: T) -> T { return value; } fn main() { let f = identity; }"
@@ -9757,5 +9927,52 @@ fn main() -> i64 {
     fn loans_expire_with_their_scope() {
         analyze_source("fn main() { let mut x = 1; if true { let r = &mut x; *r = 1; } x = 2; }")
             .expect("a borrow cannot outlive its binding's scope");
+    }
+
+    #[test]
+    fn checks_returned_references() {
+        analyze_source(
+            "fn id(r: &i64) -> &i64 { return r; } fn main() { let x = 1; let r = id(&x); let v = *r; }",
+        )
+        .expect("parameter-derived reference return checks");
+        analyze_source(
+            "fn idm(r: &mut i64) -> &mut i64 { return r; } fn main() { let mut x = 1; let r = idm(&mut x); *r = 5; }",
+        )
+        .expect("mutable parameter-derived reference return checks");
+        analyze_source(
+            "fn wrap(r: &i64) -> &i64 { return id(r); } fn id(r: &i64) -> &i64 { return r; } fn main() { let x = 1; let r = wrap(&x); let v = *r; }",
+        )
+        .expect("call-propagated provenance checks");
+        analyze_source(
+            "struct S { x: i64 } fn get(s: &S) -> &i64 { return &s.x; } fn main() { let s = S { x: 1 }; let r = get(&s); let v = *r; }",
+        )
+        .expect("field borrow through a parameter checks");
+        analyze_source(
+            "static X: i64 = 5; fn get() -> &i64 { return &X; } fn main() { let r = get(); let v = *r; }",
+        )
+        .expect("static-derived reference return checks");
+        analyze_source(
+            "struct P { x: i64 } impl P { fn get(&self) -> &i64 { return &self.x; } } fn main() { let p = P { x: 1 }; let r = p.get(); let v = *r; }",
+        )
+        .expect("method reference return checks");
+        assert!(error("fn f(x: i64) -> &i64 { return &x; } fn main() {}")
+            .message
+            .contains("cannot return a reference to a local variable"));
+        assert!(error("fn f() -> &i64 { return &1; } fn main() {}")
+            .message
+            .contains("cannot return a reference to a temporary value"));
+        // Two candidate parameter provenances disagree, so the call result
+        // is unprovable and cannot be returned from an enclosing function.
+        assert!(
+            error("fn pick(a: &i64, b: &i64) -> &i64 { return a; } fn wrap(a: &i64, b: &i64) -> &i64 { return pick(a, b); } fn main() {}")
+                .message
+                .contains("cannot return a reference")
+        );
+        // Slice and trait-object returns remain rejected.
+        assert!(
+            error("fn f(s: &[i64]) -> &[i64] { return s; } fn main() {}")
+                .message
+                .contains("cannot be returned")
+        );
     }
 }

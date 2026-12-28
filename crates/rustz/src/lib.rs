@@ -729,6 +729,35 @@ fn main() -> i64 {
     }
 
     #[test]
+    fn compiles_returned_references_end_to_end() {
+        let image = compile_ok(
+            "\
+fn pick(flag: bool, a: &i64, b: &i64) -> &i64 {
+    if flag {
+        return a;
+    }
+    return b;
+}
+
+fn bump(value: &mut i64) -> &mut i64 {
+    *value = *value + 1;
+    return value;
+}
+
+fn main() -> i64 {
+    let mut x = 1;
+    let mut y = 2;
+    let chosen = pick(true, &x, &y);
+    let c = *chosen;
+    let r = bump(&mut x);
+    *r = *r + c;
+    return x + y;
+}",
+        );
+        assert_eq!(&image[0..4], b"\x7fELF");
+    }
+
+    #[test]
     fn compiles_while_let_for_loops_and_integer_formatting() {
         let image = compile_ok(
             "\
