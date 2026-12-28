@@ -1,0 +1,9 @@
+fix the limits and continue
+
+---
+
+continue
+
+---
+
+no continue fixing limitations. add this to agents.md: never leave unfinished work or limitations unless it is planned to be fixed later on
