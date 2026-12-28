@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 #[cfg(not(target_arch = "x86_64"))]
 compile_error!("rustix-user currently supports x86_64 only");
 
-pub const ABI_VERSION: u64 = 0x0001_000b;
+pub const ABI_VERSION: u64 = 0x0001_000c;
 pub const SYS_ABI_VERSION: u64 = 0;
 pub const SYS_EXIT: u64 = 1;
 pub const SYS_WRITE: u64 = 2;
@@ -67,6 +67,11 @@ pub const SYS_GET_PROCESS_GROUP: u64 = 47;
 pub const SYS_SPAWN_PATH_ARGV_REMAP: u64 = 48;
 pub const SYS_TERMINAL_CTRL_C_PENDING: u64 = 49;
 pub const SYS_SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED: u64 = 50;
+// ABI v1.12 disk-management additions (`diskutil` backing calls).
+pub const SYS_DISK_LIST: u64 = 51;
+pub const SYS_DISK_INFO: u64 = 52;
+pub const SYS_DISK_MOUNT: u64 = 53;
+pub const SYS_DISK_FORMAT: u64 = 54;
 /// Maximum `(source fd, target fd)` remap pairs accepted by
 /// [`spawn_path_argv_remap`]; mirrors the kernel bound.
 pub const MAX_FD_REMAPS: usize = 8;
@@ -153,6 +158,41 @@ pub const MAX_WRITE_BYTES: usize = 4096;
 /// Largest buffer a single v1 `SYS_READ` accepts; larger requests fail with
 /// [`SyscallError::TooBig`] before any byte is read.
 pub const MAX_READ_BYTES: usize = 4096;
+/// Bytes per `disk_list`/`disk_info` fixed record (ABI v1.12 wire layout;
+/// see `docs/architecture/syscall-abi.md`).
+pub const DISK_INFO_BYTES: usize = 304;
+/// Maximum disks reported by `disk_list` (managed + unmanaged slots).
+pub const MAX_DISKS: usize = 8;
+/// Maximum `disk_list` buffer capacity in bytes.
+pub const MAX_DISK_LIST_BYTES: usize = MAX_DISKS * DISK_INFO_BYTES;
+/// Bytes available for the mountpoint inside one disk record.
+pub const DISK_MOUNTPOINT_CAPACITY: usize = DISK_INFO_BYTES - 40;
+/// Explicit confirmation value required by [`disk_format`] (ASCII
+/// `RDSKFMAT` little-endian). The kernel rejects any other value before
+/// touching a device.
+pub const DISK_FORMAT_CONFIRM: u64 = u64::from_le_bytes(*b"RDSKFMAT");
+/// `disk_info` flag bit: the device accepts writes.
+pub const DISK_FLAG_WRITABLE: u32 = 1 << 0;
+/// `disk_info` flag bit: the device supports flush.
+pub const DISK_FLAG_FLUSH: u32 = 1 << 1;
+/// `disk_info` flag bit: this volume is the boot root mounted at `/`.
+pub const DISK_FLAG_BOOT_ROOT: u32 = 1 << 2;
+/// `disk_info` filesystem kind: no filesystem detected.
+pub const DISK_FS_NONE: u32 = 0;
+/// `disk_info` filesystem kind: RWFS checkpoint volume.
+pub const DISK_FS_RWFS: u32 = 1;
+/// `disk_info` filesystem kind: non-blank device with unrecognized data.
+pub const DISK_FS_FOREIGN: u32 = 2;
+/// `disk_info` state: device present, no filesystem (format-eligible).
+pub const DISK_STATE_UNFORMATTED: u32 = 0;
+/// `disk_info` state: RWFS volume present, not mounted.
+pub const DISK_STATE_FORMATTED_UNMOUNTED: u32 = 1;
+/// `disk_info` state: RWFS volume mounted at a directory.
+pub const DISK_STATE_MOUNTED: u32 = 2;
+/// `disk_info` state: detected but unusable.
+pub const DISK_STATE_UNSUPPORTED: u32 = 3;
+/// `disk_info` state: excess device beyond the managed capacity.
+pub const DISK_STATE_UNMANAGED: u32 = 4;
 
 pub const STDOUT: u64 = 1;
 pub const STDERR: u64 = 2;
@@ -179,6 +219,10 @@ pub enum SyscallError {
     AlreadyExists,
     WouldBlock,
     BrokenPipe,
+    /// Disk is already mounted elsewhere / format target is mounted.
+    DeviceBusy,
+    /// Mount target carries no RWFS filesystem.
+    NotFormatted,
     ResultOutOfRange,
     Unknown(i64),
     /// Local-only sentinel: a never-returning syscall (exec/sudo_exec)
@@ -1784,6 +1828,178 @@ fn list_directory_from_with(
     usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
 }
 
+/// Decoded `disk_info` record (ABI v1.12, 304-byte wire format). Mountpoint
+/// bytes are stored without a NUL terminator; use [`DiskInfo::mountpoint`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiskInfo {
+    pub index: u32,
+    pub segment_group: u16,
+    pub bus: u8,
+    pub device: u8,
+    pub function: u8,
+    pub capacity_sectors: u64,
+    pub sector_size: u32,
+    pub flags: u32,
+    pub fs_kind: u32,
+    pub state: u32,
+    mountpoint_len: u8,
+    mountpoint: [u8; DISK_MOUNTPOINT_CAPACITY],
+}
+
+impl Default for DiskInfo {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            segment_group: 0,
+            bus: 0,
+            device: 0,
+            function: 0,
+            capacity_sectors: 0,
+            sector_size: 0,
+            flags: 0,
+            fs_kind: 0,
+            state: 0,
+            mountpoint_len: 0,
+            mountpoint: [0; DISK_MOUNTPOINT_CAPACITY],
+        }
+    }
+}
+
+impl DiskInfo {
+    /// Decode one fixed-size record produced by `disk_info`/`disk_list`.
+    /// Reserved bytes must be zero, matching the kernel encoder.
+    pub fn decode(record: &[u8]) -> Result<Self, SyscallError> {
+        if record.len() < DISK_INFO_BYTES {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let record = &record[..DISK_INFO_BYTES];
+        if record[9..12].iter().any(|byte| *byte != 0) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mountpoint_len = u32::from_le_bytes(record[36..40].try_into().unwrap());
+        if mountpoint_len as usize > DISK_MOUNTPOINT_CAPACITY {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mountpoint_len = mountpoint_len as usize;
+        let mount_end = 40 + mountpoint_len;
+        if record[mount_end..].iter().any(|byte| *byte != 0) {
+            return Err(SyscallError::InvalidArgument);
+        }
+        let mut mountpoint = [0u8; DISK_MOUNTPOINT_CAPACITY];
+        mountpoint[..mountpoint_len].copy_from_slice(&record[40..mount_end]);
+        Ok(Self {
+            index: u32::from_le_bytes(record[0..4].try_into().unwrap()),
+            segment_group: u16::from_le_bytes(record[4..6].try_into().unwrap()),
+            bus: record[6],
+            device: record[7],
+            function: record[8],
+            capacity_sectors: u64::from_le_bytes(record[12..20].try_into().unwrap()),
+            sector_size: u32::from_le_bytes(record[20..24].try_into().unwrap()),
+            flags: u32::from_le_bytes(record[24..28].try_into().unwrap()),
+            fs_kind: u32::from_le_bytes(record[28..32].try_into().unwrap()),
+            state: u32::from_le_bytes(record[32..36].try_into().unwrap()),
+            mountpoint_len: mountpoint_len as u8,
+            mountpoint,
+        })
+    }
+
+    /// Mountpoint path bytes when the disk is mounted, else `None`.
+    pub fn mountpoint(&self) -> Option<&[u8]> {
+        if self.mountpoint_len == 0 {
+            None
+        } else {
+            Some(&self.mountpoint[..self.mountpoint_len as usize])
+        }
+    }
+
+    pub fn writable(&self) -> bool {
+        self.flags & DISK_FLAG_WRITABLE != 0
+    }
+
+    pub fn flush(&self) -> bool {
+        self.flags & DISK_FLAG_FLUSH != 0
+    }
+
+    pub fn boot_root(&self) -> bool {
+        self.flags & DISK_FLAG_BOOT_ROOT != 0
+    }
+}
+
+/// List disks into `buffer` (syscall 51, ABI 1.12). `buffer` must hold a
+/// nonzero multiple of [`DISK_INFO_BYTES`] up to [`MAX_DISK_LIST_BYTES`];
+/// returns the number of complete records written. Open to all users.
+pub fn disk_list(buffer: &mut [u8]) -> Result<usize, SyscallError> {
+    disk_list_with(buffer.as_mut_ptr() as u64, buffer.len(), syscall)
+}
+
+fn disk_list_with(
+    buffer_address: u64,
+    capacity: usize,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<usize, SyscallError> {
+    if capacity == 0 || capacity > MAX_DISK_LIST_BYTES || !capacity.is_multiple_of(DISK_INFO_BYTES)
+    {
+        return Err(SyscallError::InvalidArgument);
+    }
+    let result = decode_result(invoke(
+        SYS_DISK_LIST,
+        [buffer_address, capacity as u64, 0, 0, 0, 0],
+    ))?;
+    usize::try_from(result).map_err(|_| SyscallError::ResultOutOfRange)
+}
+
+/// Describe disk `index` (syscall 52, ABI 1.12) into `record`, returning
+/// the decoded [`DiskInfo`]. Open to all users.
+pub fn disk_info(index: u32, record: &mut [u8; DISK_INFO_BYTES]) -> Result<DiskInfo, SyscallError> {
+    disk_info_with(index, record.as_mut_ptr() as u64, syscall)?;
+    DiskInfo::decode(record)
+}
+
+fn disk_info_with(
+    index: u32,
+    result_address: u64,
+    invoke: impl FnOnce(u64, [u64; 6]) -> i64,
+) -> Result<(), SyscallError> {
+    match decode_result(invoke(
+        SYS_DISK_INFO,
+        [index as u64, result_address, 0, 0, 0, 0],
+    ))? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+/// Mount the formatted-but-unmounted disk `index` at `mountpoint` (syscall
+/// 53, ABI 1.12). Root-only kernel-side; `mountpoint` must be an absolute
+/// NUL-terminated path naming an existing directory.
+pub fn disk_mount(index: u32, mountpoint: &core::ffi::CStr) -> Result<(), SyscallError> {
+    let path_len = mountpoint.to_bytes().len();
+    if path_len == 0 || path_len > MAX_PATH_BYTES {
+        return Err(SyscallError::InvalidArgument);
+    }
+    match decode_result(syscall(
+        SYS_DISK_MOUNT,
+        [index as u64, mountpoint.as_ptr() as u64, 0, 0, 0, 0],
+    ))? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
+/// Destructively format disk `index` as RWFS (syscall 54, ABI 1.12).
+/// Root-only kernel-side; mounted and already-formatted disks are rejected
+/// before any device write. There is no unmount: a mounted disk cannot be
+/// reformatted until reboot.
+pub fn disk_format(index: u32) -> Result<(), SyscallError> {
+    match decode_result(syscall(
+        SYS_DISK_FORMAT,
+        [index as u64, DISK_FORMAT_CONFIRM, 0, 0, 0, 0],
+    ))? {
+        0 => Ok(()),
+        _ => Err(SyscallError::ResultOutOfRange),
+    }
+}
+
 /// Exit the current process. The kernel ABI does not return from a successful exit.
 pub fn exit(status: i32) -> ! {
     let _ = syscall(SYS_EXIT, [status as u32 as u64, 0, 0, 0, 0, 0]);
@@ -2015,6 +2231,8 @@ fn decode_result(result: i64) -> Result<u64, SyscallError> {
         Some(18) => Err(SyscallError::AlreadyExists),
         Some(19) => Err(SyscallError::WouldBlock),
         Some(20) => Err(SyscallError::BrokenPipe),
+        Some(21) => Err(SyscallError::DeviceBusy),
+        Some(22) => Err(SyscallError::NotFormatted),
         _ => Err(SyscallError::Unknown(result)),
     }
 }
@@ -2521,7 +2739,7 @@ mod tests {
 
     #[test]
     fn process_group_and_remap_wrappers_encode() {
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
         assert_eq!(
             kill_process_group_with(9, Signal::Interrupt, |number, arguments| {
                 assert_eq!(number, SYS_KILL);
@@ -2942,5 +3160,103 @@ mod tests {
             FileMetadataFull::from_wire(&wire),
             Err(SyscallError::ResultOutOfRange)
         );
+    }
+
+    #[test]
+    fn v112_disk_wrappers_encode_arguments_and_decode_records() {
+        use super::{
+            disk_info_with, disk_list_with, DiskInfo, DISK_FS_RWFS, DISK_INFO_BYTES,
+            DISK_STATE_FORMATTED_UNMOUNTED, DISK_STATE_MOUNTED, MAX_DISK_LIST_BYTES, SYS_DISK_INFO,
+            SYS_DISK_LIST,
+        };
+        assert_eq!(
+            disk_list_with(0x4000, DISK_INFO_BYTES, |number, args| {
+                assert_eq!(number, SYS_DISK_LIST);
+                assert_eq!(args, [0x4000, DISK_INFO_BYTES as u64, 0, 0, 0, 0]);
+                1
+            }),
+            Ok(1)
+        );
+        for capacity in [
+            0,
+            1,
+            DISK_INFO_BYTES - 1,
+            MAX_DISK_LIST_BYTES + DISK_INFO_BYTES,
+        ] {
+            assert_eq!(
+                disk_list_with(0x4000, capacity, |_, _| 0),
+                Err(SyscallError::InvalidArgument),
+                "capacity {capacity} must be rejected"
+            );
+        }
+        assert_eq!(
+            disk_info_with(2, 0x5000, |number, args| {
+                assert_eq!(number, SYS_DISK_INFO);
+                assert_eq!(args, [2, 0x5000, 0, 0, 0, 0]);
+                0
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            disk_info_with(2, 0x5000, |_, _| -21),
+            Err(SyscallError::DeviceBusy)
+        );
+
+        // Encode a mounted RWFS record by hand and decode it.
+        let mut record = [0u8; DISK_INFO_BYTES];
+        record[0..4].copy_from_slice(&1u32.to_le_bytes());
+        record[4..6].copy_from_slice(&0u16.to_le_bytes());
+        record[6] = 0;
+        record[7] = 4;
+        record[8] = 1;
+        record[12..20].copy_from_slice(&2048u64.to_le_bytes());
+        record[20..24].copy_from_slice(&512u32.to_le_bytes());
+        record[24..28].copy_from_slice(&3u32.to_le_bytes()); // writable | flush
+        record[28..32].copy_from_slice(&DISK_FS_RWFS.to_le_bytes());
+        record[32..36].copy_from_slice(&DISK_STATE_MOUNTED.to_le_bytes());
+        let mountpoint = b"/mnt/data";
+        record[36..40].copy_from_slice(&(mountpoint.len() as u32).to_le_bytes());
+        record[40..40 + mountpoint.len()].copy_from_slice(mountpoint);
+        let info = DiskInfo::decode(&record).unwrap();
+        assert_eq!(info.index, 1);
+        assert_eq!(info.bus, 0);
+        assert_eq!(info.device, 4);
+        assert_eq!(info.function, 1);
+        assert_eq!(info.capacity_sectors, 2048);
+        assert_eq!(info.sector_size, 512);
+        assert!(info.writable());
+        assert!(info.flush());
+        assert!(!info.boot_root());
+        assert_eq!(info.fs_kind, DISK_FS_RWFS);
+        assert_eq!(info.state, DISK_STATE_MOUNTED);
+        assert_eq!(info.mountpoint(), Some(&mountpoint[..]));
+
+        // Reserved and trailing bytes must be zero.
+        record[9] = 1;
+        assert_eq!(
+            DiskInfo::decode(&record),
+            Err(SyscallError::InvalidArgument)
+        );
+        record[9] = 0;
+        record[DISK_INFO_BYTES - 1] = 1;
+        assert_eq!(
+            DiskInfo::decode(&record),
+            Err(SyscallError::InvalidArgument)
+        );
+        // Mountpoint length beyond capacity is rejected.
+        let mut bad = [0u8; DISK_INFO_BYTES];
+        bad[36..40].copy_from_slice(&300u32.to_le_bytes());
+        assert_eq!(DiskInfo::decode(&bad), Err(SyscallError::InvalidArgument));
+        // Short buffers are rejected.
+        assert_eq!(
+            DiskInfo::decode(&record[..DISK_INFO_BYTES - 1]),
+            Err(SyscallError::InvalidArgument)
+        );
+        // An unmounted formatted volume reports no mountpoint.
+        let mut plain = [0u8; DISK_INFO_BYTES];
+        plain[32..36].copy_from_slice(&DISK_STATE_FORMATTED_UNMOUNTED.to_le_bytes());
+        let info = DiskInfo::decode(&plain).unwrap();
+        assert_eq!(info.mountpoint(), None);
+        assert_eq!(info.state, DISK_STATE_FORMATTED_UNMOUNTED);
     }
 }
