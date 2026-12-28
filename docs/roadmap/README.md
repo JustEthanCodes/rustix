@@ -705,7 +705,7 @@ milestones below sequence that work but do not claim it is small.
   references/slices, borrow/move checking for locals and aggregates,
   lifetime parameters on functions/structs/enums/traits, and `'static`.
   Prerequisite for compiling real-world Rust; largest single language gap.
-  First increments landed 2026-12-27/28 (349 host tests plus
+  First increments landed 2026-12-27/28 (351 host tests plus
   `just rustz-smoke`): lexical borrow checking with statement-region
   temporary loans promoted to last-use-expiring scope loans on place roots;
   provenance-based reference returns; lifetime parameters — `'a` syntax,
@@ -717,10 +717,14 @@ milestones below sequence that work but do not claim it is small.
   trait-object returns, `&T`→`&dyn`/`&array`→`&[T]` coercion at every
   expected-type position, meet-based region binding (`Temp < Local <
   Named < Static`), and move checking for `&mut`/`&mut [T]`/`&mut dyn`
-  bindings with implicit reborrow at `&mut` call arguments. Remaining:
-  lifetime parameters on structs/enums/traits/impls with aggregate
-  reference storage, full variance/subtyping (distinct named regions never
-  unify), higher-ranked lifetimes, and nested-region reasoning.
+  bindings with implicit reborrow at `&mut` call arguments; and shared
+  `'static` borrows in struct fields and enum payloads with loan promotion
+  through aggregate initializers and move-aware loan re-holding (mutable or
+  non-`'static` aggregate borrows stay rejected until place-level move
+  tracking exists). Remaining: lifetime parameters on
+  structs/enums/traits/impls with aggregate reference storage, mutable
+  borrows in aggregates, full variance/subtyping (distinct named regions
+  never unify), higher-ranked lifetimes, and nested-region reasoning.
 - [ ] **RC-2 — heap allocation and owned types.** `Box<T>`, `Vec<T>`,
   `String`, and buffer formatting (`format!`-style) over a Rustix allocator
   shim; required before rustz can compile `alloc`-dependent code including

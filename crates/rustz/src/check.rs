@@ -1329,6 +1329,46 @@ fn same_borrow_shape(actual: Ty, expected: Ty) -> Option<(Region, Region, bool)>
     }
 }
 
+/// The borrow-kind noun used in aggregate-field diagnostics, or `None` when
+/// `ty` is not a borrow type.
+fn borrow_kind_name(ty: Ty) -> Option<&'static str> {
+    match ty {
+        Ty::Ref { .. } => Some("reference"),
+        Ty::Slice { .. } => Some("slice"),
+        Ty::Dyn { .. } => Some("trait object"),
+        _ => None,
+    }
+}
+
+/// Validates a borrow-typed aggregate field or payload: only shared
+/// (`!mutable`) `'static` borrows may be stored until aggregates support
+/// lifetime parameters and place-level move tracking. Returns the
+/// diagnostic to emit, or `None` when the field type is storable.
+fn aggregate_borrow_field_error(ty: Ty) -> Option<String> {
+    let (mutable, region) = match ty {
+        Ty::Ref {
+            mutable, region, ..
+        }
+        | Ty::Slice {
+            mutable, region, ..
+        }
+        | Ty::Dyn {
+            mutable, region, ..
+        } => (mutable, region),
+        _ => return None,
+    };
+    let kind = borrow_kind_name(ty)?;
+    if region != Region::Static {
+        Some(format!(
+            "cannot hold a {kind} without a `'static` region in rustz 0.1"
+        ))
+    } else if mutable {
+        Some(format!("cannot hold a mutable {kind} in rustz 0.1"))
+    } else {
+        None
+    }
+}
+
 /// Whether `ty` is a mutable borrow (`&mut T`, `&mut [T]`, `&mut dyn Trait`).
 /// Mutable borrows are the only non-`Copy` types in rustz's subset: shared
 /// references, integers, booleans, `str`, structs, enums, and arrays are all
@@ -2081,6 +2121,19 @@ impl TypeEnv {
         if self.structs[index].layout.is_some() {
             return Ok(());
         }
+        // Aggregate fields cannot declare lifetimes yet, so field types are
+        // resolved without the caller's signature lifetimes: `'a` in a field
+        // is undeclared rather than silently bound to an unrelated lifetime.
+        let saved_lifetimes = core::mem::take(&mut self.current_lifetimes);
+        let result = self.ensure_struct_inner(index, span);
+        self.current_lifetimes = saved_lifetimes;
+        result
+    }
+
+    fn ensure_struct_inner(&mut self, index: usize, span: Span) -> Result<(), Diagnostic> {
+        if self.structs[index].layout.is_some() {
+            return Ok(());
+        }
         let concrete_name = self.structs[index].concrete_name.clone();
         if self
             .instantiating
@@ -2117,30 +2170,12 @@ impl TypeEnv {
                     field.ty.span,
                 ));
             }
-            if matches!(field_ty, Ty::Ref { .. }) {
+            // Borrow-typed fields are allowed only as shared `'static`
+            // borrows; lifetime parameters and mutable borrows in aggregates
+            // are not yet supported.
+            if let Some(reason) = aggregate_borrow_field_error(field_ty) {
                 return Err(Diagnostic::new(
-                    format!(
-                        "struct field `{}` cannot hold a reference in rustz 0.1",
-                        field.name
-                    ),
-                    field.ty.span,
-                ));
-            }
-            if matches!(field_ty, Ty::Slice { .. }) {
-                return Err(Diagnostic::new(
-                    format!(
-                        "struct field `{}` cannot hold a slice in rustz 0.1",
-                        field.name
-                    ),
-                    field.ty.span,
-                ));
-            }
-            if matches!(field_ty, Ty::Dyn { .. }) {
-                return Err(Diagnostic::new(
-                    format!(
-                        "struct field `{}` cannot hold a trait object in rustz 0.1",
-                        field.name
-                    ),
+                    format!("struct field `{}` {reason}", field.name),
                     field.ty.span,
                 ));
             }
@@ -2175,6 +2210,18 @@ impl TypeEnv {
 
     /// Computes an enum layout if it has not been computed yet.
     fn ensure_enum(&mut self, index: usize, span: Span) -> Result<(), Diagnostic> {
+        if self.enums[index].layout.is_some() {
+            return Ok(());
+        }
+        // See `ensure_struct`: enum payloads resolve without the caller's
+        // signature lifetimes.
+        let saved_lifetimes = core::mem::take(&mut self.current_lifetimes);
+        let result = self.ensure_enum_inner(index, span);
+        self.current_lifetimes = saved_lifetimes;
+        result
+    }
+
+    fn ensure_enum_inner(&mut self, index: usize, span: Span) -> Result<(), Diagnostic> {
         if self.enums[index].layout.is_some() {
             return Ok(());
         }
@@ -2218,30 +2265,12 @@ impl TypeEnv {
                         field_ty_expr.span,
                     ));
                 }
-                if matches!(field_ty, Ty::Ref { .. }) {
+                // Borrow-typed payloads are allowed only as shared `'static`
+                // borrows; lifetime parameters and mutable borrows in
+                // aggregates are not yet supported.
+                if let Some(reason) = aggregate_borrow_field_error(field_ty) {
                     return Err(Diagnostic::new(
-                        format!(
-                            "payload of `{concrete_name}::{}` cannot hold a reference in rustz 0.1",
-                            variant.name
-                        ),
-                        field_ty_expr.span,
-                    ));
-                }
-                if matches!(field_ty, Ty::Slice { .. }) {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "payload of `{concrete_name}::{}` cannot hold a slice in rustz 0.1",
-                            variant.name
-                        ),
-                        field_ty_expr.span,
-                    ));
-                }
-                if matches!(field_ty, Ty::Dyn { .. }) {
-                    return Err(Diagnostic::new(
-                        format!(
-                            "payload of `{concrete_name}::{}` cannot hold a trait object in rustz 0.1",
-                            variant.name
-                        ),
+                        format!("payload of `{concrete_name}::{}` {reason}", variant.name),
                         field_ty_expr.span,
                     ));
                 }
@@ -2514,7 +2543,7 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         next_var_id: 0,
         last_uses: BTreeMap::new(),
         stmt_seq: 0,
-        moved_vars: BTreeSet::new(),
+        moved_vars: BTreeMap::new(),
         place_depth: 0,
     };
 
@@ -2850,9 +2879,10 @@ struct Checker {
     stmt_seq: u64,
     /// Bindings whose non-`Copy` value (`&mut` references, mutable slices,
     /// and `&mut dyn` trait objects) has been moved out for the current
-    /// function. Reads in place context still report moved bindings but do
+    /// function, keyed by binding id with the binding name kept for loan
+    /// re-holding. Reads in place context still report moved bindings but do
     /// not move them again.
-    moved_vars: BTreeSet<u32>,
+    moved_vars: BTreeMap<u32, String>,
     /// Nesting depth of place-expression context: dereference operands,
     /// field/index bases, reference operands, and `.len()` receivers are
     /// places, so reading a mutable reference there borrows or reborrows it
@@ -3164,6 +3194,71 @@ impl Checker {
             if loan.region == LoanRegion::Statement {
                 loan.region = LoanRegion::Scope;
                 loan.depth = depth;
+            }
+        }
+    }
+
+    /// Whether values of `ty` may contain borrows — `ty` itself is a
+    /// reference/slice/trait object, or an aggregate (struct, enum, or array)
+    /// whose fields or elements may. Drives loan promotion for `let` and
+    /// assignments so borrows stored inside aggregates keep their pointees
+    /// borrowed for as long as the aggregate value is live.
+    fn ty_may_contain_borrow(&self, ty: Ty) -> bool {
+        self.ty_may_contain_borrow_at(ty, 0)
+    }
+
+    fn ty_may_contain_borrow_at(&self, ty: Ty, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty {
+            Ty::Ref { .. } | Ty::Slice { .. } | Ty::Dyn { .. } => true,
+            Ty::Struct { index, .. } => self
+                .env
+                .struct_layout(index)
+                .fields
+                .iter()
+                .any(|field| self.ty_may_contain_borrow_at(field.ty, depth + 1)),
+            Ty::Enum { index, .. } => self.env.enum_layout(index).variants.iter().any(|variant| {
+                variant
+                    .fields
+                    .iter()
+                    .any(|field| self.ty_may_contain_borrow_at(*field, depth + 1))
+            }),
+            Ty::Array { element, .. } => {
+                self.ty_may_contain_borrow_at(self.env.type_table[element as usize], depth + 1)
+            }
+            _ => false,
+        }
+    }
+
+    /// Transfers loans held by bindings that were moved while checking the
+    /// current initializer/assigned value to `new_holder`. When a mutable
+    /// reference moves into an aggregate or another binding, the pointee
+    /// must stay borrowed under the destination's lifetime, not the moved
+    /// binding's last use.
+    fn reholder_moved_loans(
+        &mut self,
+        moved_before: &BTreeMap<u32, String>,
+        new_holder: Option<&str>,
+    ) {
+        let moved: Vec<String> = self
+            .moved_vars
+            .iter()
+            .filter(|(id, _)| !moved_before.contains_key(*id))
+            .map(|(_, name)| name.clone())
+            .collect();
+        if moved.is_empty() {
+            return;
+        }
+        for loan in &mut self.loans {
+            if loan.region == LoanRegion::Scope
+                && loan
+                    .holder
+                    .as_deref()
+                    .is_some_and(|holder| moved.iter().any(|name| name == holder))
+            {
+                loan.holder = new_holder.map(String::from);
             }
         }
     }
@@ -5046,12 +5141,14 @@ impl Checker {
                     None => None,
                 };
                 let loans_start = self.loans.len();
+                let moved_before = self.moved_vars.clone();
                 let init_result = self.check_expr(init, declared);
                 let init_ty = init_result?;
-                // A borrow-typed initializer may store its loans in the new
+                // A value that may contain borrows — a borrow itself or an
+                // aggregate storing one — may store its loans in the new
                 // binding: promote the surviving statement loans to
                 // scope-region loans held by `name`.
-                if init_ty.is_borrow() {
+                if self.ty_may_contain_borrow(init_ty) {
                     self.promote_loans(loans_start, self.scopes.len());
                 }
                 let mut resolved = declared.unwrap_or(init_ty);
@@ -5092,8 +5189,9 @@ impl Checker {
                     }
                 }
                 // `let r2 = r1` copies the reference value, so every loan held
-                // by `r1` gains `r2` as an additional holder.
-                if resolved.is_borrow()
+                // by `r1` gains `r2` as an additional holder. Aggregates that
+                // may contain borrows propagate the same way.
+                if self.ty_may_contain_borrow(resolved)
                     && let ExprKind::Var(source) = &init.kind
                 {
                     let source = source.clone();
@@ -5112,34 +5210,39 @@ impl Checker {
                         .collect();
                     self.loans.extend(extra);
                 }
+                // A mutable reference moved into the initializer (for
+                // example into an aggregate field) transfers its held loans
+                // to the new binding.
+                self.reholder_moved_loans(&moved_before, Some(name.as_str()));
                 Ok(Flow::FallsThrough)
             }
             Stmt::Assign { target, value } => {
                 let target_ty = self.check_assign_target(target)?;
-                // A reference stored by assignment may outlive the statement;
-                // surviving loans from the value are promoted to scope-region
-                // loans at function depth (the target binding may live in an
-                // outer scope), held by the target name when it is a plain
-                // variable.
+                let target_holder = self.place_root(target).map(|(_, name)| name);
+                // A value that may contain borrows — a borrow itself or an
+                // aggregate storing one — may store its loans beyond the
+                // statement; surviving loans from the value are promoted to
+                // scope-region loans at function depth, held by the target's
+                // root binding when it has one.
                 let loans_start = self.loans.len();
+                let moved_before = self.moved_vars.clone();
                 let value_ty = self.check_expr(value, Some(target_ty))?;
-                if value_ty.is_borrow() {
+                if self.ty_may_contain_borrow(value_ty) {
                     self.promote_loans(loans_start, 1);
                 }
-                if value_ty.is_borrow()
-                    && let ExprKind::Var(holder) = &target.kind
+                if self.ty_may_contain_borrow(value_ty)
+                    && let Some(holder) = &target_holder
                 {
-                    let holder = holder.clone();
                     for loan in &mut self.loans[loans_start..] {
                         if loan.region == LoanRegion::Scope {
                             loan.holder = Some(holder.clone());
                         }
                     }
                 }
-                // `target = source` copies the reference value, so every loan
-                // held by `source` gains `target` as an additional holder —
-                // mirroring `let target = source`.
-                if value_ty.is_borrow()
+                // `target = source` copies the value, so every loan held by
+                // `source` gains `target` as an additional holder — mirroring
+                // `let target = source`.
+                if self.ty_may_contain_borrow(value_ty)
                     && let ExprKind::Var(source) = &value.kind
                     && let ExprKind::Var(holder) = &target.kind
                 {
@@ -5160,6 +5263,9 @@ impl Checker {
                         .collect();
                     self.loans.extend(extra);
                 }
+                // A mutable reference moved into the assigned value transfers
+                // its held loans to the target's root binding.
+                self.reholder_moved_loans(&moved_before, target_holder.as_deref());
                 Ok(Flow::FallsThrough)
             }
             Stmt::If {
@@ -6556,14 +6662,14 @@ impl Checker {
                     let root = LoanRoot::Local(var_id);
                     self.check_borrow_use(&root, name, false, span)?;
                     if is_noncopy_ty(var_ty) {
-                        if self.moved_vars.contains(&var_id) {
+                        if self.moved_vars.contains_key(&var_id) {
                             return Err(Diagnostic::new(
                                 format!("use of moved value `{name}`"),
                                 span,
                             ));
                         }
                         if self.place_depth == 0 {
-                            self.moved_vars.insert(var_id);
+                            self.moved_vars.insert(var_id, name.clone());
                         }
                     }
                     return Ok(var_ty);
@@ -10996,5 +11102,70 @@ fn main() -> i64 {
                 .message
                 .contains("use of moved value `r`")
         );
+    }
+
+    #[test]
+    fn checks_static_borrow_aggregates() {
+        // `'static` borrows may be stored in struct fields and enum payloads;
+        // field access yields the stored reference.
+        analyze_source(
+            "struct Holder { r: &'static i64, n: i64 } static X: i64 = 7; fn main() { let h = Holder { r: &X, n: 1 }; let v = *h.r + h.n; let w = h.r; }",
+        )
+        .expect("'static reference struct field checks");
+        analyze_source(
+            "enum E { V(&'static i64), N } static X: i64 = 3; fn main() { let e = E::V(&X); let v = match e { E::V(r) => *r, E::N => 0 }; }",
+        )
+        .expect("'static reference enum payload checks");
+        analyze_source(
+            "struct Outer { inner: Inner } struct Inner { r: &'static i64 } static X: i64 = 4; fn main() { let o = Outer { inner: Inner { r: &X } }; let v = *o.inner.r; }",
+        )
+        .expect("nested 'static borrow fields check");
+        // A shared `'static` borrow stored in an aggregate keeps its pointee
+        // borrowed under the aggregate binding's lifetime: writing the
+        // `static mut` while `h` is live conflicts.
+        assert!(error(
+            "struct Holder { r: &'static i64 } static mut X: i64 = 1; fn main() { let h = Holder { r: &X }; X = 5; let v = *h.r; }"
+        )
+        .message
+        .contains("because it is borrowed"));
+        // Once `h` is dead the write is allowed again.
+        analyze_source(
+            "struct Holder { r: &'static i64 } static mut X: i64 = 1; fn main() { let h = Holder { r: &X }; let v = *h.r; X = 5; }",
+        )
+        .expect("borrow expires at the aggregate's last use");
+        // Aggregates of shared `'static` borrows stay `Copy`.
+        analyze_source(
+            "struct Holder { r: &'static i64 } static X: i64 = 1; fn main() { let h = Holder { r: &X }; let h2 = h; let v = *h.r + *h2.r; }",
+        )
+        .expect("shared-'static aggregates are Copy");
+        // Mutable `'static` borrows cannot be stored: they would alias
+        // through `Copy` until place-level move tracking exists.
+        assert!(error("struct Holder { r: &'static mut i64 } fn main() {}")
+            .message
+            .contains("cannot hold a mutable reference"));
+        assert!(error("enum E { V(&'static mut [i64]) } fn main() {}")
+            .message
+            .contains("cannot hold a mutable slice"));
+        // Non-'static borrows remain rejected in aggregate storage.
+        assert!(error("struct S { r: &i64 } fn main() {}")
+            .message
+            .contains("cannot hold a reference without a `'static` region"));
+        assert!(error("enum E { A(&i64) } fn main() {}")
+            .message
+            .contains("cannot hold a reference without a `'static` region"));
+        analyze_source("struct S { r: &'static [i64] } fn main() {}")
+            .expect("'static slice field checks");
+        // A local borrow cannot be stored in a `'static` field.
+        assert!(error(
+            "struct Holder { r: &'static i64 } fn main() { let x = 1; let h = Holder { r: &x }; }"
+        )
+        .message
+        .contains("expected `&'static i64`"));
+        // Signature lifetimes do not leak into aggregate field types.
+        assert!(error(
+            "struct S { r: &'a i64 } fn f<'a>(x: &'a i64) -> i64 { let s = S { r: x }; return 0; } fn main() {}"
+        )
+        .message
+        .contains("undeclared lifetime"));
     }
 }

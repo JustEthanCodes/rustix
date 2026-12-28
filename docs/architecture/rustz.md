@@ -320,16 +320,27 @@ is rejected with a diagnostic rather than silently approximated.
   reborrow instead. `f(r)` into a `&mut` parameter is an implicit reborrow
   (`&mut *r`) that conflicts with other live borrows of the place for the
   call, matching Rust; moved bindings keep their pointee loans alive through
-  the new holder via the same loan-propagation `let r2 = r1` already used.
-  Remaining limits: no variance or subtyping beyond the meet/`'static`
-  rules (distinct named regions never unify, so `f(&'x a, &'y b)` into one
-  `'a` is rejected where Rust infers the intersection), no higher-ranked or
-  lifetime bounds on generic parameters, regions are checked at the top
-  level only (no nested `&'a &'b T` reasoning), moves out of aggregates
-  (`a[0]` of `[&mut T; N]`, `*p` behind `&&mut T`) are not tracked, and
-  reinitializing a moved `let mut` binding is allowed. References in
-  struct fields, enum payloads, arrays, and `const`/`static` items remain
-  rejected.
+  the new holder via the same loan-propagation `let r2 = r1` already used,
+  and a `&mut` moved into an aggregate field or another binding transfers
+  its held loans to the destination. Aggregates may store shared `'static`
+  borrows: `struct` fields and enum payloads accept `&'static T`,
+  `&'static [T]`, and `&'static dyn Trait` (shared only — a mutable borrow
+  stored in a `Copy` aggregate could alias until place-level move tracking
+  exists), resolved without leaking signature lifetimes into field types.
+  Loans created inside an aggregate initializer are promoted to the binding
+  like borrow-typed initializers, so a stored borrow keeps its pointee
+  borrowed until the aggregate's last use. Remaining limits: no variance or
+  subtyping beyond the meet/`'static` rules (distinct named regions never
+  unify, so `f(&'x a, &'y b)` into one `'a` is rejected where Rust infers
+  the intersection), no higher-ranked or lifetime bounds on generic
+  parameters, lifetime parameters on structs/enums/traits/impls and mutable
+  borrows in aggregates, regions are checked at the top level only (no
+  nested `&'a &'b T` reasoning), moves out of aggregates (`a[0]` of `[&mut
+  T; N]`, `*p` behind `&&mut T`, `h.field` of a borrow field) are not
+  tracked, and reinitializing a moved `let mut` binding is allowed.
+  Non-`'static` borrows in struct fields, enum payloads, arrays, and
+  `const`/`static` items remain rejected, as do borrow fields in constant
+  initializers (constant evaluation rejects `&` expressions).
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to
@@ -346,8 +357,9 @@ is rejected with a diagnostic rather than silently approximated.
   composes with field and nested indexing; `s[i] = value` requires `&mut [T]`
   (independent of the slice binding's `mut`ness). `s.len()` returns the
   runtime length as `usize`; `.len()` also works on arrays (compile-time
-  length) and `str` (byte length). Slices are locals, parameters, and
-  region-checked returns only (no struct/enum/array storage or statics).
+  length) and `str` (byte length). Slices are locals, parameters,
+  region-checked returns, and shared `'static` aggregate storage only (no
+  mutable or non-`'static` storage, no array elements or statics).
   `&mut array` requires a mutable place.
 - **Arrays** — fixed-size arrays `[T; N]` where `N` is a positive integer
   literal and the total size `N * words(T)` is at most 6 words

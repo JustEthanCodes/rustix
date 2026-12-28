@@ -758,6 +758,23 @@ fn main() -> i64 {
     }
 
     #[test]
+    fn compiles_static_borrow_aggregates_end_to_end() {
+        let image = compile_ok(
+            "\
+struct Holder { r: &'static i64, n: i64 }
+static X: i64 = 7;
+enum E { V(&'static i64), N }
+fn main() -> i64 {
+    let h = Holder { r: &X, n: 1 };
+    let e = E::V(&X);
+    let v = match e { E::V(r) => *r, E::N => 0 };
+    return *h.r + h.n + v;
+}",
+        );
+        assert_eq!(&image[0..4], b"\x7fELF");
+    }
+
+    #[test]
     fn compiles_while_let_for_loops_and_integer_formatting() {
         let image = compile_ok(
             "\
