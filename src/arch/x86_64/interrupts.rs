@@ -848,7 +848,11 @@ fn fallback_syscall_result(
             | SyscallRequest::SetProcessGroup { .. }
             | SyscallRequest::GetProcessGroup { .. }
             | SyscallRequest::SpawnPathArgvRemap { .. }
-            | SyscallRequest::TerminalCtrlCPending,
+            | SyscallRequest::TerminalCtrlCPending
+            | SyscallRequest::DiskList { .. }
+            | SyscallRequest::DiskInfo { .. }
+            | SyscallRequest::DiskMount { .. }
+            | SyscallRequest::DiskFormat { .. },
         ) => SyscallError::NotSupported.return_value(),
         Err(error) => error.return_value(),
     }

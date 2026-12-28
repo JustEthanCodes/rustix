@@ -179,7 +179,7 @@ fn main() {
     println!("cargo:rerun-if-changed={}", shell_linker_script.display());
     // Command utilities (Milestone 6b): each is a standalone librustix app
     // built by the payload loop below and installed by init into /usr/bin.
-    const UTILITY_CRATES: [(&str, &str); 37] = [
+    const UTILITY_CRATES: [(&str, &str); 38] = [
         ("rustix_cat", "rustix-cat"),
         ("rustix_ls", "rustix-ls"),
         ("rustix_mkdir", "rustix-mkdir"),
@@ -217,6 +217,7 @@ fn main() {
         ("rustix_true", "rustix-true"),
         ("rustix_false", "rustix-false"),
         ("rustix_pwd", "rustix-pwd"),
+        ("rustix_diskutil", "rustix-diskutil"),
     ];
     for (_, dir) in UTILITY_CRATES {
         for file in ["src/main.rs", "Cargo.toml", "linker.ld"] {

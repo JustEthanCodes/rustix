@@ -20,6 +20,7 @@ pub mod random;
 pub mod rofs;
 pub mod rwfs;
 pub mod scheduler;
+pub mod storage;
 pub mod sync;
 pub mod syscall;
 pub mod time;

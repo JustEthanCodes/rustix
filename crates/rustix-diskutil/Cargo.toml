@@ -1,0 +1,15 @@
+[package]
+name = "rustix-diskutil"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0"
+description = "Rustix disk utility: list/inspect/mount/format QEMU virtio-blk disks (ABI 1.12)"
+
+[[bin]]
+name = "rustix-diskutil"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+librustix = { path = "../librustix" }
