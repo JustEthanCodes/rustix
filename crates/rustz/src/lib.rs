@@ -732,7 +732,7 @@ fn main() -> i64 {
     fn compiles_returned_references_end_to_end() {
         let image = compile_ok(
             "\
-fn pick(flag: bool, a: &i64, b: &i64) -> &i64 {
+fn pick<'a>(flag: bool, a: &'a i64, b: &'a i64) -> &'a i64 {
     if flag {
         return a;
     }

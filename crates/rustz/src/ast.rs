@@ -198,6 +198,9 @@ pub struct FnDef {
     pub module: String,
     pub public: bool,
     pub type_params: Vec<TypeParam>,
+    /// Declared lifetime parameters (`<'a, 'b>`), in order. Distinct from
+    /// `type_params`; rustz only supports lifetimes on functions.
+    pub lifetime_params: Vec<String>,
     pub name: String,
     pub name_span: Span,
     pub params: Vec<Param>,
@@ -232,14 +235,16 @@ pub enum TypeExprKind {
         element: Box<TypeExpr>,
         length: u64,
     },
-    /// `&T` or `&mut T`.
+    /// `&'a T` or `&mut T`; `lifetime` is `None` when elided.
     Ref {
         mutable: bool,
+        lifetime: Option<String>,
         inner: Box<TypeExpr>,
     },
-    /// `&[T]` or `&mut [T]`.
+    /// `&'a [T]` or `&mut [T]`; `lifetime` is `None` when elided.
     Slice {
         mutable: bool,
+        lifetime: Option<String>,
         element: Box<TypeExpr>,
     },
     /// `&dyn Trait` or `&mut dyn Trait`.

@@ -328,7 +328,8 @@ impl Parser {
     }
 
     /// Parses type parameters `"<" ident (":" bound ("+" bound)*)? ("," ...)* ">"`
-    /// if present.
+    /// if present. Lifetime parameters are rejected here; only functions may
+    /// declare them (see [`Self::parse_function_generics`]).
     fn parse_type_parameters(&mut self) -> Result<Vec<TypeParam>, Diagnostic> {
         if !same_tag(self.kind(), &TokenKind::Lt) {
             return Ok(Vec::new());
@@ -341,37 +342,13 @@ impl Parser {
                 self.advance();
                 break;
             }
-            let (name, span) = self.expect_ident()?;
-            if parameters.iter().any(|existing| existing.name == name) {
+            if matches!(self.kind(), TokenKind::Lifetime(_)) {
                 return Err(Diagnostic::new(
-                    format!("type parameter `{name}` is declared more than once"),
-                    span,
+                    "lifetime parameters are only supported on functions in rustz 0.1",
+                    self.span(),
                 ));
             }
-            if Ty::from_primitive_name(&name).is_some() {
-                return Err(Diagnostic::new(
-                    format!("type parameter `{name}` conflicts with a built-in type"),
-                    span,
-                ));
-            }
-            if name == "Self" {
-                return Err(Diagnostic::new("type parameter `Self` is reserved", span));
-            }
-            let mut bounds = Vec::new();
-            if self.eat(&TokenKind::Colon).is_some() {
-                loop {
-                    let (path, bound_span) = self.parse_path_string()?;
-                    bounds.push(Bound {
-                        path,
-                        span: bound_span,
-                    });
-                    if self.eat(&TokenKind::Plus).is_some() {
-                        continue;
-                    }
-                    break;
-                }
-            }
-            parameters.push(TypeParam { name, bounds });
+            self.parse_type_parameter(&mut parameters)?;
             if self.eat(&TokenKind::Comma).is_some() {
                 continue;
             }
@@ -385,6 +362,99 @@ impl Parser {
             ));
         }
         Ok(parameters)
+    }
+
+    /// Parses the generic parameter list of a function: lifetime parameters
+    /// first (`<'a, 'b>`), then type parameters. Returns both lists.
+    fn parse_function_generics(&mut self) -> Result<(Vec<String>, Vec<TypeParam>), Diagnostic> {
+        if !same_tag(self.kind(), &TokenKind::Lt) {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let start = self.span();
+        self.advance();
+        let mut lifetimes: Vec<String> = Vec::new();
+        let mut parameters: Vec<TypeParam> = Vec::new();
+        loop {
+            if same_tag(self.kind(), &TokenKind::Gt) {
+                self.advance();
+                break;
+            }
+            match self.kind().clone() {
+                TokenKind::Lifetime(name) => {
+                    if !parameters.is_empty() {
+                        return Err(Diagnostic::new(
+                            "lifetime parameters must precede type parameters",
+                            self.span(),
+                        ));
+                    }
+                    let span = self.span();
+                    self.advance();
+                    if name == "static" || name == "_" {
+                        return Err(Diagnostic::new(
+                            format!("`'{name}` cannot be used as a lifetime parameter name"),
+                            span,
+                        ));
+                    }
+                    if lifetimes.iter().any(|existing| *existing == name) {
+                        return Err(Diagnostic::new(
+                            format!("lifetime parameter `'{name}` is declared more than once"),
+                            span,
+                        ));
+                    }
+                    lifetimes.push(name);
+                }
+                _ => self.parse_type_parameter(&mut parameters)?,
+            }
+            if self.eat(&TokenKind::Comma).is_some() {
+                continue;
+            }
+            self.expect_type_gt()?;
+            break;
+        }
+        if lifetimes.is_empty() && parameters.is_empty() {
+            return Err(Diagnostic::new(
+                "generic parameter list cannot be empty",
+                start,
+            ));
+        }
+        Ok((lifetimes, parameters))
+    }
+
+    /// Parses one `ident (":" bound ("+" bound)*)?` type parameter into
+    /// `parameters`.
+    fn parse_type_parameter(&mut self, parameters: &mut Vec<TypeParam>) -> Result<(), Diagnostic> {
+        let (name, span) = self.expect_ident()?;
+        if parameters.iter().any(|existing| existing.name == name) {
+            return Err(Diagnostic::new(
+                format!("type parameter `{name}` is declared more than once"),
+                span,
+            ));
+        }
+        if Ty::from_primitive_name(&name).is_some() {
+            return Err(Diagnostic::new(
+                format!("type parameter `{name}` conflicts with a built-in type"),
+                span,
+            ));
+        }
+        if name == "Self" {
+            return Err(Diagnostic::new("type parameter `Self` is reserved", span));
+        }
+        let mut bounds = Vec::new();
+        if self.eat(&TokenKind::Colon).is_some() {
+            loop {
+                let (path, bound_span) = self.parse_path_string()?;
+                bounds.push(Bound {
+                    path,
+                    span: bound_span,
+                });
+                if self.eat(&TokenKind::Plus).is_some() {
+                    continue;
+                }
+                break;
+            }
+        }
+        parameters.push(TypeParam { name, bounds });
+        Ok(())
     }
 
     /// Consumes one `>` in a type argument list, splitting a `>>` token when
@@ -711,7 +781,7 @@ impl Parser {
     fn parse_function(&mut self) -> Result<FnDef, Diagnostic> {
         self.expect(&TokenKind::Fn)?;
         let (name, name_span) = self.expect_ident()?;
-        let type_params = self.parse_type_parameters()?;
+        let (lifetime_params, type_params) = self.parse_function_generics()?;
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
         loop {
@@ -743,6 +813,7 @@ impl Parser {
             module: String::new(),
             public: false,
             type_params,
+            lifetime_params,
             name,
             name_span,
             params,
@@ -801,8 +872,20 @@ impl Parser {
             TokenKind::Amp => {
                 let start = self.span();
                 self.advance();
+                let lifetime = if let TokenKind::Lifetime(name) = self.kind().clone() {
+                    self.advance();
+                    Some(name)
+                } else {
+                    None
+                };
                 let mutable = self.eat(&TokenKind::Mut).is_some();
                 if self.eat(&TokenKind::Dyn).is_some() {
+                    if lifetime.is_some() {
+                        return Err(Diagnostic::new(
+                            "lifetimes on trait objects are not supported in rustz 0.1",
+                            start.cover(self.span()),
+                        ));
+                    }
                     let (path, end) = self.parse_path_string()?;
                     return Ok(TypeExpr {
                         kind: TypeExprKind::DynRef { mutable, path },
@@ -834,6 +917,7 @@ impl Parser {
                         return Ok(TypeExpr {
                             kind: TypeExprKind::Ref {
                                 mutable,
+                                lifetime: lifetime.clone(),
                                 inner: Box::new(array),
                             },
                             span: start.cover(end),
@@ -843,6 +927,7 @@ impl Parser {
                     Ok(TypeExpr {
                         kind: TypeExprKind::Slice {
                             mutable,
+                            lifetime,
                             element: Box::new(element),
                         },
                         span: start.cover(end),
@@ -853,6 +938,7 @@ impl Parser {
                     Ok(TypeExpr {
                         kind: TypeExprKind::Ref {
                             mutable,
+                            lifetime,
                             inner: Box::new(inner),
                         },
                         span,
@@ -2058,6 +2144,7 @@ impl<T: Score> Score for Pair<T, T> { fn score(self) -> i64 { return 1; } }
             let TypeExprKind::Ref {
                 mutable: ref_mutable,
                 inner,
+                ..
             } = &params[param].ty.kind
             else {
                 panic!("expected reference type");

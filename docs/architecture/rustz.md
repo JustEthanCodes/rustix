@@ -274,18 +274,37 @@ is rejected with a diagnostic rather than silently approximated.
   uses of shadowed bindings share one last-use entry, and writes through `*r`
   or `r.field` check the reference variable's root rather than the pointee's
   loans.
-  References may also be returned from functions when their provenance is
-  provable: a `Prov` analysis tracks whether a borrow-typed value derives
-  from a borrow-typed parameter (`Param`), a static item (`Static`), a local
-  (`Local`), or a temporary/unprovable mix (`Temp`). `return` of a `&T` /
-  `&mut T` requires `Param` or `Static`; calls propagate provenance through
-  `FnSig::ret_params`, a bitmask of borrowed parameter positions that all
-  candidate arguments must agree on. This stands in for lifetime parameters,
-  which rustz still does not have: there is no `'a` syntax, no elision rules,
-  no variance, and ambiguous multi-parameter returns are rejected as
-  temporaries rather than resolved by annotation. Slice (`&[T]`) and
-  trait-object returns remain rejected, as do references in struct fields,
-  enum payloads, arrays, and `const`/`static` items.
+  References may be returned from functions under lifetime checking. Every
+  reference and slice type carries a `Region`: `'static`, `Local` (a borrow
+  of the current frame's storage), `Temp` (a borrow of a temporary),
+  `Infer` (an elided region that adopts the other side), or `Named(id)` (a
+  bound lifetime — a declared `'a` or an elided input region interned to a
+  unique id). Functions declare lifetime parameters as `fn f<'a, 'b>(...)`,
+  annotate types as `&'a T`/`&'a mut T`/`&'a [T]`, and use `'static`;
+  lifetime parameters are function-only (structs, enums, traits, impls, and
+  methods reject them). Elision follows Rust's rules: each elided input
+  region becomes a fresh named region, an elided return region takes the
+  `&self`/`&mut self` receiver's region or the single distinct input region,
+  and an undeterminable return region is a "missing lifetime specifier"
+  error. Declared lifetimes that are never used and uses of undeclared
+  lifetimes are rejected. At call sites the checker binds each named
+  parameter region to the corresponding argument's region — arguments for
+  the same lifetime must agree — and substitutes the bindings into the
+  return type, so `fn first<'a,'b>(a:&'a i64,b:&'b i64)->&'a i64` composes
+  transitively through calls and methods. `expect_type` treats `Infer` as
+  compatible with everything, lets `'static` coerce to any shared region
+  (never a mutable one), and otherwise requires region equality; `return`
+  reports dedicated diagnostics for references to locals and temporaries.
+  This replaces the earlier provenance approximation: region ids are unique
+  across all signatures, generic instantiations normalize call-site
+  `Local`/`Temp` regions inside inferred type arguments to fresh named
+  regions, and dyn calls elide conservatively (the receiver carries no
+  region, so `&self`-derived returns stay `Temp`). Remaining limits: no
+  variance or subtyping beyond the `'static` rule, no higher-ranked or
+  lifetime bounds on generic parameters, trait methods cannot declare
+  lifetimes, and dyn receivers do not propagate their region. Slice (`&[T]`)
+  and trait-object returns remain rejected, as do references in struct
+  fields, enum payloads, arrays, and `const`/`static` items.
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to
@@ -558,10 +577,12 @@ Struct fields do not support `pub(crate)`/`pub(super)` qualifiers, only bare
 bool/integer literals: `match` guards, `...`/`..` rest patterns, or-patterns
 (`A | B`), range patterns, tuple patterns, slice patterns, and matching on
 `str`, `()`, references, or slices are unsupported (array patterns work only on
-fixed-size arrays and there is no `..` rest pattern yet). Borrow checking and
-lifetimes are not implemented: references and slices are confined to locals and
-function parameters, cannot be returned or stored in structs/enums/arrays/
-statics, and can only point to live places in the current call. Recursive
+fixed-size arrays and there is no `..` rest pattern yet). Borrow checking is
+lexical with last-use expiry (see the reference section above) and lifetime
+parameters cover `'a`/`'static` on functions only; references and slices are
+confined to locals and function parameters (returns allowed under region
+checking), cannot be stored in structs/enums/arrays/statics, and can only
+point to live places in the current call. Recursive
 struct/enum types, arrays larger than six words, non-literal array lengths,
 array comparisons/casts, `&mut` references to temporaries, `&` of `str`, and
 `&mut str` are also unsupported. `rustz` is a subset compiler, not a
@@ -694,10 +715,10 @@ checker.
   8`. Reads and writes use the resulting dynamic place. `.len()` reads word 1
   for slices and `str`, and returns the compile-time length constant for
   arrays.
-- References and slices are limited to locals and function parameters by the
-  checker (no aggregate members, statics, or return types), and there is no
-  borrow checker or lifetime analysis. References of `&str` type resolve to the
-  existing two-word `str` value instead of a pointer to a `str` slot.
+- References and slices are limited to locals, function parameters, and
+  checked reference returns (no aggregate members or statics). References of
+  `&str` type resolve to the existing two-word `str` value instead of a
+  pointer to a `str` slot.
 
 ### Loop and formatting lowering
 
@@ -1175,7 +1196,8 @@ runtime support exist. Progress and remaining steps:
   (including through generic trait impls), per-`(trait, concrete type)`
   read-only vtables emitted in the text segment's rodata tail, and
   `ExprKind::DynCall` indirect dispatch through the vtable.
-- Still open: borrow checking/lifetimes, generic traits, associated
+- Still open: lifetime parameters on non-function items and trait methods,
+  variance/subtyping, generic traits, associated
   types/constants, struct/enum type-parameter bounds, turbofish,
   `pub use`/grouped/glob imports, slice/rest patterns, `str` matching, heap
   allocation/`String`, trait objects in aggregates, and buffer formatting.
@@ -1191,8 +1213,9 @@ trait system, macros, unsafe/FFI, self-host, the Rustix tree, a
 rustc-compatible driver surface, `core`/`alloc`/`std` coverage, non-x86_64 and
 non-Rustix targets, performance, and an ecosystem gate) live in
 [docs/roadmap/README.md](../roadmap/README.md) under "Rustc-replacement
-track"; RC-1 has two increments so far — lexical borrow checking and
-provenance-based reference returns, covered by host tests and
+track"; RC-1 has three increments so far — lexical borrow checking,
+provenance-based reference returns, and lifetime parameters with elision and
+call-site region binding, covered by host tests and
 `just rustz-smoke` on 2026-12-28 — the rest is unvalidated.
 
 Current status is milestone 17: rustz runs natively on Rustix, reads source

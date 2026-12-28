@@ -20,7 +20,7 @@
 //!   convention passes them in registers).
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -34,8 +34,8 @@ use crate::const_eval;
 use crate::diag::{Diagnostic, Span};
 use crate::format::{parse_format_string, FormatSegment, FormatSpec};
 use crate::types::{
-    builtin_signature, is_builtin_name, ret_param_mask, ConstValue, EnumLayout, EnumVariant, FnSig,
-    IntType, ItemInfo, ItemKind, StructField, StructLayout, Ty, MAX_ARGUMENT_WORDS,
+    builtin_signature, is_builtin_name, ConstValue, EnumLayout, EnumVariant, FnSig, IntType,
+    ItemInfo, ItemKind, Region, StructField, StructLayout, Ty, MAX_ARGUMENT_WORDS,
     MAX_RETURN_WORDS,
 };
 
@@ -1196,6 +1196,7 @@ fn make_ref_type(
     type_table: &mut Vec<Ty>,
     inner_ty: Ty,
     mutable: bool,
+    region: Region,
     span: Span,
 ) -> Result<Ty, Diagnostic> {
     if matches!(inner_ty, Ty::Dyn { .. }) {
@@ -1218,6 +1219,7 @@ fn make_ref_type(
         inner,
         inner_words: inner_ty.words(),
         mutable,
+        region,
     })
 }
 
@@ -1226,6 +1228,7 @@ fn make_slice_type(
     type_table: &mut Vec<Ty>,
     element_ty: Ty,
     mutable: bool,
+    region: Region,
     span: Span,
 ) -> Result<Ty, Diagnostic> {
     if matches!(
@@ -1245,7 +1248,177 @@ fn make_slice_type(
         element,
         element_words: element_ty.words(),
         mutable,
+        region,
     })
+}
+
+/// The top-level lifetime region of a reference or slice type.
+fn top_region(ty: Ty) -> Option<Region> {
+    match ty {
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } => Some(region),
+        _ => None,
+    }
+}
+
+/// Mutable access to a type's top-level lifetime region.
+fn top_region_mut(ty: &mut Ty) -> Option<&mut Region> {
+    match ty {
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } => Some(region),
+        _ => None,
+    }
+}
+
+/// When `actual` and `expected` are both references or both slices with the
+/// same shape, returns their regions and mutability for compatibility
+/// checking.
+fn same_borrow_shape(actual: Ty, expected: Ty) -> Option<(Region, Region, bool)> {
+    match (actual, expected) {
+        (
+            Ty::Ref {
+                inner: actual_inner,
+                inner_words: actual_words,
+                mutable: actual_mutable,
+                region: actual_region,
+            },
+            Ty::Ref {
+                inner: expected_inner,
+                inner_words: expected_words,
+                mutable: expected_mutable,
+                region: expected_region,
+            },
+        ) if actual_inner == expected_inner
+            && actual_words == expected_words
+            && actual_mutable == expected_mutable =>
+        {
+            Some((actual_region, expected_region, actual_mutable))
+        }
+        (
+            Ty::Slice {
+                element: actual_element,
+                element_words: actual_words,
+                mutable: actual_mutable,
+                region: actual_region,
+            },
+            Ty::Slice {
+                element: expected_element,
+                element_words: expected_words,
+                mutable: expected_mutable,
+                region: expected_region,
+            },
+        ) if actual_element == expected_element
+            && actual_words == expected_words
+            && actual_mutable == expected_mutable =>
+        {
+            Some((actual_region, expected_region, actual_mutable))
+        }
+        _ => None,
+    }
+}
+
+/// Replaces a top-level [`Region::Named`] region with [`Region::Infer`] so a
+/// call argument is not rejected for a region the callee will bind; `Static`
+/// and concrete regions are preserved.
+fn erase_top_region(ty: Ty) -> Ty {
+    match ty {
+        Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            region: Region::Named(_),
+        } => Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            region: Region::Infer,
+        },
+        Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            region: Region::Named(_),
+        } => Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            region: Region::Infer,
+        },
+        _ => ty,
+    }
+}
+
+/// Type equality ignoring the top-level lifetime region of references and
+/// slices; used where a receiver's region is bound freely at the call.
+fn types_compatible_ignoring_region(actual: Ty, expected: Ty) -> bool {
+    actual == expected || same_borrow_shape(actual, expected).is_some()
+}
+
+/// Returns `ty` with its top-level region replaced by `region`.
+fn set_top_region(ty: Ty, region: Region) -> Ty {
+    match ty {
+        Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            ..
+        } => Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            region,
+        },
+        Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            ..
+        } => Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            region,
+        },
+        _ => ty,
+    }
+}
+
+/// Substitutes a call site's lifetime bindings into a signature's return
+/// type. A named region with no binding (the lifetime does not appear in the
+/// parameters) becomes [`Region::Temp`]: only `'static`-derived values can
+/// satisfy it, which `Temp` approximates conservatively.
+fn substitute_ret_region(ret: Ty, bindings: &BTreeMap<u32, Region>) -> Ty {
+    let region = match ret {
+        Ty::Ref { region, .. } | Ty::Slice { region, .. } => region,
+        _ => return ret,
+    };
+    let Region::Named(id) = region else {
+        return ret;
+    };
+    let resolved = bindings.get(&id).copied().unwrap_or(Region::Temp);
+    match ret {
+        Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            ..
+        } => Ty::Ref {
+            inner,
+            inner_words,
+            mutable,
+            region: resolved,
+        },
+        Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            ..
+        } => Ty::Slice {
+            element,
+            element_words,
+            mutable,
+            region: resolved,
+        },
+        _ => unreachable!("region came from a borrow type"),
+    }
 }
 
 /// Generic declaration templates (canonical path -> AST definition).
@@ -1298,9 +1471,135 @@ struct TypeEnv {
     struct_instances: BTreeMap<String, u32>,
     enum_instances: BTreeMap<String, u32>,
     instantiating: Vec<String>,
+    /// Lifetime names in scope while resolving the current function
+    /// signature or body, mapped to their interned [`Region::Named`] id.
+    /// Empty outside function signatures/bodies.
+    current_lifetimes: BTreeMap<String, u32>,
+    /// Display name for each interned region id (index = id).
+    region_names: Vec<String>,
+    /// Region ids referenced by explicit `'name` lookups during the current
+    /// signature resolution; used to reject unused lifetime parameters.
+    used_regions: BTreeSet<u32>,
 }
 
 impl TypeEnv {
+    /// Interns a fresh named region and returns its id.
+    fn fresh_region(&mut self, name: &str) -> u32 {
+        let id = self.region_names.len() as u32;
+        self.region_names.push(String::from(name));
+        id
+    }
+
+    /// Resolves an optional lifetime annotation on a reference or slice type
+    /// to a [`Region`]. `None`, `'_`, and elided positions yield
+    /// [`Region::Infer`]; `'static` yields [`Region::Static`]; a declared
+    /// `'name` yields its interned [`Region::Named`] id.
+    fn resolve_region(&mut self, lifetime: Option<&str>, span: Span) -> Result<Region, Diagnostic> {
+        match lifetime {
+            None | Some("_") => Ok(Region::Infer),
+            Some("static") => Ok(Region::Static),
+            Some(name) => match self.current_lifetimes.get(name) {
+                Some(&id) => {
+                    self.used_regions.insert(id);
+                    Ok(Region::Named(id))
+                }
+                None => Err(Diagnostic::new(
+                    format!("use of undeclared lifetime `'{name}`"),
+                    span,
+                )),
+            },
+        }
+    }
+
+    /// Prepares lifetime resolution for one signature: interns each declared
+    /// lifetime parameter as a fresh region and installs the map as the
+    /// current lifetimes. Returns the map for [`FnSig::lifetimes`]; pair with
+    /// [`Self::finish_signature_lifetimes`].
+    fn begin_signature_lifetimes(&mut self, lifetime_params: &[String]) -> BTreeMap<String, u32> {
+        let mut lifetimes = BTreeMap::new();
+        for name in lifetime_params {
+            let id = self.fresh_region(name);
+            lifetimes.insert(name.clone(), id);
+        }
+        self.current_lifetimes = lifetimes.clone();
+        self.used_regions.clear();
+        lifetimes
+    }
+
+    /// Validates that every declared lifetime parameter was referenced and
+    /// restores the lifetime scope.
+    fn finish_signature_lifetimes(
+        &mut self,
+        lifetimes: &BTreeMap<String, u32>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for (name, id) in lifetimes {
+            if !self.used_regions.contains(id) {
+                return Err(Diagnostic::new(
+                    format!("lifetime parameter `'{name}` is never used"),
+                    span,
+                ));
+            }
+        }
+        self.current_lifetimes.clear();
+        self.used_regions.clear();
+        Ok(())
+    }
+
+    /// Applies lifetime elision to a resolved signature. Every elided
+    /// ([`Region::Infer`]) region in parameter position gets a fresh named
+    /// region; an elided return region takes the `&self`/`&mut self`
+    /// receiver's region when `has_self_receiver` is set, the single distinct
+    /// input region when there is exactly one, and is an error otherwise.
+    fn elide_lifetimes(
+        &mut self,
+        params: &mut [Ty],
+        ret: &mut Ty,
+        has_self_receiver: bool,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        for ty in params.iter_mut() {
+            if let Some(region) = top_region_mut(ty)
+                && *region == Region::Infer
+            {
+                let id = self.fresh_region("_");
+                *region = Region::Named(id);
+            }
+        }
+        let mut inputs: Vec<Region> = Vec::new();
+        for ty in params.iter() {
+            if let Some(region) = top_region(*ty)
+                && matches!(region, Region::Named(_) | Region::Static)
+                && !inputs.contains(&region)
+            {
+                inputs.push(region);
+            }
+        }
+        let Some(region) = top_region_mut(ret) else {
+            return Ok(());
+        };
+        if *region != Region::Infer {
+            return Ok(());
+        }
+        let chosen = if has_self_receiver {
+            top_region(params[0])
+        } else if inputs.len() == 1 {
+            Some(inputs[0])
+        } else {
+            None
+        };
+        match chosen {
+            Some(chosen) => {
+                *region = chosen;
+                Ok(())
+            }
+            None => Err(Diagnostic::new(
+                "missing lifetime specifier: cannot determine the return lifetime; annotate it explicitly (for example `-> &'a T`)",
+                span,
+            )),
+        }
+    }
+
     fn intern_trait_key(&mut self, trait_key: &str) -> u32 {
         if let Some(position) = self
             .trait_keys
@@ -1418,7 +1717,11 @@ impl TypeEnv {
                 let element_ty = self.resolve(module, element, parameters)?;
                 make_array_type(&mut self.type_table, element_ty, *length, type_expr.span)
             }
-            TypeExprKind::Ref { mutable, inner } => {
+            TypeExprKind::Ref {
+                mutable,
+                lifetime,
+                inner,
+            } => {
                 let inner_ty = self.resolve(module, inner, parameters)?;
                 if inner_ty == Ty::Str {
                     if *mutable {
@@ -1430,11 +1733,29 @@ impl TypeEnv {
                     // `&str` is the same two-word string value as `str`.
                     return Ok(Ty::Str);
                 }
-                make_ref_type(&mut self.type_table, inner_ty, *mutable, type_expr.span)
+                let region = self.resolve_region(lifetime.as_deref(), type_expr.span)?;
+                make_ref_type(
+                    &mut self.type_table,
+                    inner_ty,
+                    *mutable,
+                    region,
+                    type_expr.span,
+                )
             }
-            TypeExprKind::Slice { mutable, element } => {
+            TypeExprKind::Slice {
+                mutable,
+                lifetime,
+                element,
+            } => {
                 let element_ty = self.resolve(module, element, parameters)?;
-                make_slice_type(&mut self.type_table, element_ty, *mutable, type_expr.span)
+                let region = self.resolve_region(lifetime.as_deref(), type_expr.span)?;
+                make_slice_type(
+                    &mut self.type_table,
+                    element_ty,
+                    *mutable,
+                    region,
+                    type_expr.span,
+                )
             }
             TypeExprKind::DynRef { mutable, path } => {
                 let Some(trait_key) =
@@ -1798,6 +2119,24 @@ impl TypeEnv {
         Ok(())
     }
 
+    /// Renders a region for diagnostics: named regions show their `'name`,
+    /// `'static` shows explicitly, and internal regions (`Local`, `Temp`,
+    /// `Infer`, elided `'_`) render as nothing.
+    fn region_name(&self, region: Region) -> String {
+        match region {
+            Region::Static => String::from("'static "),
+            Region::Named(id) => {
+                let name = &self.region_names[id as usize];
+                if name == "_" {
+                    String::new()
+                } else {
+                    format!("'{name} ")
+                }
+            }
+            Region::Local | Region::Infer | Region::Temp => String::new(),
+        }
+    }
+
     /// Human-readable type name for diagnostics, including struct, enum,
     /// array, reference, and slice names.
     fn type_name(&self, ty: Ty) -> String {
@@ -1810,15 +2149,25 @@ impl TypeEnv {
                 "[{}; {length}]",
                 self.type_name(self.type_table[element as usize])
             ),
-            Ty::Ref { inner, mutable, .. } => format!(
-                "&{}{}",
+            Ty::Ref {
+                inner,
+                mutable,
+                region,
+                ..
+            } => format!(
+                "&{}{}{}",
+                self.region_name(region),
                 if mutable { "mut " } else { "" },
                 self.type_name(self.type_table[inner as usize])
             ),
             Ty::Slice {
-                element, mutable, ..
+                element,
+                mutable,
+                region,
+                ..
             } => format!(
-                "&{}[{}]",
+                "&{}{}[{}]",
+                self.region_name(region),
                 if mutable { "mut " } else { "" },
                 self.type_name(self.type_table[element as usize])
             ),
@@ -1884,6 +2233,9 @@ fn build_type_env(program: &Program, templates: GenericTemplates) -> Result<Type
         struct_instances: BTreeMap::new(),
         enum_instances: BTreeMap::new(),
         instantiating: Vec::new(),
+        current_lifetimes: BTreeMap::new(),
+        region_names: Vec::new(),
+        used_regions: BTreeSet::new(),
     };
     for index in 0..env.structs.len() {
         let span = env.structs[index].definition.name_span;
@@ -1943,6 +2295,7 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         if !function.type_params.is_empty() {
             continue;
         }
+        let lifetimes = env.begin_signature_lifetimes(&function.lifetime_params);
         let mut params = Vec::with_capacity(function.params.len());
         for param in &function.params {
             let ty = env.resolve(&function.module, &param.ty, &empty_params)?;
@@ -1954,7 +2307,7 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
             }
             params.push(ty);
         }
-        let ret = match &function.ret {
+        let mut ret = match &function.ret {
             Some(ty) => {
                 let resolved = env.resolve(&function.module, ty, &empty_params)?;
                 if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
@@ -1967,11 +2320,12 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
             }
             None => Ty::Unit,
         };
-        let ret_params = ret_param_mask(&params, ret);
+        env.elide_lifetimes(&mut params, &mut ret, false, function.name_span)?;
+        env.finish_signature_lifetimes(&lifetimes, function.name_span)?;
         let signature = FnSig {
             params,
             ret,
-            ret_params,
+            lifetimes,
         };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
@@ -2096,25 +2450,6 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
     })
 }
 
-/// Where the value behind a reference-typed binding ultimately comes from.
-/// Used to decide whether a function may return a reference: only values
-/// provably derived from a reference parameter (`Param`) or a static item
-/// (`Static`) may escape the frame; `Local` and `Temp` may not. This is a
-/// provenance approximation standing in for lifetime parameters, which
-/// rustz does not have yet.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Prov {
-    /// Derived from the borrow-typed function parameter at this index.
-    Param(u32),
-    /// Borrows the storage of the local binding with this id.
-    Local(u32),
-    /// Derived from a static item.
-    Static,
-    /// A temporary or an unprovable mix (for example a call whose candidate
-    /// provenances disagree).
-    Temp,
-}
-
 #[derive(Clone, Copy)]
 struct Var {
     ty: Ty,
@@ -2122,8 +2457,6 @@ struct Var {
     /// Unique binding id used by borrow checking to distinguish shadowed
     /// locals that share a name.
     id: u32,
-    /// Borrow provenance; meaningful only when `ty` is a borrow type.
-    prov: Prov,
 }
 
 /// Root place a borrow loan is attached to. Loans are tracked per root
@@ -2481,6 +2814,7 @@ impl Checker {
         self.current_module = function.module.clone();
         let signature = self.signatures[&qualified_name(&function.module, &function.name)].clone();
         self.current_ret = signature.ret;
+        self.env.current_lifetimes = signature.lifetimes.clone();
         self.loop_stack.clear();
         self.scopes.clear();
         self.loans.clear();
@@ -2489,7 +2823,7 @@ impl Checker {
         let mut seq = 0;
         scan_block_uses(&function.body, &mut seq, &mut self.last_uses);
         self.push_scope();
-        for (index, (param, ty)) in function.params.iter().zip(&signature.params).enumerate() {
+        for (param, ty) in function.params.iter().zip(&signature.params) {
             let id = self.next_var_id;
             self.next_var_id += 1;
             if self.scopes[0]
@@ -2499,11 +2833,6 @@ impl Checker {
                         ty: *ty,
                         mutable: false,
                         id,
-                        prov: if ty.is_borrow() {
-                            Prov::Param(index as u32)
-                        } else {
-                            Prov::Local(id)
-                        },
                     },
                 )
                 .is_some()
@@ -2516,6 +2845,7 @@ impl Checker {
         }
         let flow = self.check_block(&mut function.body)?;
         self.pop_scope();
+        self.env.current_lifetimes.clear();
         match (signature.ret, flow) {
             (Ty::Never, Flow::FallsThrough) => Err(Diagnostic::new(
                 format!(
@@ -2672,101 +3002,100 @@ impl Checker {
         }
     }
 
-    /// Provenance of a checked expression's value: where the data behind a
-    /// reference ultimately comes from. Only meaningful for borrow-typed
-    /// expressions; anything that cannot be a borrow yields [`Prov::Temp`].
-    /// `Call` provenances resolve through [`FnSig::ret_params`]: the return
-    /// may derive from any borrowed parameter, so the candidate argument
-    /// provenances must all agree.
-    fn expr_prov(&self, expr: &Expr) -> Prov {
+    /// The lifetime region a `&expr`/`&mut expr` borrow of `expr`'s place
+    /// receives: `Local` for locals, `Static` for items, the pointee's region
+    /// when the place is reached through a reference (`&self.field`, `&*p`),
+    /// and `Temp` for temporaries.
+    fn borrow_region(&self, expr: &Expr) -> Region {
         match &expr.kind {
             ExprKind::Var(name) => {
-                if let Some(var) = self.lookup_local(name) {
-                    if var.ty.is_borrow() {
-                        var.prov
-                    } else {
-                        Prov::Local(var.id)
-                    }
+                if self.lookup_local(name).is_some() {
+                    Region::Local
                 } else {
-                    Prov::Static
+                    Region::Static
                 }
             }
-            ExprKind::Field { base, .. }
-            | ExprKind::Index { base, .. }
-            | ExprKind::Deref { expr: base } => self.expr_prov(base),
-            ExprKind::Ref { expr: inner, .. } => self.expr_prov(inner),
-            ExprKind::Call { callee, args } => {
-                let signature = self.signatures.get(callee).or_else(|| {
-                    self.env
-                        .names
-                        .resolve_value_path(&self.current_module, callee, expr.span)
-                        .ok()
-                        .flatten()
-                        .and_then(|target| match target {
-                            ValueTarget::Function(key) => self.signatures.get(&key),
-                            _ => None,
-                        })
-                });
-                let Some(signature) = signature else {
-                    return Prov::Temp;
-                };
-                if !matches!(signature.ret, Ty::Ref { .. }) {
-                    return Prov::Temp;
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => {
+                // `base.field`/`base[i]` reaches through `base`'s reference
+                // when `base` itself is a borrow (`self.field` with
+                // `self: &'a S`, `slice[i]`).
+                if let Some(region) = top_region(base.ty)
+                    && !matches!(region, Region::Infer)
+                {
+                    return region;
                 }
-                if signature.ret_params == 0 {
-                    // No borrowed parameters: a surviving reference return can
-                    // only come from a static item.
-                    return Prov::Static;
-                }
-                let mut prov = Prov::Temp;
-                let mut seen = false;
-                for (index, arg) in args.iter().enumerate() {
-                    if index >= 32 || signature.ret_params & (1u32 << index) == 0 {
-                        continue;
-                    }
-                    let candidate = self.expr_prov(arg);
-                    if !seen {
-                        prov = candidate;
-                        seen = true;
-                    } else if prov != candidate {
-                        return Prov::Temp;
-                    }
-                }
-                prov
+                self.borrow_region(base)
             }
-            ExprKind::Match { arms, .. } => {
-                let mut prov = Prov::Temp;
-                let mut seen = false;
-                for arm in arms {
-                    if let MatchBody::Expr(body) = &arm.body {
-                        let candidate = self.expr_prov(body);
-                        if !seen {
-                            prov = candidate;
-                            seen = true;
-                        } else if prov != candidate {
-                            return Prov::Temp;
-                        }
-                    }
-                }
-                prov
-            }
-            _ => Prov::Temp,
+            ExprKind::Deref { expr: base } => top_region(base.ty).unwrap_or(Region::Temp),
+            _ => Region::Temp,
         }
+    }
+
+    /// Whether a value of region `actual` may be used where region `expected`
+    /// is required. `Infer` is compatible with everything (it adopts the
+    /// other side); `'static` coerces to any shared region but never to a
+    /// mutable one; otherwise regions must be equal.
+    fn region_compatible(&self, actual: Region, expected: Region, mutable: bool) -> bool {
+        match (actual, expected) {
+            (Region::Infer, _) | (_, Region::Infer) => true,
+            (actual, expected) if actual == expected => true,
+            (Region::Static, _) if !mutable => true,
+            _ => false,
+        }
+    }
+
+    /// Records the region binding for one call argument: when the parameter
+    /// type's top-level region is a named lifetime, the argument's region is
+    /// bound to it, and repeated uses of the same lifetime must agree.
+    fn bind_call_region(
+        &self,
+        bindings: &mut BTreeMap<u32, Region>,
+        param_ty: Ty,
+        arg_region: Option<Region>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let (Some(Region::Named(id)), Some(arg_region)) = (top_region(param_ty), arg_region) else {
+            return Ok(());
+        };
+        let mutable = matches!(
+            param_ty,
+            Ty::Ref { mutable: true, .. } | Ty::Slice { mutable: true, .. }
+        );
+        match bindings.get(&id) {
+            Some(&bound) => {
+                if !self.region_compatible(arg_region, bound, mutable) {
+                    return Err(Diagnostic::new(
+                        "arguments have incompatible regions for the same lifetime parameter",
+                        span,
+                    ));
+                }
+            }
+            None => {
+                bindings.insert(id, arg_region);
+            }
+        }
+        Ok(())
     }
 
     fn expect_type(&self, actual: Ty, expected: Ty, span: Span) -> Result<(), Diagnostic> {
         if actual == expected || actual == Ty::Never {
-            Ok(())
-        } else {
-            Err(Diagnostic::new(
-                format!(
-                    "expected `{}`, found `{}`",
-                    self.type_name(expected),
-                    self.type_name(actual)
-                ),
-                span,
-            ))
+            return Ok(());
         }
+        // References and slices differing only in lifetime region are
+        // compatible when the regions are.
+        if let Some((actual_region, expected_region, mutable)) = same_borrow_shape(actual, expected)
+            && self.region_compatible(actual_region, expected_region, mutable)
+        {
+            return Ok(());
+        }
+        Err(Diagnostic::new(
+            format!(
+                "expected `{}`, found `{}`",
+                self.type_name(expected),
+                self.type_name(actual)
+            ),
+            span,
+        ))
     }
 
     fn check_block(&mut self, block: &mut Block) -> Result<Flow, Diagnostic> {
@@ -3154,18 +3483,27 @@ impl Checker {
         display_name: String,
     ) -> Result<MethodEntry, Diagnostic> {
         let function_key = qualified_name(source_module, &display_name);
+        // Methods cannot declare lifetime parameters; elided regions are
+        // still interned so `&self` receivers and elided returns work.
+        let lifetimes = self.env.begin_signature_lifetimes(&[]);
+        let has_self_receiver = matches!(
+            method.receiver,
+            Some(Receiver::Shared) | Some(Receiver::Mutable)
+        );
         let receiver_ty = match method.receiver {
             Some(Receiver::Value) => Some(target),
             Some(Receiver::Shared) => Some(make_ref_type(
                 &mut self.env.type_table,
                 target,
                 false,
+                Region::Infer,
                 method.name_span,
             )?),
             Some(Receiver::Mutable) => Some(make_ref_type(
                 &mut self.env.type_table,
                 target,
                 true,
+                Region::Infer,
                 method.name_span,
             )?),
             None => None,
@@ -3185,7 +3523,7 @@ impl Checker {
             }
             param_types.push(ty);
         }
-        let ret = match &method.ret {
+        let mut ret = match &method.ret {
             Some(ty) => {
                 let resolved = self.env.resolve(source_module, ty, parameters)?;
                 if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
@@ -3198,11 +3536,18 @@ impl Checker {
             }
             None => Ty::Unit,
         };
-        let ret_params = ret_param_mask(&param_types, ret);
+        self.env.elide_lifetimes(
+            &mut param_types,
+            &mut ret,
+            has_self_receiver,
+            method.name_span,
+        )?;
+        self.env
+            .finish_signature_lifetimes(&lifetimes, method.name_span)?;
         let signature = FnSig {
             params: param_types,
             ret,
-            ret_params,
+            lifetimes,
         };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
@@ -3229,6 +3574,7 @@ impl Checker {
             module: String::from(source_module),
             public: true,
             type_params: Vec::new(),
+            lifetime_params: Vec::new(),
             name: display_name,
             name_span: method.name_span,
             params,
@@ -3711,7 +4057,7 @@ impl Checker {
                     substitutions,
                 )
             }
-            TypeExprKind::Ref { mutable, inner } => {
+            TypeExprKind::Ref { mutable, inner, .. } => {
                 let Ty::Ref {
                     inner: actual_inner,
                     mutable: actual_mutable,
@@ -3732,7 +4078,9 @@ impl Checker {
                     substitutions,
                 )
             }
-            TypeExprKind::Slice { mutable, element } => {
+            TypeExprKind::Slice {
+                mutable, element, ..
+            } => {
                 let Ty::Slice {
                     element: actual_element,
                     mutable: actual_mutable,
@@ -3972,8 +4320,10 @@ impl Checker {
                 span,
             ));
         }
+        let mut arg_regions = Vec::with_capacity(args.len());
         for (argument, parameter_ty) in args.iter_mut().zip(&signature.params[1..]) {
-            self.check_expr(argument, Some(*parameter_ty))?;
+            let argument_ty = self.check_expr(argument, Some(erase_top_region(*parameter_ty)))?;
+            arg_regions.push(top_region(argument_ty));
         }
         let expected_receiver = signature.params[0];
         let depth = deref_types.len();
@@ -3998,7 +4348,7 @@ impl Checker {
                         deref.ty = *ty;
                         node = deref;
                     }
-                    if node.ty != expected_receiver {
+                    if !types_compatible_ignoring_region(node.ty, expected_receiver) {
                         return Err(Diagnostic::new(
                             format!(
                                 "expected `{}`, found `{}`",
@@ -4013,7 +4363,7 @@ impl Checker {
             Receiver::Shared | Receiver::Mutable => {
                 let expected_mutable = receiver_kind == Receiver::Mutable;
                 if depth == 0 {
-                    if receiver_ty == expected_receiver {
+                    if types_compatible_ignoring_region(receiver_ty, expected_receiver) {
                         // Already the required reference.
                     } else if receiver_ty == entry.target {
                         if expected_mutable {
@@ -4022,6 +4372,9 @@ impl Checker {
                             })?;
                         }
                         let receiver_node_span = node.span;
+                        // The synthesized borrow carries the place's real
+                        // region so call-site lifetime binding sees it.
+                        let place_region = self.borrow_region(&node);
                         let mut borrowed = Expr::new(
                             ExprKind::Ref {
                                 mutable: expected_mutable,
@@ -4029,7 +4382,7 @@ impl Checker {
                             },
                             receiver_node_span,
                         );
-                        borrowed.ty = expected_receiver;
+                        borrowed.ty = set_top_region(expected_receiver, place_region);
                         node = borrowed;
                     } else {
                         return Err(Diagnostic::new(
@@ -4081,6 +4434,20 @@ impl Checker {
             }
         }
 
+        // Bind the method's lifetime regions: the receiver occupies
+        // `params[0]` and each argument binds its parameter's region.
+        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
+        self.bind_call_region(
+            &mut bindings,
+            signature.params[0],
+            top_region(node.ty),
+            span,
+        )?;
+        for (parameter_ty, arg_region) in signature.params[1..].iter().zip(arg_regions) {
+            self.bind_call_region(&mut bindings, *parameter_ty, arg_region, span)?;
+        }
+        let ret = substitute_ret_region(signature.ret, &bindings);
+
         let old_args = core::mem::take(args);
         let mut call_args = Vec::with_capacity(1 + old_args.len());
         call_args.push(node);
@@ -4089,7 +4456,7 @@ impl Checker {
             callee: entry.function_key.clone(),
             args: call_args,
         });
-        Ok(signature.ret)
+        Ok(ret)
     }
 
     /// Validates a `__format(fd, "fmt", args...)` call: the format string must
@@ -4319,15 +4686,40 @@ impl Checker {
                 span,
             ));
         }
+        // Trait method signatures have no declared lifetimes, but elided
+        // regions still need interning. The dyn receiver carries no region,
+        // so an elided return on a `&self`/`&mut self` method gets a fresh
+        // region that remains unbound (Temp) at the call — conservative.
+        let saved_lifetimes = core::mem::take(&mut self.env.current_lifetimes);
+        self.env.used_regions.clear();
         let empty: BTreeMap<String, Ty> = BTreeMap::new();
-        for (argument, param) in args.iter_mut().zip(&signature.params) {
-            let expected = self.env.resolve(&trait_def.module, &param.ty, &empty)?;
-            self.check_expr(argument, Some(expected))?;
+        let mut param_tys = Vec::with_capacity(signature.params.len());
+        for param in &signature.params {
+            param_tys.push(self.env.resolve(&trait_def.module, &param.ty, &empty)?);
         }
-        let ret = match &signature.ret {
+        let mut ret = match &signature.ret {
             Some(ty) => self.env.resolve(&trait_def.module, ty, &empty)?,
             None => Ty::Unit,
         };
+        if matches!(
+            signature.receiver,
+            Some(Receiver::Shared) | Some(Receiver::Mutable)
+        ) && let Some(region) = top_region_mut(&mut ret)
+            && *region == Region::Infer
+        {
+            let id = self.env.fresh_region("_");
+            *region = Region::Named(id);
+        }
+        self.env
+            .elide_lifetimes(&mut param_tys, &mut ret, false, span)?;
+        self.env.used_regions.clear();
+        self.env.current_lifetimes = saved_lifetimes;
+        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
+        for (argument, parameter_ty) in args.iter_mut().zip(&param_tys) {
+            let argument_ty = self.check_expr(argument, Some(erase_top_region(*parameter_ty)))?;
+            self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument_ty), span)?;
+        }
+        let ret = substitute_ret_region(ret, &bindings);
         let old_receiver =
             core::mem::replace(receiver, Box::new(Expr::new(ExprKind::Int(0), span)));
         let old_args = core::mem::take(args);
@@ -4370,14 +4762,16 @@ impl Checker {
                 if init_ty.is_borrow() {
                     self.promote_loans(loans_start, self.scopes.len());
                 }
-                let resolved = declared.unwrap_or(init_ty);
+                let mut resolved = declared.unwrap_or(init_ty);
+                // An elided region in a `let` annotation adopts the
+                // initializer's region.
+                if let Some(region) = top_region_mut(&mut resolved)
+                    && *region == Region::Infer
+                {
+                    *region = top_region(init_ty).unwrap_or(Region::Temp);
+                }
                 let id = self.next_var_id;
                 self.next_var_id += 1;
-                let prov = if resolved.is_borrow() {
-                    self.expr_prov(init)
-                } else {
-                    Prov::Local(id)
-                };
                 let scope = self.scopes.last_mut().expect("a scope is open");
                 if scope
                     .insert(
@@ -4386,7 +4780,6 @@ impl Checker {
                             ty: resolved,
                             mutable: *mutable,
                             id,
-                            prov,
                         },
                     )
                     .is_some()
@@ -4445,19 +4838,10 @@ impl Checker {
                     && let ExprKind::Var(holder) = &target.kind
                 {
                     let holder = holder.clone();
-                    let prov = self.expr_prov(value);
                     for loan in &mut self.loans[loans_start..] {
                         if loan.region == LoanRegion::Scope {
                             loan.holder = Some(holder.clone());
                         }
-                    }
-                    if let Some(var) = self
-                        .scopes
-                        .iter_mut()
-                        .rev()
-                        .find_map(|scope| scope.get_mut(&holder))
-                    {
-                        var.prov = prov;
                     }
                 }
                 Ok(Flow::FallsThrough)
@@ -4492,7 +4876,6 @@ impl Checker {
                 let mut bindings = Vec::new();
                 let mut seen = BTreeMap::new();
                 self.check_pattern(pattern, scrutinee_ty, &mut bindings, &mut seen)?;
-                let scrutinee_prov = self.expr_prov(scrutinee);
                 self.push_scope();
                 {
                     let scope = self.scopes.last_mut().expect("a scope is open");
@@ -4505,11 +4888,6 @@ impl Checker {
                                 ty: *ty,
                                 mutable: false,
                                 id,
-                                prov: if ty.is_borrow() {
-                                    scrutinee_prov
-                                } else {
-                                    Prov::Local(id)
-                                },
                             },
                         );
                     }
@@ -4545,7 +4923,6 @@ impl Checker {
                 let mut bindings = Vec::new();
                 let mut seen = BTreeMap::new();
                 self.check_pattern(pattern, scrutinee_ty, &mut bindings, &mut seen)?;
-                let scrutinee_prov = self.expr_prov(scrutinee);
                 self.push_scope();
                 {
                     let scope = self.scopes.last_mut().expect("a scope is open");
@@ -4558,11 +4935,6 @@ impl Checker {
                                 ty: *ty,
                                 mutable: false,
                                 id,
-                                prov: if ty.is_borrow() {
-                                    scrutinee_prov
-                                } else {
-                                    Prov::Local(id)
-                                },
                             },
                         );
                     }
@@ -4623,7 +4995,6 @@ impl Checker {
                             ty: loop_ty,
                             mutable: false,
                             id,
-                            prov: Prov::Local(id),
                         },
                     );
                 }
@@ -4663,27 +5034,33 @@ impl Checker {
             } => {
                 match value {
                     Some(expr) => {
-                        let current_ret = self.current_ret;
-                        let value_ty = self.check_expr(expr, Some(current_ret))?;
-                        // A returned reference must provably derive from a
-                        // borrow-typed parameter or a static item; references
-                        // to locals or temporaries cannot escape the frame.
-                        if matches!(current_ret, Ty::Ref { .. }) && value_ty != Ty::Never {
-                            match self.expr_prov(expr) {
-                                Prov::Param(_) | Prov::Static => {}
-                                Prov::Local(_) => {
+                        // Check against the return type with its top-level
+                        // region erased so expected-type inference still
+                        // applies, then enforce the region separately: a
+                        // returned reference to a local or temporary gets a
+                        // dedicated diagnostic.
+                        let erased_ret = set_top_region(self.current_ret, Region::Infer);
+                        let value_ty = self.check_expr(expr, Some(erased_ret))?;
+                        if value_ty != Ty::Never
+                            && let Some((value_region, _, _)) =
+                                same_borrow_shape(value_ty, self.current_ret)
+                        {
+                            match value_region {
+                                Region::Local => {
                                     return Err(Diagnostic::new(
                                         "cannot return a reference to a local variable",
                                         expr.span,
                                     ));
                                 }
-                                Prov::Temp => {
+                                Region::Temp => {
                                     return Err(Diagnostic::new(
                                         "cannot return a reference to a temporary value",
                                         expr.span,
                                     ));
                                 }
+                                _ => {}
                             }
+                            self.expect_type(value_ty, self.current_ret, expr.span)?;
                         }
                     }
                     None => {
@@ -5110,7 +5487,7 @@ impl Checker {
                 let element_ty = self.env.type_table[actual_element as usize];
                 self.unify_type(module, template_params, substitutions, element, element_ty)
             }
-            TypeExprKind::Ref { mutable, inner } => {
+            TypeExprKind::Ref { mutable, inner, .. } => {
                 let Ty::Ref {
                     inner: actual_inner,
                     mutable: actual_mutable,
@@ -5137,7 +5514,9 @@ impl Checker {
                 let inner_ty = self.env.type_table[actual_inner as usize];
                 self.unify_type(module, template_params, substitutions, inner, inner_ty)
             }
-            TypeExprKind::Slice { mutable, element } => {
+            TypeExprKind::Slice {
+                mutable, element, ..
+            } => {
                 // A slice parameter accepts either an actual slice or `&array`,
                 // which the checker coerces to a slice once the element type is
                 // known.
@@ -5271,6 +5650,12 @@ impl Checker {
         if expr.ty == expected || expr.ty == Ty::Never {
             return Ok(());
         }
+        if let Some((actual_region, expected_region, mutable)) =
+            same_borrow_shape(expr.ty, expected)
+            && self.region_compatible(actual_region, expected_region, mutable)
+        {
+            return Ok(());
+        }
         if let (
             Ty::Slice {
                 element, mutable, ..
@@ -5290,7 +5675,10 @@ impl Checker {
             } = inner_ty
                 && array_element == element
             {
-                expr.ty = expected;
+                // Preserve the borrow's region across the `&array` to
+                // `&[T]` coercion.
+                let region = top_region(expr.ty).unwrap_or(Region::Infer);
+                expr.ty = set_top_region(expected, region);
                 return Ok(());
             }
         }
@@ -5368,6 +5756,9 @@ impl Checker {
                 }
             }
         }
+        let lifetimes = self
+            .env
+            .begin_signature_lifetimes(&template.lifetime_params);
         let mut params = Vec::with_capacity(template.params.len());
         for param in &template.params {
             let ty = self
@@ -5381,7 +5772,7 @@ impl Checker {
             }
             params.push(ty);
         }
-        let ret = match &template.ret {
+        let mut ret = match &template.ret {
             Some(ty) => {
                 let resolved = self.env.resolve(&template.module, ty, &substitutions)?;
                 if resolved.is_borrow() && !matches!(resolved, Ty::Ref { .. }) {
@@ -5394,11 +5785,14 @@ impl Checker {
             }
             None => Ty::Unit,
         };
-        let ret_params = ret_param_mask(&params, ret);
+        self.env
+            .elide_lifetimes(&mut params, &mut ret, false, template.name_span)?;
+        self.env
+            .finish_signature_lifetimes(&lifetimes, template.name_span)?;
         let signature = FnSig {
             params,
             ret,
-            ret_params,
+            lifetimes,
         };
         if signature.argument_words() > MAX_ARGUMENT_WORDS {
             return Err(Diagnostic::new(
@@ -5502,18 +5896,31 @@ impl Checker {
                 ));
             }
         }
-        let type_arguments: Vec<Ty> = template
-            .type_params
-            .iter()
-            .map(|param| substitutions[&param.name])
-            .collect();
+        // Borrow regions inside inferred type arguments (`identity(&x)`
+        // instantiates `T` at `&i64`) are call-site facts, not signature
+        // facts: normalize them to fresh named regions so the instance body
+        // checks consistently; each call binds them to the argument's real
+        // region.
+        let mut type_arguments = Vec::with_capacity(template.type_params.len());
+        for param in &template.type_params {
+            let mut argument = substitutions[&param.name];
+            if let Some(region) = top_region_mut(&mut argument)
+                && matches!(region, Region::Local | Region::Temp | Region::Infer)
+            {
+                let id = self.env.fresh_region("_");
+                *region = Region::Named(id);
+            }
+            type_arguments.push(argument);
+        }
         let (concrete_key, signature) =
             self.instantiate_function(template_key, &type_arguments, span)?;
+        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
         for (argument, parameter_ty) in args.iter_mut().zip(&signature.params) {
-            self.coerce_checked_value(argument, *parameter_ty)?;
+            self.coerce_checked_value(argument, erase_top_region(*parameter_ty))?;
+            self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument.ty), span)?;
         }
         *callee = concrete_key;
-        Ok(signature.ret)
+        Ok(substitute_ret_region(signature.ret, &bindings))
     }
 
     /// Resolves `Enum::Variant` when `Enum` names a generic enum template.
@@ -5943,12 +6350,24 @@ impl Checker {
                                 span,
                             ));
                         }
+                        // Bind the callee's lifetime parameters to the
+                        // regions of the corresponding arguments; named
+                        // parameter regions are erased for the per-argument
+                        // check and enforced here instead.
+                        let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
                         for (argument, expected_argument) in args.iter_mut().zip(&signature.params)
                         {
-                            self.check_expr(argument, Some(*expected_argument))?;
+                            let argument_ty = self
+                                .check_expr(argument, Some(erase_top_region(*expected_argument)))?;
+                            self.bind_call_region(
+                                &mut bindings,
+                                *expected_argument,
+                                top_region(argument_ty),
+                                span,
+                            )?;
                         }
                         *callee = canonical;
-                        Ok(signature.ret)
+                        Ok(substitute_ret_region(signature.ret, &bindings))
                     }
                     Some(ValueTarget::GenericFunction(template)) => self
                         .instantiate_generic_function_call(&template, callee, args, expected, span),
@@ -6462,6 +6881,8 @@ impl Checker {
                 }
                 // `&array` in a slice-typed context builds a fat pointer
                 // (data pointer, length); otherwise it is a `&T` reference.
+                // The slice keeps the borrow's real region, not the expected
+                // type's (which may be an erased `Infer`).
                 if let Some(
                     expected_ty @ Ty::Slice {
                         element,
@@ -6476,7 +6897,8 @@ impl Checker {
                     && array_element == element
                     && *mutable == slice_mutable
                 {
-                    return Ok(expected_ty);
+                    let region = self.borrow_region(inner);
+                    return Ok(set_top_region(expected_ty, region));
                 }
                 // `&value` in a `&dyn Trait` context builds a fat pointer
                 // (data pointer, vtable pointer).
@@ -6502,7 +6924,8 @@ impl Checker {
                     self.dyn_vtables.insert((trait_index, inner_ty), methods);
                     return Ok(expected_ty);
                 }
-                make_ref_type(&mut self.env.type_table, inner_ty, *mutable, span)
+                let region = self.borrow_region(inner);
+                make_ref_type(&mut self.env.type_table, inner_ty, *mutable, region, span)
             }
             ExprKind::Len { base } => {
                 let base_ty = self.check_expr(base, None)?;
@@ -7084,7 +7507,6 @@ impl Checker {
                             ty: *ty,
                             mutable: false,
                             id,
-                            prov: Prov::Local(id),
                         },
                     );
                 }
@@ -8651,11 +9073,11 @@ enum Payload { Data([i64; 2]), Empty }",
             .message
             .contains("expected an integer, found `&i64`"));
         assert!(
-            error("fn f() -> &i64 { let x = 1; return &x; } fn main() {}")
+            error("fn f() -> &'static i64 { let x = 1; return &x; } fn main() {}")
                 .message
                 .contains("cannot return a reference to a local variable")
         );
-        assert!(error("fn f() -> &i64 { return &1; } fn main() {}")
+        assert!(error("fn f() -> &'static i64 { return &1; } fn main() {}")
             .message
             .contains("cannot return a reference to a temporary value"));
         assert!(error("struct S { r: &i64 } fn main() {}")
@@ -9292,7 +9714,7 @@ fn main() -> i64 {
                 .contains("cannot infer type parameter `T`")
         );
         // A generic identity instantiated at a reference type returns a
-        // parameter-derived reference, which provenance tracking allows.
+        // reference whose region binds to the argument's at the call site.
         analyze_source(
             "fn identity<T>(value: T) -> T { return value; } fn main() { let x = 1; let r = identity(&x); let v = *r; }",
         )
@@ -9942,31 +10364,44 @@ fn main() -> i64 {
         analyze_source(
             "fn wrap(r: &i64) -> &i64 { return id(r); } fn id(r: &i64) -> &i64 { return r; } fn main() { let x = 1; let r = wrap(&x); let v = *r; }",
         )
-        .expect("call-propagated provenance checks");
+        .expect("region propagation through a call checks");
         analyze_source(
             "struct S { x: i64 } fn get(s: &S) -> &i64 { return &s.x; } fn main() { let s = S { x: 1 }; let r = get(&s); let v = *r; }",
         )
         .expect("field borrow through a parameter checks");
         analyze_source(
-            "static X: i64 = 5; fn get() -> &i64 { return &X; } fn main() { let r = get(); let v = *r; }",
+            "static X: i64 = 5; fn get() -> &'static i64 { return &X; } fn main() { let r = get(); let v = *r; }",
         )
         .expect("static-derived reference return checks");
         analyze_source(
             "struct P { x: i64 } impl P { fn get(&self) -> &i64 { return &self.x; } } fn main() { let p = P { x: 1 }; let r = p.get(); let v = *r; }",
         )
         .expect("method reference return checks");
-        assert!(error("fn f(x: i64) -> &i64 { return &x; } fn main() {}")
-            .message
-            .contains("cannot return a reference to a local variable"));
-        assert!(error("fn f() -> &i64 { return &1; } fn main() {}")
+        analyze_source(
+            "fn first<'a, 'b>(a: &'a i64, b: &'b i64) -> &'a i64 { return a; } fn main() { let x = 1; let y = 2; let r = first(&x, &y); let v = *r; }",
+        )
+        .expect("explicit lifetime parameters check");
+        analyze_source(
+            "fn pick<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; } fn wrap<'a, 'b>(a: &'a i64, b: &'b i64) -> &'a i64 { return pick(a, a); } fn main() {}",
+        )
+        .expect("same-region arguments bind one lifetime");
+        assert!(
+            error("fn f(x: i64) -> &'static i64 { return &x; } fn main() {}")
+                .message
+                .contains("cannot return a reference to a local variable")
+        );
+        assert!(error("fn f() -> &'static i64 { return &1; } fn main() {}")
             .message
             .contains("cannot return a reference to a temporary value"));
-        // Two candidate parameter provenances disagree, so the call result
-        // is unprovable and cannot be returned from an enclosing function.
+        // `-> &i64` with no input lifetime is rejected like Rust's E0106.
+        assert!(error("fn f() -> &i64 { return &1; } fn main() {}")
+            .message
+            .contains("missing lifetime specifier"));
+        // Two parameters with different lifetimes cannot feed one `'a`.
         assert!(
-            error("fn pick(a: &i64, b: &i64) -> &i64 { return a; } fn wrap(a: &i64, b: &i64) -> &i64 { return pick(a, b); } fn main() {}")
+            error("fn pick<'a>(a: &'a i64, b: &'a i64) -> &'a i64 { return a; } fn wrap<'a, 'b>(a: &'a i64, b: &'b i64) -> &'a i64 { return pick(a, b); } fn main() {}")
                 .message
-                .contains("cannot return a reference")
+                .contains("incompatible regions")
         );
         // Slice and trait-object returns remain rejected.
         assert!(

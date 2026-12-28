@@ -15,6 +15,9 @@ use crate::diag::{Diagnostic, Span};
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum TokenKind {
     Ident(String),
+    /// A lifetime name such as `'a`, `'static`, or `'_`; the `String` holds
+    /// the name without the leading quote.
+    Lifetime(String),
     Int(u64),
     Str(String),
     Fn,
@@ -86,6 +89,7 @@ impl TokenKind {
     pub fn describe(&self) -> &'static str {
         match self {
             TokenKind::Ident(_) => "identifier",
+            TokenKind::Lifetime(_) => "lifetime",
             TokenKind::Int(_) => "integer literal",
             TokenKind::Str(_) => "string literal",
             TokenKind::Fn => "`fn`",
@@ -198,6 +202,7 @@ impl Lexer<'_> {
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.identifier(),
                 b'0'..=b'9' => self.number()?,
                 b'"' => self.string()?,
+                b'\'' => self.lifetime()?,
                 _ => self.punctuation()?,
             }
         }
@@ -263,6 +268,27 @@ impl Lexer<'_> {
             _ => TokenKind::Ident(String::from(text)),
         };
         self.push(kind, start);
+    }
+
+    fn lifetime(&mut self) -> Result<(), Diagnostic> {
+        let start = self.position;
+        self.position += 1;
+        let name_start = self.position;
+        while self
+            .byte()
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            self.position += 1;
+        }
+        if self.position == name_start {
+            return Err(Diagnostic::new(
+                "expected a lifetime name after `'`",
+                Span::new_in_file(self.file, start, self.position),
+            ));
+        }
+        let name = String::from(&self.source[name_start..self.position]);
+        self.push(TokenKind::Lifetime(name), start);
+        Ok(())
     }
 
     fn number(&mut self) -> Result<(), Diagnostic> {

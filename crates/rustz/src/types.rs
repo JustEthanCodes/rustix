@@ -6,6 +6,7 @@
 //! width. Every integer operation produces a canonical result, so comparisons,
 //! division, and shifts only need the operation's width and signedness.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -114,6 +115,28 @@ impl IntType {
     }
 }
 
+/// Lifetime region attached to reference and slice types. Regions make
+/// lifetime checking type-directed: two `&'a i64` and `&'b i64` are different
+/// types, `&'static` coerces to any shared region, and `Infer` marks an
+/// elided region in a `let` annotation that adopts the initializer's region.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Region {
+    /// `'static`, or a borrow of a static item.
+    Static,
+    /// A borrow of a local's storage. All locals in a function share this
+    /// approximation: locals never outlive the frame, so their borrows are
+    /// mutually compatible but cannot escape through a return.
+    Local,
+    /// A bound lifetime — a declared `'a` or an elided input region —
+    /// interned to a unique id. Equality is by id.
+    Named(u32),
+    /// An elided region in a `let` annotation; unifies with the
+    /// initializer's region.
+    Infer,
+    /// A borrow of a temporary (rvalue materialization).
+    Temp,
+}
+
 /// A rustz value type.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Ty {
@@ -145,19 +168,23 @@ pub enum Ty {
         words: usize,
     },
     /// A one-word pointer to a value: index of the pointee type in the type
-    /// table, the pointee's word count, and whether the reference is mutable.
+    /// table, the pointee's word count, whether the reference is mutable, and
+    /// its lifetime region.
     Ref {
         inner: u32,
         inner_words: usize,
         mutable: bool,
+        region: Region,
     },
     /// A two-word fat pointer `(data pointer, length)` to a contiguous
     /// sequence: index of the element type in the type table, the element's
-    /// word count, and whether elements may be written through it.
+    /// word count, whether elements may be written through it, and its
+    /// lifetime region.
     Slice {
         element: u32,
         element_words: usize,
         mutable: bool,
+        region: Region,
     },
     /// A two-word fat pointer `(data pointer, vtable pointer)` to a trait
     /// object: index into the trait table and whether mutable access is
@@ -237,28 +264,10 @@ impl Ty {
 pub struct FnSig {
     pub params: Vec<Ty>,
     pub ret: Ty,
-    /// Bitmask over `params` marking which borrowed parameters the return
-    /// value may derive its provenance from. Only meaningful when `ret` is a
-    /// plain `Ty::Ref`; computed as "every borrowed parameter" because rustz
-    /// has no lifetime parameters yet, so callers must unify the candidate
-    /// provenances. A zero mask on a reference return means the value can
-    /// only come from a static item.
-    pub ret_params: u32,
-}
-
-/// Computes [`FnSig::ret_params`]: the set of borrowed parameter positions a
-/// reference return may derive from.
-pub fn ret_param_mask(params: &[Ty], ret: Ty) -> u32 {
-    if !matches!(ret, Ty::Ref { .. }) {
-        return 0;
-    }
-    let mut mask = 0u32;
-    for (index, ty) in params.iter().enumerate() {
-        if ty.is_borrow() && index < 32 {
-            mask |= 1 << index;
-        }
-    }
-    mask
+    /// Lifetime parameters declared on the function, mapping each `'name` to
+    /// its interned [`Region::Named`] id. Used to resolve `'a` annotations in
+    /// the body and to validate that every declared lifetime is used.
+    pub lifetimes: BTreeMap<String, u32>,
 }
 
 impl FnSig {
@@ -381,22 +390,22 @@ pub fn builtin_signature(name: &str) -> Option<FnSig> {
         "__write" => FnSig {
             params: alloc::vec![Ty::I64, Ty::Str],
             ret: Ty::I64,
-            ret_params: 0,
+            lifetimes: BTreeMap::new(),
         },
         "__write_byte" => FnSig {
             params: alloc::vec![Ty::I64, Ty::I64],
             ret: Ty::I64,
-            ret_params: 0,
+            lifetimes: BTreeMap::new(),
         },
         "__exit" => FnSig {
             params: alloc::vec![Ty::I64],
             ret: Ty::Never,
-            ret_params: 0,
+            lifetimes: BTreeMap::new(),
         },
         "__syscall6" => FnSig {
             params: alloc::vec![Ty::I64; 7],
             ret: Ty::I64,
-            ret_params: 0,
+            lifetimes: BTreeMap::new(),
         },
         _ => return None,
     };
