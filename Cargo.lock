@@ -99,6 +99,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix-diskutil"
+version = "0.1.0"
+dependencies = [
+ "librustix",
+]
+
+[[package]]
 name = "rustix-du"
 version = "0.1.0"
 dependencies = [

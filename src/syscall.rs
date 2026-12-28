@@ -21,8 +21,9 @@ pub const ABI_MAJOR: u16 = 1;
 /// (48), terminal_ctrl_c_pending (49), kill targeting a process group via a
 /// negative pid, and the `open` append flag. Syscall 50 adds
 /// spawn_path_argv_remap_close_unmapped as an additive extension under
-/// reported ABI 1.11; see `docs/architecture/syscall-abi.md`.
-pub const ABI_MINOR: u16 = 11;
+/// reported ABI 1.11; ABI minor 12 adds the bounded disk-management calls
+/// (51–54); see `docs/architecture/syscall-abi.md`.
+pub const ABI_MINOR: u16 = 12;
 pub const ABI_VERSION: u64 = (ABI_MAJOR as u64) << 16 | ABI_MINOR as u64;
 pub const MAX_WRITE_BYTES: u64 = 4096;
 /// Maximum bytes one `read` (syscall 13) accepts, mirroring `write`.
@@ -113,6 +114,11 @@ pub mod number {
     pub const SPAWN_PATH_ARGV_REMAP: u64 = 48;
     pub const TERMINAL_CTRL_C_PENDING: u64 = 49;
     pub const SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED: u64 = 50;
+    // ABI v1.12 disk-management additions (`diskutil` backing calls).
+    pub const DISK_LIST: u64 = 51;
+    pub const DISK_INFO: u64 = 52;
+    pub const DISK_MOUNT: u64 = 53;
+    pub const DISK_FORMAT: u64 = 54;
 }
 
 /// Bytes per `list_directory` record: name[32], kind u8, reserved[7], size u64 LE.
@@ -144,6 +150,41 @@ pub const METADATA_RESULT_BYTES: usize = 32;
 pub const METADATA_KIND_FILE: u8 = 0;
 /// `metadata` kind byte for a directory.
 pub const METADATA_KIND_DIRECTORY: u8 = 1;
+/// Bytes per `disk_info`/`disk_list` record (fixed 304-byte wire record;
+/// see `docs/architecture/syscall-abi.md`).
+pub const DISK_INFO_BYTES: usize = 304;
+/// Maximum disks reported by `disk_list` (managed + unmanaged slots).
+pub const MAX_DISKS: usize = crate::storage::MAX_REPORTED_DISKS;
+/// Maximum `disk_list` result capacity in bytes.
+pub const MAX_DISK_LIST_BYTES: u64 = (MAX_DISKS * DISK_INFO_BYTES) as u64;
+/// Explicit confirmation value required by `disk_format` (ASCII `RDSKFMAT`
+/// little-endian). Passing anything else fails decode with `InvalidArgument`
+/// before any device access.
+pub const DISK_FORMAT_CONFIRM: u64 = u64::from_le_bytes(*b"RDSKFMAT");
+/// `disk_info` flag bit: the device accepts writes.
+pub const DISK_FLAG_WRITABLE: u32 = 1 << 0;
+/// `disk_info` flag bit: the device supports flush.
+pub const DISK_FLAG_FLUSH: u32 = 1 << 1;
+/// `disk_info` flag bit: this volume is the boot root mounted at `/`.
+pub const DISK_FLAG_BOOT_ROOT: u32 = 1 << 2;
+/// `disk_info` filesystem kind: no filesystem detected.
+pub const DISK_FS_NONE: u32 = 0;
+/// `disk_info` filesystem kind: RWFS checkpoint volume.
+pub const DISK_FS_RWFS: u32 = 1;
+/// `disk_info` filesystem kind: non-blank device with unrecognized data.
+pub const DISK_FS_FOREIGN: u32 = 2;
+/// `disk_info` state: device present, no filesystem (format-eligible).
+pub const DISK_STATE_UNFORMATTED: u32 = 0;
+/// `disk_info` state: RWFS volume present, not mounted.
+pub const DISK_STATE_FORMATTED_UNMOUNTED: u32 = 1;
+/// `disk_info` state: RWFS volume mounted at a directory.
+pub const DISK_STATE_MOUNTED: u32 = 2;
+/// `disk_info` state: detected but unusable (init failed, read-only, or no
+/// flush support).
+pub const DISK_STATE_UNSUPPORTED: u32 = 3;
+/// `disk_info` state: excess device beyond the managed capacity; reported
+/// but never driven by the kernel.
+pub const DISK_STATE_UNMANAGED: u32 = 4;
 /// Bytes per `list_processes` record: pid u64 LE, parent pid u64 LE,
 /// state u8 (0 = running, 1 = exited), reserved[7].
 pub const PROCESS_RECORD_BYTES: usize = 24;
@@ -191,6 +232,11 @@ pub enum SyscallError {
     // Appended for ABI v1.11 pipe semantics; stable and never reused.
     WouldBlock = 19,
     BrokenPipe = 20,
+    // Appended for ABI v1.12 disk management; stable and never reused.
+    /// Disk already mounted elsewhere / format target is mounted.
+    DeviceBusy = 21,
+    /// Mount target carries no RWFS filesystem.
+    NotFormatted = 22,
 }
 
 impl SyscallError {
@@ -551,6 +597,28 @@ pub enum SyscallRequest {
         close_unmapped: bool,
     },
     TerminalCtrlCPending,
+    /// `disk_list`: copy up to `capacity` bytes of fixed disk records into
+    /// the caller buffer; returns the record byte count written.
+    DiskList {
+        user_buffer: u64,
+        capacity: usize,
+    },
+    /// `disk_info`: write one fixed record for disk `index`.
+    DiskInfo {
+        index: u64,
+        result_address: u64,
+    },
+    /// `disk_mount`: mount formatted disk `index` at the NUL-terminated
+    /// absolute path `mountpoint_address`.
+    DiskMount {
+        index: u64,
+        mountpoint_address: u64,
+    },
+    /// `disk_format`: destructively format disk `index` as RWFS. Decode
+    /// already enforced the explicit confirmation value.
+    DiskFormat {
+        index: u64,
+    },
 }
 
 /// Wire layout written by `verify_credentials` on success (12 bytes).
@@ -1230,6 +1298,46 @@ pub const fn decode_syscall(
             })
         }
         number::TERMINAL_CTRL_C_PENDING => Ok(SyscallRequest::TerminalCtrlCPending),
+        number::DISK_LIST => {
+            let capacity = arguments.rsi as usize;
+            if arguments.rdi == 0
+                || capacity == 0
+                || capacity > MAX_DISK_LIST_BYTES as usize
+                || !capacity.is_multiple_of(DISK_INFO_BYTES)
+            {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::DiskList {
+                user_buffer: arguments.rdi,
+                capacity,
+            })
+        }
+        number::DISK_INFO => {
+            if arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::DiskInfo {
+                index: arguments.rdi,
+                result_address: arguments.rsi,
+            })
+        }
+        number::DISK_MOUNT => {
+            if arguments.rsi == 0 {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::DiskMount {
+                index: arguments.rdi,
+                mountpoint_address: arguments.rsi,
+            })
+        }
+        number::DISK_FORMAT => {
+            if arguments.rsi != DISK_FORMAT_CONFIRM {
+                return Err(SyscallError::InvalidArgument);
+            }
+            Ok(SyscallRequest::DiskFormat {
+                index: arguments.rdi,
+            })
+        }
         _ => Err(SyscallError::NoSys),
     }
 }
@@ -1374,7 +1482,7 @@ mod tests {
 
     #[test]
     fn abi_version_and_syscall_numbers_are_stable() {
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
         assert_eq!(number::ABI_VERSION, 0);
         assert_eq!(number::EXIT, 1);
         assert_eq!(number::WRITE, 2);
@@ -2545,10 +2653,7 @@ mod tests {
             Err(SyscallError::TooBig)
         );
         assert_eq!(
-            decode_syscall(
-                number::SPAWN_PATH_ARGV_REMAP_CLOSE_UNMAPPED + 1,
-                EMPTY_ARGUMENTS
-            ),
+            decode_syscall(number::DISK_FORMAT + 1, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
     }
@@ -2819,9 +2924,9 @@ mod tests {
 
     #[test]
     fn unassigned_numbers_return_enosys() {
-        // 12–50 are assigned ABI v1.2–v1.11 numbers; 51 is unassigned.
+        // 12–54 are assigned ABI v1.2–v1.12 numbers; 55 is unassigned.
         assert_eq!(
-            decode_syscall(51, EMPTY_ARGUMENTS),
+            decode_syscall(55, EMPTY_ARGUMENTS),
             Err(SyscallError::NoSys)
         );
         assert_eq!(

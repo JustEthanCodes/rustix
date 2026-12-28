@@ -1020,6 +1020,10 @@ pub struct OpenFileDescription {
     pub backend: FileBackend,
     pub node: u64,
     pub node_generation: u64,
+    /// Managed disk slot owning the RWFS volume for `FileBackend::Rwfs`
+    /// descriptions (mount routing identity; survives `dup`/inheritance).
+    /// Zero for non-RWFS backends, which never route by volume.
+    pub volume: u32,
     pub offset: u64,
     pub readable: bool,
     pub writable: bool,
@@ -1505,6 +1509,23 @@ impl ProcessTable {
         readable: bool,
         writable: bool,
     ) -> Result<u64, ProcessTableError> {
+        self.open_file_with_volume(pid, backend, node, node_generation, 0, readable, writable)
+    }
+
+    /// [`Self::open_file_with_generation`] plus the managed disk slot that
+    /// owns the RWFS volume (`FileBackend::Rwfs` only; ignored otherwise).
+    /// Dispatch uses the slot to route reads/writes/seeks to the volume the
+    /// path resolved to at open time.
+    pub fn open_file_with_volume(
+        &mut self,
+        pid: ProcessId,
+        backend: FileBackend,
+        node: u64,
+        node_generation: u64,
+        volume: u32,
+        readable: bool,
+        writable: bool,
+    ) -> Result<u64, ProcessTableError> {
         if !readable && !writable {
             return Err(ProcessTableError::InvalidFileMode);
         }
@@ -1534,6 +1555,7 @@ impl ProcessTable {
                 backend,
                 node,
                 node_generation,
+                volume,
                 offset: 0,
                 readable,
                 writable,
@@ -1607,6 +1629,7 @@ impl ProcessTable {
                 backend: FileBackend::PipeRead,
                 node,
                 node_generation: 0,
+                volume: 0,
                 offset: 0,
                 readable: true,
                 writable: false,
@@ -1618,6 +1641,7 @@ impl ProcessTable {
                 backend: FileBackend::PipeWrite,
                 node,
                 node_generation: 0,
+                volume: 0,
                 offset: 0,
                 readable: false,
                 writable: true,
@@ -2680,6 +2704,7 @@ mod tests {
                 backend: FileBackend::Rwfs,
                 node: 7,
                 node_generation: 42,
+                volume: 0,
                 offset: 0,
                 readable: true,
                 writable: true,
@@ -2738,6 +2763,7 @@ mod tests {
                 backend: FileBackend::Rwfs,
                 node: 9,
                 node_generation: 0,
+                volume: 0,
                 offset: 0,
                 readable: true,
                 writable: false,

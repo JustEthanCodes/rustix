@@ -115,6 +115,10 @@ pub enum Error {
     AlreadyExists,
     WouldBlock,
     BrokenPipe,
+    /// Disk is already mounted elsewhere / format target is mounted.
+    DeviceBusy,
+    /// Mount target carries no RWFS filesystem.
+    NotFormatted,
     Unknown(i64),
     /// Local-only sentinel: a never-returning operation (exec, power)
     /// returned success, violating the kernel ABI contract.
@@ -162,6 +166,8 @@ impl From<rustix_user::SyscallError> for Error {
             rustix_user::SyscallError::AlreadyExists => Error::AlreadyExists,
             rustix_user::SyscallError::WouldBlock => Error::WouldBlock,
             rustix_user::SyscallError::BrokenPipe => Error::BrokenPipe,
+            rustix_user::SyscallError::DeviceBusy => Error::DeviceBusy,
+            rustix_user::SyscallError::NotFormatted => Error::NotFormatted,
             rustix_user::SyscallError::ResultOutOfRange => Error::Unknown(-1),
             rustix_user::SyscallError::Unknown(code) => Error::Unknown(code),
             rustix_user::SyscallError::ExecReturned => Error::ExecReturned,
@@ -192,6 +198,8 @@ impl core::fmt::Display for Error {
             Error::AlreadyExists => "file already exists",
             Error::WouldBlock => "operation would block",
             Error::BrokenPipe => "broken pipe",
+            Error::DeviceBusy => "device busy",
+            Error::NotFormatted => "filesystem not found",
             Error::Unknown(_) => "unknown syscall error",
             Error::ExecReturned => "operation returned unexpectedly",
         })
@@ -1817,6 +1825,64 @@ pub mod process {
     }
 }
 
+/// Disk management (syscalls 51–54, ABI 1.12). Scope is QEMU transitional
+/// virtio-blk whole-disk devices only: there is no partition table, no
+/// partition support, and no physical-hardware claim. `list`/`info` are
+/// open to all users; `mount` and `format` are root-authorized kernel-side.
+pub mod disk {
+    use super::Error;
+    use rustix_user;
+    pub use rustix_user::DiskInfo;
+
+    pub use rustix_user::{
+        DISK_FS_FOREIGN, DISK_FS_NONE, DISK_FS_RWFS, DISK_INFO_BYTES,
+        DISK_STATE_FORMATTED_UNMOUNTED, DISK_STATE_MOUNTED, DISK_STATE_UNFORMATTED,
+        DISK_STATE_UNMANAGED, DISK_STATE_UNSUPPORTED, MAX_DISKS,
+    };
+
+    /// List every reported disk (managed and unmanaged) into `disks`,
+    /// returning the number of records written. `disks` may be shorter
+    /// than [`MAX_DISKS`]; pass a full slice for the complete inventory.
+    pub fn list(disks: &mut [DiskInfo]) -> Result<usize, Error> {
+        if disks.is_empty() {
+            return Ok(0);
+        }
+        if disks.len() > MAX_DISKS {
+            return Err(Error::InvalidArgument);
+        }
+        let mut wire = [0u8; rustix_user::MAX_DISK_LIST_BYTES];
+        let capacity = disks.len() * DISK_INFO_BYTES;
+        let count = rustix_user::disk_list(&mut wire[..capacity])?;
+        for (index, disk) in disks.iter_mut().enumerate().take(count) {
+            *disk = DiskInfo::decode(&wire[index * DISK_INFO_BYTES..]).map_err(Error::from)?;
+        }
+        Ok(count)
+    }
+
+    /// Describe disk `index` (a stable per-boot `diskN` number).
+    pub fn info(index: u32) -> Result<DiskInfo, Error> {
+        let mut record = [0u8; DISK_INFO_BYTES];
+        rustix_user::disk_info(index, &mut record).map_err(Error::from)
+    }
+
+    /// Mount the formatted-but-unmounted disk `index` at `mountpoint`,
+    /// which must be an absolute path naming an existing directory. There
+    /// is no unmount in this ABI version.
+    pub fn mount(index: u32, mountpoint: &str) -> Result<(), Error> {
+        let (buffer, len) = super::path_buffer(mountpoint)?;
+        let path = core::ffi::CStr::from_bytes_with_nul(&buffer[..len + 1])
+            .map_err(|_| Error::InvalidArgument)?;
+        rustix_user::disk_mount(index, path).map_err(Error::from)
+    }
+
+    /// Destructively format disk `index` as RWFS. Root-only; mounted and
+    /// already-formatted disks are rejected before any device write. The
+    /// format is non-atomic on I/O failure.
+    pub fn format(index: u32) -> Result<(), Error> {
+        rustix_user::disk_format(index).map_err(Error::from)
+    }
+}
+
 /// Clock reads (syscall 42, ABI 1.10) and pure civil-calendar conversion
 /// for formatting wall-clock timestamps in UTC.
 pub mod time {
@@ -2378,7 +2444,7 @@ mod tests {
     #[test]
     fn abi_version_matches_the_lower_level_runtime() {
         assert_eq!(ABI_VERSION, rustix_user::ABI_VERSION);
-        assert_eq!(ABI_VERSION, 0x0001_000b);
+        assert_eq!(ABI_VERSION, 0x0001_000c);
     }
 
     #[test]
@@ -2408,6 +2474,10 @@ mod tests {
             (SyscallError::NoSpace, Error::NoSpace),
             (SyscallError::NotDirectory, Error::NotDirectory),
             (SyscallError::AlreadyExists, Error::AlreadyExists),
+            (SyscallError::WouldBlock, Error::WouldBlock),
+            (SyscallError::BrokenPipe, Error::BrokenPipe),
+            (SyscallError::DeviceBusy, Error::DeviceBusy),
+            (SyscallError::NotFormatted, Error::NotFormatted),
             (SyscallError::Unknown(-42), Error::Unknown(-42)),
         ];
         for (lower, expected) in cases {
