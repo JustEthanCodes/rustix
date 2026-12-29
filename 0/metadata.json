@@ -1,0 +1,45 @@
+{
+  "cli_version": "0.14.1",
+  "checkpoint_id": "01MB1KN2D5B4CY6YMN9H8F4DD4",
+  "session_id": "lydian-snowshoe",
+  "strategy": "manual-commit",
+  "created_at": "2026-12-29T19:15:27.005247Z",
+  "branch": "rustz-dev",
+  "checkpoints_count": 1,
+  "save_step_count": 1,
+  "files_touched": [
+    "crates/rustz/src/ast.rs",
+    "crates/rustz/src/check.rs",
+    "crates/rustz/src/parser.rs",
+    "docs/architecture/rustz.md",
+    "docs/roadmap/README.md"
+  ],
+  "agent": "Devin",
+  "model": "swe-2-flash-medium",
+  "turn_id": "334c531f4dd5",
+  "compact_transcript_start": 0,
+  "token_usage": {
+    "input_tokens": 237963,
+    "cache_creation_tokens": 0,
+    "cache_read_tokens": 158592,
+    "output_tokens": 372,
+    "api_call_count": 3
+  },
+  "redaction": {
+    "replacements": 20,
+    "layers": {
+      "betterleaks": 0,
+      "connection_string": 0,
+      "credential_key": 0,
+      "credential_value": 0,
+      "credentialed_uri": 0,
+      "entropy": 0,
+      "key_context": 20,
+      "provider_token": 0,
+      "shell_stdin": 0
+    }
+  },
+  "session_metrics": {
+    "turn_count": 4
+  }
+}
