@@ -344,7 +344,7 @@ impl Parser {
             }
             if matches!(self.kind(), TokenKind::Lifetime(_)) {
                 return Err(Diagnostic::new(
-                    "lifetime parameters are only supported on functions and methods in rustz 0.1",
+                    "lifetime parameters are only supported on functions, methods, structs, and enums in rustz 0.1",
                     self.span(),
                 ));
             }
@@ -492,26 +492,44 @@ impl Parser {
         }
     }
 
-    fn parse_generic_argument_list(&mut self) -> Result<(Vec<TypeExpr>, Span), Diagnostic> {
+    /// Parses a generic argument list in a type position: lifetime arguments
+    /// (`'a`, `'static`, `'_`) first, then type arguments. Returns both lists
+    /// and the closing `>` span.
+    fn parse_generic_argument_list(
+        &mut self,
+    ) -> Result<(Vec<String>, Vec<TypeExpr>, Span), Diagnostic> {
+        let mut lifetimes = Vec::new();
         let mut arguments = Vec::new();
         loop {
-            arguments.push(self.parse_type()?);
+            match self.kind().clone() {
+                TokenKind::Lifetime(name) => {
+                    if !arguments.is_empty() {
+                        return Err(Diagnostic::new(
+                            "lifetime arguments must precede type arguments",
+                            self.span(),
+                        ));
+                    }
+                    self.advance();
+                    lifetimes.push(name);
+                }
+                _ => arguments.push(self.parse_type()?),
+            }
             if self.eat(&TokenKind::Comma).is_some() {
                 if matches!(self.kind(), TokenKind::Gt | TokenKind::Shr) {
                     let end = self.expect_type_gt()?;
-                    return Ok((arguments, end));
+                    return Ok((lifetimes, arguments, end));
                 }
                 continue;
             }
             let end = self.expect_type_gt()?;
-            return Ok((arguments, end));
+            return Ok((lifetimes, arguments, end));
         }
     }
 
     fn parse_enum(&mut self) -> Result<EnumDef, Diagnostic> {
         self.expect(&TokenKind::Enum)?;
         let (name, name_span) = self.expect_ident()?;
-        let type_params = self.parse_type_parameters()?;
+        let (lifetime_params, type_params) = self.parse_function_generics()?;
         self.expect(&TokenKind::LBrace)?;
         let mut variants = Vec::new();
         loop {
@@ -547,6 +565,7 @@ impl Parser {
         Ok(EnumDef {
             module: String::new(),
             public: false,
+            lifetime_params,
             type_params,
             name,
             name_span,
@@ -557,7 +576,7 @@ impl Parser {
     fn parse_struct(&mut self) -> Result<StructDef, Diagnostic> {
         self.expect(&TokenKind::Struct)?;
         let (name, name_span) = self.expect_ident()?;
-        let type_params = self.parse_type_parameters()?;
+        let (lifetime_params, type_params) = self.parse_function_generics()?;
         self.expect(&TokenKind::LBrace)?;
         let mut fields = Vec::new();
         loop {
@@ -583,6 +602,7 @@ impl Parser {
         Ok(StructDef {
             module: String::new(),
             public: false,
+            lifetime_params,
             type_params,
             name,
             name_span,
@@ -834,9 +854,13 @@ impl Parser {
                 let (path, span) = self.parse_path_string()?;
                 if same_tag(self.kind(), &TokenKind::Lt) {
                     self.advance();
-                    let (arguments, end) = self.parse_generic_argument_list()?;
+                    let (lifetimes, arguments, end) = self.parse_generic_argument_list()?;
                     Ok(TypeExpr {
-                        kind: TypeExprKind::Generic { path, arguments },
+                        kind: TypeExprKind::Generic {
+                            path,
+                            lifetimes,
+                            arguments,
+                        },
                         span: span.cover(end),
                     })
                 } else {
@@ -2503,7 +2527,10 @@ fn nested(values: Pair<Maybe<i64>, [u8; 2]>, deep: Maybe<Maybe<i64>>) -> i64 { r
             alloc::vec!["T"]
         );
         let nested_param = &program.functions[1].params[0].ty;
-        let TypeExprKind::Generic { path, arguments } = &nested_param.kind else {
+        let TypeExprKind::Generic {
+            path, arguments, ..
+        } = &nested_param.kind
+        else {
             panic!("expected generic type");
         };
         assert_eq!(path, "Pair");

@@ -147,6 +147,8 @@ pub struct UseDecl {
 pub struct EnumDef {
     pub module: String,
     pub public: bool,
+    /// Lifetime parameters declared on the enum (`enum E<'a>`).
+    pub lifetime_params: Vec<String>,
     pub type_params: Vec<TypeParam>,
     pub name: String,
     pub name_span: Span,
@@ -165,6 +167,8 @@ pub struct VariantDef {
 pub struct StructDef {
     pub module: String,
     pub public: bool,
+    /// Lifetime parameters declared on the struct (`struct S<'a>`).
+    pub lifetime_params: Vec<String>,
     pub type_params: Vec<TypeParam>,
     pub name: String,
     pub name_span: Span,
@@ -231,9 +235,11 @@ pub struct TypeExpr {
 #[derive(Clone)]
 pub enum TypeExprKind {
     Named(String),
-    /// `Path<Arg1, Arg2>` in a type position.
+    /// `Path<'a, Arg1, Arg2>` in a type position: leading lifetime arguments
+    /// and type arguments, kept separate.
     Generic {
         path: String,
+        lifetimes: Vec<String>,
         arguments: Vec<TypeExpr>,
     },
     Array {

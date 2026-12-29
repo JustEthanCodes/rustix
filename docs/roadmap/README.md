@@ -705,7 +705,7 @@ milestones below sequence that work but do not claim it is small.
   references/slices, borrow/move checking for locals and aggregates,
   lifetime parameters on functions/structs/enums/traits, and `'static`.
   Prerequisite for compiling real-world Rust; largest single language gap.
-  First increments landed 2026-12-27/28 (351 host tests plus
+  First increments landed 2026-12-27/29 (352 host tests plus
   `just rustz-smoke`): lexical borrow checking with statement-region
   temporary loans promoted to last-use-expiring scope loans on place roots;
   provenance-based reference returns; lifetime parameters — `'a` syntax,
@@ -716,15 +716,19 @@ milestones below sequence that work but do not claim it is small.
   signature matching, region-carrying `&dyn` receivers, slice and
   trait-object returns, `&T`→`&dyn`/`&array`→`&[T]` coercion at every
   expected-type position, meet-based region binding (`Temp < Local <
-  Named < Static`), and move checking for `&mut`/`&mut [T]`/`&mut dyn`
-  bindings with implicit reborrow at `&mut` call arguments; and shared
-  `'static` borrows in struct fields and enum payloads with loan promotion
-  through aggregate initializers and move-aware loan re-holding (mutable or
-  non-`'static` aggregate borrows stay rejected until place-level move
-  tracking exists). Remaining: lifetime parameters on
-  structs/enums/traits/impls with aggregate reference storage, mutable
-  borrows in aggregates, full variance/subtyping (distinct named regions
-  never unify), higher-ranked lifetimes, and nested-region reasoning.
+  Named < Static`), place-level move tracking for `&mut`/`&mut [T]`/
+  `&mut dyn` bindings and aggregate fields, and borrow storage in
+  aggregates; and lifetime parameters on structs and enums
+  (`struct S<'a, T> { r: &'a T }`) with per-region-argument monomorphized
+  instances, literal/expected-type region inference, deep structural
+  region binding/substitution at call sites, and covariant region
+  compatibility (`Infer`/`'static`/rank subsumption in shared positions,
+  exact regions under `&mut`), which subsumed the `'static`-only
+  aggregate-borrow restriction. Remaining: lifetime parameters on
+  traits/impls (methods exist only on concrete instances such as
+  `impl S<'static>`), borrow fields in `const`/`static` initializers,
+  full variance (distinct named regions never unify), higher-ranked
+  lifetimes, and named-region bounds.
 - [ ] **RC-2 — heap allocation and owned types.** `Box<T>`, `Vec<T>`,
   `String`, and buffer formatting (`format!`-style) over a Rustix allocator
   shim; required before rustz can compile `alloc`-dependent code including

@@ -123,7 +123,11 @@ fits the kernel's 512-page image and mapping caps). That binary:
 Its allocator (`rustix_allocator.rs`) requests zeroed `mmap_region` chunks
 (64 KiB default, up to the 1 MiB per-call ABI limit) from the kernel as
 needed and retains them until the process exits; `dealloc` is a no-op for this
-short-lived compiler process.
+short-lived compiler process, with a 256 MiB total cap that turns unbounded
+growth into an allocation failure. The probe init spawns the compiler with
+the maximum allowed 32-page (128 KiB) stack: the recursive-descent pipeline
+needs well over 32 KiB for the generic-heavy on-Rustix sample, and 128 KiB is
+the spawn ABI's `MAX_SPAWN_STACK_PAGES` bound.
 
 The compiler core never uses `std`; `cargo check -p rustz --target
 x86_64-unknown-none` verifies that boundary, and the Rustix binary links only
@@ -281,9 +285,17 @@ is rejected with a diagnostic rather than silently approximated.
   bound lifetime — a declared `'a` or an elided input region interned to a
   unique id). Functions declare lifetime parameters as `fn f<'a, 'b>(...)`,
   annotate types as `&'a T`/`&'a mut T`/`&'a [T]`/`&'a dyn Trait`, and use
-  `'static`; lifetime parameters are allowed on functions and on trait/impl
-  methods (structs, enums, traits, and impls themselves reject them, as do
-  type parameters on methods). Elision follows Rust's rules: each elided
+  `'static`; lifetime parameters are allowed on functions, trait/impl
+  methods, structs, and enums (traits and impls themselves reject them, as
+  do type parameters on methods). Structs and enums may mix lifetime and
+  type parameters (`struct S<'a, T> { r: &'a T }`) and store borrows of any
+  region in fields and payloads: each concrete instance is a separate
+  monomorphized entry keyed by its region arguments (`S<'?local>`,
+  `S<'static>`, …), field `TypeExpr`s re-resolve per instance under the
+  instance's regions, and literals infer regions from their initializers
+  (`S { r: &x }` binds `'a` to `x`'s region; `let s: S<'a> = …`
+  annotations pin them; unconstrained parameters like a unit variant's
+  become `Infer`). Elision follows Rust's rules: each elided
   input region becomes a fresh named region, an elided return region takes
   the `&self`/`&mut self` receiver's region or the single distinct input
   region, and an undeterminable return region is a "missing lifetime
@@ -294,10 +306,20 @@ is rejected with a diagnostic rather than silently approximated.
   concrete regions resolve to the shorter one while two different named
   regions still conflict — and substitutes the bindings into the return
   type, so `fn first<'a,'b>(a:&'a i64,b:&'b i64)->&'a i64` composes
-  transitively through calls and methods. `expect_type` treats `Infer` as
-  compatible with everything, lets `'static` coerce to any shared region
-  (never a mutable one), and otherwise requires region equality; `return`
-  reports dedicated diagnostics for references to locals and temporaries.
+  transitively through calls and methods. Region binding is structural and
+  deep: `bind_regions_deep` walks parameter/argument type pairs —
+  top-level borrow regions, aggregate region arguments, and nested type
+  arguments — taking the meet per named region, and
+  `substitute_regions_deep` rebuilds parameter and return types with the
+  bindings, re-instantiating aggregate instances as needed. Parameters
+  whose regions appear inside aggregates defer their expected-type check
+  until after binding. `expect_type`/`coerce_checked_value` accept types
+  equal modulo regions via `tys_compatible_modulo_regions`: shared
+  positions compare regions covariantly under `Temp < Local < Named <
+  Static` (`Infer` is compatible with everything, `'static` outlives all,
+  named signature regions outlive `Local`/`Temp`), while mutable-borrow
+  interiors require exact regions; `return` reports dedicated diagnostics
+  for references to locals and temporaries.
   Trait/impl signature matching resolves both sides under their own
   lifetime parameters, elides, and compares types with top-level regions
   normalized to first-appearance indices, so alpha-equivalent lifetimes
@@ -327,23 +349,21 @@ is rejected with a diagnostic rather than silently approximated.
   steps, so `let r = p.a` moves only `p.a` (sibling `p.b` stays live),
   `let r = *p` moves the whole pointee, and reinitializing a moved
   `let mut` place (`p.a = ...`, `a[0] = ...`) revives it. Aggregates may
-  store `'static` borrows: `struct` fields and enum payloads accept
-  `&'static T`, `&'static mut T`, `&'static [T]`, `&'static mut [T]`, and
-  `&'static dyn Trait`, resolved without leaking signature lifetimes into
-  field types; aggregates containing mutable borrows are non-`Copy`, so
-  storing one cannot alias. Loans created inside an aggregate initializer
-  are promoted to the binding like borrow-typed initializers, so a stored
-  borrow keeps its pointee borrowed until the aggregate's last use.
-  Remaining limits: no variance or subtyping beyond the meet/`'static`
-  rules (distinct named regions never unify, so `f(&'x a, &'y b)` into one
-  `'a` is rejected where Rust infers the intersection), no higher-ranked
-  or lifetime bounds on generic parameters, lifetime parameters on
-  structs/enums/traits/impls, regions are checked at the top level only
-  (no nested `&'a &'b T` reasoning), array-literal type inference checks
-  candidate elements once and rolls back their loans/move marks before
-  the real pass, non-`'static` borrows in struct fields, enum payloads,
-  arrays, and `const`/`static` items remain rejected, as do borrow fields
-  in constant initializers (constant evaluation rejects `&` expressions).
+  store borrows of any region — `struct` fields and enum payloads accept
+  `&'a T`, `&'a mut T`, `&'a [T]`, `&'a mut [T]`, `&'a dyn Trait`, and
+  `'static` forms — resolved per instance without leaking signature
+  lifetimes into field types; aggregates containing mutable borrows are
+  non-`Copy`, so storing one cannot alias. Loans created inside an
+  aggregate initializer are promoted to the binding like borrow-typed
+  initializers, so a stored borrow keeps its pointee borrowed until the
+  aggregate's last use. Remaining limits: no higher-ranked or lifetime
+  bounds on generic parameters, lifetime parameters on traits and impls
+  (inherent/trait methods therefore only exist for concrete instances such
+  as `impl S<'static>`), regions inside `const`/`static` initializers stay
+  rejected (constant evaluation rejects `&` expressions), and two
+  different named regions still never unify — the meet resolves
+  `Local`/`Temp`/`'static` mixtures but `f(&'x a, &'y b)` into one `'a`
+  is rejected where Rust infers the intersection.
   `&str` as a type is the same two-word value as `str` (rustz's `str` is
   already a fat pointer, like Rust's `&str`); taking `&` of a `str` value is
   rejected, as is `&mut str`. `&[T; N]` and `&mut [T; N]` name a reference to
@@ -361,8 +381,8 @@ is rejected with a diagnostic rather than silently approximated.
   (independent of the slice binding's `mut`ness). `s.len()` returns the
   runtime length as `usize`; `.len()` also works on arrays (compile-time
   length) and `str` (byte length). Slices are locals, parameters,
-  region-checked returns, and shared `'static` aggregate storage only (no
-  mutable or non-`'static` storage, no array elements or statics).
+  region-checked returns, and aggregate storage through region-checked
+  lifetime parameters (no array elements or statics).
   `&mut array` requires a mutable place.
 - **Arrays** — fixed-size arrays `[T; N]` where `N` is a positive integer
   literal and the total size `N * words(T)` is at most 6 words

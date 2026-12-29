@@ -291,7 +291,7 @@ impl NameTables {
                     ));
                 }
             }
-            if definition.type_params.is_empty() {
+            if definition.type_params.is_empty() && definition.lifetime_params.is_empty() {
                 tables.struct_paths.insert(canonical, next_struct);
                 tables.struct_public.push(definition.public);
                 next_struct += 1;
@@ -353,7 +353,7 @@ impl NameTables {
                     ));
                 }
             }
-            if definition.type_params.is_empty() {
+            if definition.type_params.is_empty() && definition.lifetime_params.is_empty() {
                 tables.enum_paths.insert(canonical, next_enum);
                 tables.enum_public.push(definition.public);
                 tables
@@ -1252,6 +1252,33 @@ fn make_slice_type(
     })
 }
 
+/// A stable key for a [`Region`] inside a concrete aggregate instance name.
+/// Named regions key on their interned id (display names are not unique
+/// across signatures); the remaining variants get fixed spellings.
+fn region_key(region: Region) -> String {
+    match region {
+        Region::Named(id) => alloc::format!("'r{id}"),
+        Region::Static => String::from("'static"),
+        Region::Local => String::from("'?local"),
+        Region::Temp => String::from("'?temp"),
+        Region::Infer => String::from("'?infer"),
+    }
+}
+
+/// Outlives rank for region subsumption in shared positions:
+/// `Temp < Local < Named < 'static`, matching [`Checker::meet_regions`].
+/// `Infer` ranks below everything but is handled as a wildcard before this
+/// is consulted.
+fn region_rank(region: Region) -> u8 {
+    match region {
+        Region::Temp => 0,
+        Region::Local => 1,
+        Region::Named(_) => 2,
+        Region::Static => 3,
+        Region::Infer => 0,
+    }
+}
+
 /// The top-level lifetime region of a reference or slice type.
 fn top_region(ty: Ty) -> Option<Region> {
     match ty {
@@ -1326,37 +1353,6 @@ fn same_borrow_shape(actual: Ty, expected: Ty) -> Option<(Region, Region, bool)>
             Some((actual_region, expected_region, actual_mutable))
         }
         _ => None,
-    }
-}
-
-/// The borrow-kind noun used in aggregate-field diagnostics, or `None` when
-/// `ty` is not a borrow type.
-fn borrow_kind_name(ty: Ty) -> Option<&'static str> {
-    match ty {
-        Ty::Ref { .. } => Some("reference"),
-        Ty::Slice { .. } => Some("slice"),
-        Ty::Dyn { .. } => Some("trait object"),
-        _ => None,
-    }
-}
-
-/// Validates a borrow-typed aggregate field or payload: only `'static`
-/// borrows may be stored until aggregates support lifetime parameters.
-/// Mutable `'static` borrows are allowed because aggregates containing them
-/// are non-`Copy` and place-level move tracking keeps the borrow single-owned.
-/// Returns the diagnostic to emit, or `None` when the field type is storable.
-fn aggregate_borrow_field_error(ty: Ty) -> Option<String> {
-    let region = match ty {
-        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => region,
-        _ => return None,
-    };
-    if region != Region::Static {
-        Some(format!(
-            "cannot hold a {} without a `'static` region in rustz 0.1",
-            borrow_kind_name(ty)?
-        ))
-    } else {
-        None
     }
 }
 
@@ -1472,55 +1468,6 @@ fn set_top_region(ty: Ty, region: Region) -> Ty {
     }
 }
 
-/// Substitutes a call site's lifetime bindings into a signature's return
-/// type. A named region with no binding (the lifetime does not appear in the
-/// parameters) becomes [`Region::Temp`]: only `'static`-derived values can
-/// satisfy it, which `Temp` approximates conservatively.
-fn substitute_ret_region(ret: Ty, bindings: &BTreeMap<u32, Region>) -> Ty {
-    let region = match ret {
-        Ty::Ref { region, .. } | Ty::Slice { region, .. } | Ty::Dyn { region, .. } => region,
-        _ => return ret,
-    };
-    let Region::Named(id) = region else {
-        return ret;
-    };
-    let resolved = bindings.get(&id).copied().unwrap_or(Region::Temp);
-    match ret {
-        Ty::Ref {
-            inner,
-            inner_words,
-            mutable,
-            ..
-        } => Ty::Ref {
-            inner,
-            inner_words,
-            mutable,
-            region: resolved,
-        },
-        Ty::Slice {
-            element,
-            element_words,
-            mutable,
-            ..
-        } => Ty::Slice {
-            element,
-            element_words,
-            mutable,
-            region: resolved,
-        },
-        Ty::Dyn {
-            trait_index,
-            mutable,
-            ..
-        } => Ty::Dyn {
-            trait_index,
-            mutable,
-            region: resolved,
-        },
-        _ => unreachable!("region came from a borrow type"),
-    }
-}
-
 /// Resolves a method or trait-method signature under its declared lifetime
 /// parameters: elided regions are interned, the return region is elided,
 /// and unused/undeclared lifetimes are diagnosed. Returns the parameter
@@ -1622,6 +1569,9 @@ struct StructEntry {
     definition: StructDef,
     template: Option<String>,
     type_arguments: Vec<Ty>,
+    /// Concrete region each of the template's lifetime parameters is bound
+    /// to; empty for non-generic and type-only-generic instances.
+    region_arguments: Vec<Region>,
     layout: Option<StructLayout>,
 }
 
@@ -1633,6 +1583,9 @@ struct EnumEntry {
     definition: EnumDef,
     template: Option<String>,
     type_arguments: Vec<Ty>,
+    /// Concrete region each of the template's lifetime parameters is bound
+    /// to; empty for non-generic and type-only-generic instances.
+    region_arguments: Vec<Region>,
     layout: Option<EnumLayout>,
 }
 
@@ -1659,6 +1612,12 @@ struct TypeEnv {
     /// signature or body, mapped to their interned [`Region::Named`] id.
     /// Empty outside function signatures/bodies.
     current_lifetimes: BTreeMap<String, u32>,
+    /// Lifetime-parameter name to concrete [`Region`] bindings installed
+    /// while resolving an aggregate instance's field types; empty outside
+    /// [`TypeEnv::ensure_struct`] / [`TypeEnv::ensure_enum`] field
+    /// resolution. Unlike `current_lifetimes` this maps to arbitrary
+    /// regions (including `Static`, `Local`, and `Temp`).
+    current_lifetime_regions: BTreeMap<String, Region>,
     /// Display name for each interned region id (index = id).
     region_names: Vec<String>,
     /// Region ids referenced by explicit `'name` lookups during the current
@@ -1682,16 +1641,24 @@ impl TypeEnv {
         match lifetime {
             None | Some("_") => Ok(Region::Infer),
             Some("static") => Ok(Region::Static),
-            Some(name) => match self.current_lifetimes.get(name) {
-                Some(&id) => {
-                    self.used_regions.insert(id);
-                    Ok(Region::Named(id))
+            Some(name) => {
+                if let Some(&region) = self.current_lifetime_regions.get(name) {
+                    if let Region::Named(id) = region {
+                        self.used_regions.insert(id);
+                    }
+                    return Ok(region);
                 }
-                None => Err(Diagnostic::new(
-                    format!("use of undeclared lifetime `'{name}`"),
-                    span,
-                )),
-            },
+                match self.current_lifetimes.get(name) {
+                    Some(&id) => {
+                        self.used_regions.insert(id);
+                        Ok(Region::Named(id))
+                    }
+                    None => Err(Diagnostic::new(
+                        format!("use of undeclared lifetime `'{name}`"),
+                        span,
+                    )),
+                }
+            }
         }
     }
 
@@ -1829,22 +1796,33 @@ impl TypeEnv {
                 })
             }
             TypeName::Generic(template) => {
-                let arity = self
+                let (type_arity, lifetime_arity) = self
                     .templates
                     .structs
                     .get(&template)
-                    .map(|definition| definition.type_params.len())
-                    .or_else(|| {
-                        self.templates
-                            .enums
-                            .get(&template)
-                            .map(|definition| definition.type_params.len())
+                    .map(|definition| {
+                        (
+                            definition.type_params.len(),
+                            definition.lifetime_params.len(),
+                        )
                     })
-                    .unwrap_or(0);
-                Err(Diagnostic::new(
-                    format!("generic type `{template}` requires {arity} type argument(s)"),
-                    span,
-                ))
+                    .or_else(|| {
+                        self.templates.enums.get(&template).map(|definition| {
+                            (
+                                definition.type_params.len(),
+                                definition.lifetime_params.len(),
+                            )
+                        })
+                    })
+                    .unwrap_or((0, 0));
+                let message = if lifetime_arity > 0 {
+                    format!(
+                        "generic type `{template}` requires {type_arity} type argument(s) and {lifetime_arity} lifetime argument(s)"
+                    )
+                } else {
+                    format!("generic type `{template}` requires {type_arity} type argument(s)")
+                };
+                Err(Diagnostic::new(message, span))
             }
         }
     }
@@ -1874,7 +1852,11 @@ impl TypeEnv {
                     )),
                 }
             }
-            TypeExprKind::Generic { path, arguments } => {
+            TypeExprKind::Generic {
+                path,
+                lifetimes,
+                arguments,
+            } => {
                 let resolved = self.names.resolve_type_path(module, path, type_expr.span)?;
                 let template = match resolved {
                     Some(TypeName::Generic(template)) => template,
@@ -1891,11 +1873,17 @@ impl TypeEnv {
                         ));
                     }
                 };
+                let mut regions = Vec::with_capacity(lifetimes.len());
+                for lifetime in lifetimes {
+                    // `'_`/elided regions stay `Infer`: the instance accepts
+                    // any region at use sites, like an elided lifetime.
+                    regions.push(self.resolve_region(Some(lifetime), type_expr.span)?);
+                }
                 let mut type_arguments = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     type_arguments.push(self.resolve(module, argument, parameters)?);
                 }
-                self.instantiate_type(&template, &type_arguments, type_expr.span)
+                self.instantiate_type(&template, &type_arguments, &regions, type_expr.span)
             }
             TypeExprKind::Array { element, length } => {
                 let element_ty = self.resolve(module, element, parameters)?;
@@ -2007,12 +1995,15 @@ impl TypeEnv {
         }
     }
 
-    /// Instantiates a generic struct or enum with concrete type arguments,
-    /// caching the concrete layout under `Template<Arg1, Arg2, ...>`.
+    /// Instantiates a generic struct or enum with concrete type and lifetime
+    /// arguments, caching the concrete layout under a name that includes
+    /// both (`Template<'a, Arg1, ...>`). `regions` binds the template's
+    /// lifetime parameters positionally.
     fn instantiate_type(
         &mut self,
         template: &str,
         arguments: &[Ty],
+        regions: &[Region],
         span: Span,
     ) -> Result<Ty, Diagnostic> {
         let Some(&(kind, _public)) = self.names.generic_types.get(template) else {
@@ -2021,15 +2012,37 @@ impl TypeEnv {
                 span,
             ));
         };
-        let concrete_name = format!("{template}<{}>", self.type_arguments_name(arguments));
+        let mut argument_names = String::new();
+        for (index, region) in regions.iter().enumerate() {
+            if index > 0 {
+                argument_names.push_str(", ");
+            }
+            argument_names.push_str(&region_key(*region));
+        }
+        if !regions.is_empty() && !arguments.is_empty() {
+            argument_names.push_str(", ");
+        }
+        argument_names.push_str(&self.type_arguments_name(arguments));
+        let concrete_name = format!("{template}<{argument_names}>");
         match kind {
             GenericTypeKind::Struct => {
-                let expected = self.templates.structs[template].type_params.len();
+                let template_def = &self.templates.structs[template];
+                let expected = template_def.type_params.len();
                 if arguments.len() != expected {
                     return Err(Diagnostic::new(
                         format!(
                             "generic type `{template}` expects {expected} type argument(s) but {} were supplied",
                             arguments.len()
+                        ),
+                        span,
+                    ));
+                }
+                let expected_regions = template_def.lifetime_params.len();
+                if regions.len() != expected_regions {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "generic type `{template}` expects {expected_regions} lifetime argument(s) but {} were supplied",
+                            regions.len()
                         ),
                         span,
                     ));
@@ -2048,6 +2061,7 @@ impl TypeEnv {
                     definition,
                     template: Some(String::from(template)),
                     type_arguments: arguments.to_vec(),
+                    region_arguments: regions.to_vec(),
                     layout: None,
                 });
                 self.struct_instances.insert(concrete_name, index);
@@ -2058,12 +2072,23 @@ impl TypeEnv {
                 })
             }
             GenericTypeKind::Enum => {
-                let expected = self.templates.enums[template].type_params.len();
+                let template_def = &self.templates.enums[template];
+                let expected = template_def.type_params.len();
                 if arguments.len() != expected {
                     return Err(Diagnostic::new(
                         format!(
                             "generic type `{template}` expects {expected} type argument(s) but {} were supplied",
                             arguments.len()
+                        ),
+                        span,
+                    ));
+                }
+                let expected_regions = template_def.lifetime_params.len();
+                if regions.len() != expected_regions {
+                    return Err(Diagnostic::new(
+                        format!(
+                            "generic type `{template}` expects {expected_regions} lifetime argument(s) but {} were supplied",
+                            regions.len()
                         ),
                         span,
                     ));
@@ -2082,6 +2107,7 @@ impl TypeEnv {
                     definition,
                     template: Some(String::from(template)),
                     type_arguments: arguments.to_vec(),
+                    region_arguments: regions.to_vec(),
                     layout: None,
                 });
                 self.enum_instances.insert(concrete_name, index);
@@ -2147,6 +2173,18 @@ impl TypeEnv {
             .map(|param| param.name.clone())
             .zip(type_arguments.iter().copied())
             .collect();
+        // Bind the template's lifetime parameters to this instance's
+        // concrete regions so `'a` in field types resolves per-instance.
+        let region_arguments = self.structs[index].region_arguments.clone();
+        let saved_regions = core::mem::replace(
+            &mut self.current_lifetime_regions,
+            definition
+                .lifetime_params
+                .iter()
+                .cloned()
+                .zip(region_arguments.iter().copied())
+                .collect(),
+        );
         let mut fields = Vec::with_capacity(definition.fields.len());
         let mut word_offset = 0usize;
         for field in &definition.fields {
@@ -2158,15 +2196,6 @@ impl TypeEnv {
                         field.name,
                         self.type_name(field_ty)
                     ),
-                    field.ty.span,
-                ));
-            }
-            // Borrow-typed fields are allowed only as shared `'static`
-            // borrows; lifetime parameters and mutable borrows in aggregates
-            // are not yet supported.
-            if let Some(reason) = aggregate_borrow_field_error(field_ty) {
-                return Err(Diagnostic::new(
-                    format!("struct field `{}` {reason}", field.name),
                     field.ty.span,
                 ));
             }
@@ -2196,6 +2225,9 @@ impl TypeEnv {
             fields,
             total_words,
         });
+        // Diagnostics abort the whole analysis, so only the success path
+        // needs to restore the caller's region bindings.
+        self.current_lifetime_regions = saved_regions;
         Ok(())
     }
 
@@ -2238,6 +2270,18 @@ impl TypeEnv {
             .map(|param| param.name.clone())
             .zip(type_arguments.iter().copied())
             .collect();
+        // Bind the template's lifetime parameters to this instance's
+        // concrete regions so `'a` in payload types resolves per-instance.
+        let region_arguments = self.enums[index].region_arguments.clone();
+        let saved_regions = core::mem::replace(
+            &mut self.current_lifetime_regions,
+            definition
+                .lifetime_params
+                .iter()
+                .cloned()
+                .zip(region_arguments.iter().copied())
+                .collect(),
+        );
         let mut variants = Vec::with_capacity(definition.variants.len());
         let mut max_payload_words = 0usize;
         for variant in &definition.variants {
@@ -2253,15 +2297,6 @@ impl TypeEnv {
                             variant.name,
                             self.type_name(field_ty)
                         ),
-                        field_ty_expr.span,
-                    ));
-                }
-                // Borrow-typed payloads are allowed only as shared `'static`
-                // borrows; lifetime parameters and mutable borrows in
-                // aggregates are not yet supported.
-                if let Some(reason) = aggregate_borrow_field_error(field_ty) {
-                    return Err(Diagnostic::new(
-                        format!("payload of `{concrete_name}::{}` {reason}", variant.name),
                         field_ty_expr.span,
                     ));
                 }
@@ -2295,6 +2330,7 @@ impl TypeEnv {
             variants,
             max_payload_words,
         });
+        self.current_lifetime_regions = saved_regions;
         Ok(())
     }
 
@@ -2382,24 +2418,26 @@ fn build_type_env(program: &Program, templates: GenericTemplates) -> Result<Type
     NameTables::resolve_imports(program, &mut names)?;
     let mut structs = Vec::new();
     for definition in &program.structs {
-        if definition.type_params.is_empty() {
+        if definition.type_params.is_empty() && definition.lifetime_params.is_empty() {
             structs.push(StructEntry {
                 concrete_name: qualified_name(&definition.module, &definition.name),
                 definition: definition.clone(),
                 template: None,
                 type_arguments: Vec::new(),
+                region_arguments: Vec::new(),
                 layout: None,
             });
         }
     }
     let mut enums = Vec::new();
     for definition in &program.enums {
-        if definition.type_params.is_empty() {
+        if definition.type_params.is_empty() && definition.lifetime_params.is_empty() {
             enums.push(EnumEntry {
                 concrete_name: qualified_name(&definition.module, &definition.name),
                 definition: definition.clone(),
                 template: None,
                 type_arguments: Vec::new(),
+                region_arguments: Vec::new(),
                 layout: None,
             });
         }
@@ -2415,6 +2453,7 @@ fn build_type_env(program: &Program, templates: GenericTemplates) -> Result<Type
         enum_instances: BTreeMap::new(),
         instantiating: Vec::new(),
         current_lifetimes: BTreeMap::new(),
+        current_lifetime_regions: BTreeMap::new(),
         region_names: Vec::new(),
         used_regions: BTreeSet::new(),
     };
@@ -2429,6 +2468,113 @@ fn build_type_env(program: &Program, templates: GenericTemplates) -> Result<Type
     Ok(env)
 }
 
+/// Collects every lifetime name referenced by a type expression: explicit
+/// `'name` annotations on references/slices/dyn refs and lifetime arguments
+/// on generic paths.
+fn type_expr_lifetime_names(type_expr: &TypeExpr, names: &mut BTreeSet<String>) {
+    match &type_expr.kind {
+        TypeExprKind::Named(_) => {}
+        TypeExprKind::Generic {
+            lifetimes,
+            arguments,
+            ..
+        } => {
+            names.extend(lifetimes.iter().cloned());
+            for argument in arguments {
+                type_expr_lifetime_names(argument, names);
+            }
+        }
+        TypeExprKind::Array { element, .. } => {
+            type_expr_lifetime_names(element, names);
+        }
+        TypeExprKind::Ref {
+            inner, lifetime, ..
+        } => {
+            if let Some(name) = lifetime {
+                names.insert(name.clone());
+            }
+            type_expr_lifetime_names(inner, names);
+        }
+        TypeExprKind::Slice {
+            element, lifetime, ..
+        } => {
+            if let Some(name) = lifetime {
+                names.insert(name.clone());
+            }
+            type_expr_lifetime_names(element, names);
+        }
+        TypeExprKind::DynRef { lifetime, .. } => {
+            if let Some(name) = lifetime {
+                names.insert(name.clone());
+            }
+        }
+    }
+}
+
+/// Whether a parameter `TypeExpr` is a top-level mutable borrow
+/// (`&mut T`, `&mut [T]`, `&mut dyn Trait`); call sites use it to decide
+/// implicit reborrowing when the resolved parameter type is not yet
+/// available (generic inference defers region-carrying parameters).
+fn type_expr_mut_borrow_top(type_expr: &TypeExpr) -> bool {
+    match &type_expr.kind {
+        TypeExprKind::Ref { mutable, .. }
+        | TypeExprKind::Slice { mutable, .. }
+        | TypeExprKind::DynRef { mutable, .. } => *mutable,
+        _ => false,
+    }
+}
+
+/// Whether `type_expr` mentions any of `lifetime_params` — used to keep
+/// template lifetime parameters out of type-resolution paths that would
+/// otherwise report them as undeclared; region binding happens structurally
+/// at the call site instead.
+fn type_expr_mentions_lifetime_params(type_expr: &TypeExpr, lifetime_params: &[String]) -> bool {
+    if lifetime_params.is_empty() {
+        return false;
+    }
+    let mut names = BTreeSet::new();
+    type_expr_lifetime_names(type_expr, &mut names);
+    names.iter().any(|name| lifetime_params.contains(name))
+}
+
+/// Validates an aggregate's declared lifetime parameters: every lifetime a
+/// field or payload type mentions must be declared, and every declared
+/// lifetime must be used (mirroring the function-signature rules).
+fn validate_lifetime_params<'a>(
+    lifetime_params: &[String],
+    fields: impl Iterator<Item = (&'a TypeExpr, Span)>,
+    span: Span,
+) -> Result<(), Diagnostic> {
+    if lifetime_params.is_empty() {
+        return Ok(());
+    }
+    let mut used: BTreeSet<String> = BTreeSet::new();
+    for (ty, ty_span) in fields {
+        let mut names = BTreeSet::new();
+        type_expr_lifetime_names(ty, &mut names);
+        for name in &names {
+            if name != "static" && name != "_" && !lifetime_params.contains(name) {
+                return Err(Diagnostic::new(
+                    format!("use of undeclared lifetime `'{name}`"),
+                    ty_span,
+                ));
+            }
+            if lifetime_params.contains(name) {
+                used.insert(name.clone());
+            }
+        }
+    }
+    for name in lifetime_params {
+        if !used.contains(name) {
+            return Err(Diagnostic::new(
+                format!("lifetime parameter `'{name}` is never used"),
+                span,
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Validates `program` and collects the facts code generation depends on.
 /// Every expression's `ty` field is filled in on success. Generic functions
 /// are monomorphized on demand: each concrete call or type use creates a
@@ -2436,7 +2582,15 @@ fn build_type_env(program: &Program, templates: GenericTemplates) -> Result<Type
 pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
     let mut templates = GenericTemplates::default();
     for definition in &program.structs {
-        if !definition.type_params.is_empty() {
+        if !definition.type_params.is_empty() || !definition.lifetime_params.is_empty() {
+            validate_lifetime_params(
+                &definition.lifetime_params,
+                definition
+                    .fields
+                    .iter()
+                    .map(|field| (&field.ty, field.name_span)),
+                definition.name_span,
+            )?;
             templates.structs.insert(
                 qualified_name(&definition.module, &definition.name),
                 definition.clone(),
@@ -2444,7 +2598,15 @@ pub fn analyze(program: &mut Program) -> Result<Analysis, Diagnostic> {
         }
     }
     for definition in &program.enums {
-        if !definition.type_params.is_empty() {
+        if !definition.type_params.is_empty() || !definition.lifetime_params.is_empty() {
+            validate_lifetime_params(
+                &definition.lifetime_params,
+                definition
+                    .variants
+                    .iter()
+                    .flat_map(|variant| variant.fields.iter().map(|ty| (ty, variant.name_span))),
+                definition.name_span,
+            )?;
             templates.enums.insert(
                 qualified_name(&definition.module, &definition.name),
                 definition.clone(),
@@ -3467,9 +3629,10 @@ impl Checker {
         &mut self,
         argument: &mut Expr,
         expected: Option<Ty>,
+        reborrow_mut: bool,
         span: Span,
     ) -> Result<Ty, Diagnostic> {
-        let reborrow = expected.is_some_and(is_mut_borrow_ty) && expr_is_place(argument);
+        let reborrow = reborrow_mut && expr_is_place(argument);
         let argument_ty = if reborrow {
             self.place_depth += 1;
             let result = self.check_expr(argument, expected);
@@ -3523,13 +3686,16 @@ impl Checker {
 
     /// Whether a value of region `actual` may be used where region `expected`
     /// is required. `Infer` is compatible with everything (it adopts the
-    /// other side); `'static` coerces to any shared region but never to a
-    /// mutable one; otherwise regions must be equal.
+    /// other side). In shared (covariant) positions a region outliving the
+    /// expected one coerces: `'static` outlives all, and named signature
+    /// regions outlive `Local`/`Temp` borrows — the same `Temp < Local <
+    /// Named < 'static` order [`Checker::meet_regions`] uses. Mutable
+    /// positions are invariant: regions must be equal.
     fn region_compatible(&self, actual: Region, expected: Region, mutable: bool) -> bool {
         match (actual, expected) {
             (Region::Infer, _) | (_, Region::Infer) => true,
             (actual, expected) if actual == expected => true,
-            (Region::Static, _) if !mutable => true,
+            _ if !mutable => region_rank(actual) > region_rank(expected),
             _ => false,
         }
     }
@@ -3563,30 +3729,684 @@ impl Checker {
         })
     }
 
-    /// Records the region binding for one call argument: when the parameter
-    /// type's top-level region is a named lifetime, the argument's region is
-    /// bound to it; repeated uses of the same lifetime take the meet of the
-    /// argument regions.
-    fn bind_call_region(
+    /// Whether `ty` contains a [`Region::Named`] region in a position
+    /// `erase_top_region` cannot reach: inside an aggregate's region or type
+    /// arguments, or nested inside another type. Call arguments with such a
+    /// parameter type are checked without an expected type and verified
+    /// after region binding instead.
+    fn ty_has_nested_named_region(&self, ty: Ty) -> bool {
+        fn go(env: &TypeEnv, ty: Ty, depth: usize) -> bool {
+            if depth >= 8 {
+                return false;
+            }
+            match ty {
+                Ty::Ref { inner, .. } | Ty::Slice { element: inner, .. } => {
+                    go(env, env.type_table[inner as usize], depth + 1)
+                }
+                Ty::Array { element, .. } => go(env, env.type_table[element as usize], depth + 1),
+                Ty::Struct { index, .. } => {
+                    let entry = &env.structs[index as usize];
+                    entry
+                        .region_arguments
+                        .iter()
+                        .any(|region| matches!(region, Region::Named(_)))
+                        || entry
+                            .type_arguments
+                            .iter()
+                            .any(|argument| go(env, *argument, depth + 1))
+                }
+                Ty::Enum { index, .. } => {
+                    let entry = &env.enums[index as usize];
+                    entry
+                        .region_arguments
+                        .iter()
+                        .any(|region| matches!(region, Region::Named(_)))
+                        || entry
+                            .type_arguments
+                            .iter()
+                            .any(|argument| go(env, *argument, depth + 1))
+                }
+                _ => false,
+            }
+        }
+        go(&self.env, ty, 0)
+    }
+
+    /// Binds a call's lifetime regions structurally: the parameter type's
+    /// named regions — at the top level of a borrow and inside aggregate
+    /// region/type arguments — take the meet of the corresponding argument
+    /// regions.
+    fn bind_regions_deep(
         &self,
-        bindings: &mut BTreeMap<u32, Region>,
         param_ty: Ty,
-        arg_region: Option<Region>,
+        arg_ty: Ty,
+        bindings: &mut BTreeMap<u32, Region>,
         span: Span,
     ) -> Result<(), Diagnostic> {
-        let (Some(Region::Named(id)), Some(arg_region)) = (top_region(param_ty), arg_region) else {
-            return Ok(());
+        if let (Some(param_region), Some(arg_region)) = (top_region(param_ty), top_region(arg_ty)) {
+            if let Region::Named(id) = param_region {
+                match bindings.get(&id) {
+                    Some(&bound) => {
+                        let merged = self.meet_regions(arg_region, bound, span)?;
+                        bindings.insert(id, merged);
+                    }
+                    None => {
+                        bindings.insert(id, arg_region);
+                    }
+                }
+            }
+        }
+        match (param_ty, arg_ty) {
+            (
+                Ty::Ref { inner, .. } | Ty::Slice { element: inner, .. },
+                Ty::Ref {
+                    inner: arg_inner, ..
+                }
+                | Ty::Slice {
+                    element: arg_inner, ..
+                },
+            ) => {
+                let param_inner = self.env.type_table[inner as usize];
+                let arg_inner = self.env.type_table[arg_inner as usize];
+                self.bind_regions_deep(param_inner, arg_inner, bindings, span)?;
+            }
+            (
+                Ty::Array { element, .. },
+                Ty::Array {
+                    element: arg_element,
+                    ..
+                },
+            ) => {
+                let param_inner = self.env.type_table[element as usize];
+                let arg_inner = self.env.type_table[arg_element as usize];
+                self.bind_regions_deep(param_inner, arg_inner, bindings, span)?;
+            }
+            (
+                Ty::Struct { index, .. },
+                Ty::Struct {
+                    index: arg_index, ..
+                },
+            ) => {
+                let (param_entry, arg_entry) = (
+                    &self.env.structs[index as usize],
+                    &self.env.structs[arg_index as usize],
+                );
+                if param_entry.template == arg_entry.template && param_entry.template.is_some() {
+                    for (param_region, arg_region) in param_entry
+                        .region_arguments
+                        .iter()
+                        .zip(&arg_entry.region_arguments)
+                    {
+                        if let Region::Named(id) = param_region {
+                            match bindings.get(id) {
+                                Some(&bound) => {
+                                    let merged = self.meet_regions(*arg_region, bound, span)?;
+                                    bindings.insert(*id, merged);
+                                }
+                                None => {
+                                    bindings.insert(*id, *arg_region);
+                                }
+                            }
+                        }
+                    }
+                    for (param_arg, arg_arg) in param_entry
+                        .type_arguments
+                        .iter()
+                        .zip(&arg_entry.type_arguments)
+                    {
+                        self.bind_regions_deep(*param_arg, *arg_arg, bindings, span)?;
+                    }
+                }
+            }
+            (
+                Ty::Enum { index, .. },
+                Ty::Enum {
+                    index: arg_index, ..
+                },
+            ) => {
+                let (param_entry, arg_entry) = (
+                    &self.env.enums[index as usize],
+                    &self.env.enums[arg_index as usize],
+                );
+                if param_entry.template == arg_entry.template && param_entry.template.is_some() {
+                    for (param_region, arg_region) in param_entry
+                        .region_arguments
+                        .iter()
+                        .zip(&arg_entry.region_arguments)
+                    {
+                        if let Region::Named(id) = param_region {
+                            match bindings.get(id) {
+                                Some(&bound) => {
+                                    let merged = self.meet_regions(*arg_region, bound, span)?;
+                                    bindings.insert(*id, merged);
+                                }
+                                None => {
+                                    bindings.insert(*id, *arg_region);
+                                }
+                            }
+                        }
+                    }
+                    for (param_arg, arg_arg) in param_entry
+                        .type_arguments
+                        .iter()
+                        .zip(&arg_entry.type_arguments)
+                    {
+                        self.bind_regions_deep(*param_arg, *arg_arg, bindings, span)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Rebuilds `ty` with every [`Region::Named`] replaced by its call-site
+    /// binding (unbound regions become [`Region::Temp`]). Aggregate instances
+    /// are re-instantiated with the substituted region and type arguments.
+    fn substitute_regions_deep(
+        &mut self,
+        ty: Ty,
+        bindings: &BTreeMap<u32, Region>,
+        span: Span,
+    ) -> Result<Ty, Diagnostic> {
+        let subst_region = |region: Region| match region {
+            Region::Named(id) => bindings.get(&id).copied().unwrap_or(Region::Temp),
+            other => other,
         };
-        match bindings.get(&id) {
+        match ty {
+            Ty::Ref {
+                inner,
+                mutable,
+                region,
+                ..
+            } => {
+                let inner_ty = self.substitute_regions_deep(
+                    self.env.type_table[inner as usize],
+                    bindings,
+                    span,
+                )?;
+                make_ref_type(
+                    &mut self.env.type_table,
+                    inner_ty,
+                    mutable,
+                    subst_region(region),
+                    span,
+                )
+            }
+            Ty::Slice {
+                element,
+                mutable,
+                region,
+                ..
+            } => {
+                let element_ty = self.substitute_regions_deep(
+                    self.env.type_table[element as usize],
+                    bindings,
+                    span,
+                )?;
+                make_slice_type(
+                    &mut self.env.type_table,
+                    element_ty,
+                    mutable,
+                    subst_region(region),
+                    span,
+                )
+            }
+            Ty::Array {
+                element, length, ..
+            } => {
+                let element_ty = self.substitute_regions_deep(
+                    self.env.type_table[element as usize],
+                    bindings,
+                    span,
+                )?;
+                if element_ty == self.env.type_table[element as usize] {
+                    return Ok(ty);
+                }
+                make_array_type(
+                    &mut self.env.type_table,
+                    element_ty,
+                    u64::from(length),
+                    span,
+                )
+            }
+            Ty::Struct { index, .. } => {
+                let entry = &self.env.structs[index as usize];
+                let Some(template) = entry.template.clone() else {
+                    return Ok(ty);
+                };
+                let old_type_arguments = entry.type_arguments.clone();
+                let old_region_arguments = entry.region_arguments.clone();
+                let mut type_arguments = Vec::with_capacity(old_type_arguments.len());
+                let mut changed = false;
+                for argument in &old_type_arguments {
+                    let substituted = self.substitute_regions_deep(*argument, bindings, span)?;
+                    changed |= substituted != *argument;
+                    type_arguments.push(substituted);
+                }
+                let region_arguments: Vec<Region> = old_region_arguments
+                    .iter()
+                    .map(|region| subst_region(*region))
+                    .collect();
+                if !changed && region_arguments == old_region_arguments {
+                    return Ok(ty);
+                }
+                self.env
+                    .instantiate_type(&template, &type_arguments, &region_arguments, span)
+            }
+            Ty::Enum { index, .. } => {
+                let entry = &self.env.enums[index as usize];
+                let Some(template) = entry.template.clone() else {
+                    return Ok(ty);
+                };
+                let old_type_arguments = entry.type_arguments.clone();
+                let old_region_arguments = entry.region_arguments.clone();
+                let mut type_arguments = Vec::with_capacity(old_type_arguments.len());
+                let mut changed = false;
+                for argument in &old_type_arguments {
+                    let substituted = self.substitute_regions_deep(*argument, bindings, span)?;
+                    changed |= substituted != *argument;
+                    type_arguments.push(substituted);
+                }
+                let region_arguments: Vec<Region> = old_region_arguments
+                    .iter()
+                    .map(|region| subst_region(*region))
+                    .collect();
+                if !changed && region_arguments == old_region_arguments {
+                    return Ok(ty);
+                }
+                self.env
+                    .instantiate_type(&template, &type_arguments, &region_arguments, span)
+            }
+            _ => Ok(ty),
+        }
+    }
+
+    /// Whether two aggregate instances of the same template are compatible
+    /// modulo lifetime regions: type arguments compare recursively and
+    /// region arguments compare covariantly (rustz aggregates are plain
+    /// data — covariant in every parameter — except under a `&mut`
+    /// borrow, where `covariant` is already false and regions must match).
+    fn aggregate_instances_compatible(
+        &self,
+        is_struct: bool,
+        actual_index: u32,
+        expected_index: u32,
+        covariant: bool,
+    ) -> bool {
+        let (
+            actual_template,
+            expected_template,
+            actual_type_args,
+            expected_type_args,
+            actual_regions,
+            expected_regions,
+        ) = if is_struct {
+            let actual = &self.env.structs[actual_index as usize];
+            let expected = &self.env.structs[expected_index as usize];
+            (
+                &actual.template,
+                &expected.template,
+                &actual.type_arguments,
+                &expected.type_arguments,
+                &actual.region_arguments,
+                &expected.region_arguments,
+            )
+        } else {
+            let actual = &self.env.enums[actual_index as usize];
+            let expected = &self.env.enums[expected_index as usize];
+            (
+                &actual.template,
+                &expected.template,
+                &actual.type_arguments,
+                &expected.type_arguments,
+                &actual.region_arguments,
+                &expected.region_arguments,
+            )
+        };
+        if actual_template.is_none() || actual_template != expected_template {
+            return false;
+        }
+        if actual_type_args.len() != expected_type_args.len()
+            || actual_regions.len() != expected_regions.len()
+        {
+            return false;
+        }
+        for (actual_arg, expected_arg) in actual_type_args.iter().zip(expected_type_args) {
+            if !self.tys_compatible_modulo_regions(*actual_arg, *expected_arg, covariant) {
+                return false;
+            }
+        }
+        for (actual_region, expected_region) in actual_regions.iter().zip(expected_regions) {
+            if !self.region_compatible(*actual_region, *expected_region, !covariant) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether `actual` and `expected` are the same type modulo lifetime
+    /// regions: identical structure and type arguments, with regions
+    /// compared by [`Checker::region_compatible`]. `covariant` is false
+    /// inside mutable borrows, where nested regions must match exactly.
+    fn tys_compatible_modulo_regions(&self, actual: Ty, expected: Ty, covariant: bool) -> bool {
+        if actual == expected {
+            return true;
+        }
+        match (actual, expected) {
+            (
+                Ty::Ref {
+                    inner: actual_inner,
+                    mutable: actual_mutable,
+                    region: actual_region,
+                    ..
+                },
+                Ty::Ref {
+                    inner: expected_inner,
+                    mutable: expected_mutable,
+                    region: expected_region,
+                    ..
+                },
+            ) => {
+                actual_mutable == expected_mutable
+                    && self.region_compatible(
+                        actual_region,
+                        expected_region,
+                        actual_mutable || !covariant,
+                    )
+                    && self.tys_compatible_modulo_regions(
+                        self.env.type_table[actual_inner as usize],
+                        self.env.type_table[expected_inner as usize],
+                        covariant && !actual_mutable,
+                    )
+            }
+            (
+                Ty::Slice {
+                    element: actual_element,
+                    mutable: actual_mutable,
+                    region: actual_region,
+                    ..
+                },
+                Ty::Slice {
+                    element: expected_element,
+                    mutable: expected_mutable,
+                    region: expected_region,
+                    ..
+                },
+            ) => {
+                actual_mutable == expected_mutable
+                    && self.region_compatible(
+                        actual_region,
+                        expected_region,
+                        actual_mutable || !covariant,
+                    )
+                    && self.tys_compatible_modulo_regions(
+                        self.env.type_table[actual_element as usize],
+                        self.env.type_table[expected_element as usize],
+                        covariant && !actual_mutable,
+                    )
+            }
+            (
+                Ty::Dyn {
+                    trait_index: actual_trait,
+                    mutable: actual_mutable,
+                    region: actual_region,
+                },
+                Ty::Dyn {
+                    trait_index: expected_trait,
+                    mutable: expected_mutable,
+                    region: expected_region,
+                },
+            ) => {
+                actual_trait == expected_trait
+                    && actual_mutable == expected_mutable
+                    && self.region_compatible(
+                        actual_region,
+                        expected_region,
+                        actual_mutable || !covariant,
+                    )
+            }
+            (
+                Ty::Array {
+                    element: actual_element,
+                    length: actual_length,
+                    ..
+                },
+                Ty::Array {
+                    element: expected_element,
+                    length: expected_length,
+                    ..
+                },
+            ) => {
+                actual_length == expected_length
+                    && self.tys_compatible_modulo_regions(
+                        self.env.type_table[actual_element as usize],
+                        self.env.type_table[expected_element as usize],
+                        covariant,
+                    )
+            }
+            (
+                Ty::Struct { index: actual, .. },
+                Ty::Struct {
+                    index: expected, ..
+                },
+            ) => self.aggregate_instances_compatible(true, actual, expected, covariant),
+            (
+                Ty::Enum { index: actual, .. },
+                Ty::Enum {
+                    index: expected, ..
+                },
+            ) => self.aggregate_instances_compatible(false, actual, expected, covariant),
+            _ => false,
+        }
+    }
+
+    /// Binds the template lifetime parameter `name` to `region`, taking the
+    /// meet when the same parameter is inferred from several fields.
+    fn bind_inferred_region(
+        &self,
+        bindings: &mut BTreeMap<String, Region>,
+        name: &str,
+        region: Region,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        if name == "static" || name == "_" {
+            return Ok(());
+        }
+        match bindings.get(name) {
             Some(&bound) => {
-                let merged = self.meet_regions(arg_region, bound, span)?;
-                bindings.insert(id, merged);
+                let merged = self.meet_regions(region, bound, span)?;
+                bindings.insert(String::from(name), merged);
             }
             None => {
-                bindings.insert(id, arg_region);
+                bindings.insert(String::from(name), region);
             }
         }
         Ok(())
+    }
+
+    /// Infers template lifetime bindings for an aggregate literal by walking
+    /// a field or payload `TypeExpr` against the checked argument's type:
+    /// `&'a T` binds `'a` to the reference's region, `Inner<'a>` binds `'a`
+    /// to the instance's corresponding region argument, and the walk
+    /// recurses through arrays, references, and generic type arguments.
+    fn infer_regions_from_type_expr(
+        &mut self,
+        type_expr: &TypeExpr,
+        actual: Ty,
+        bindings: &mut BTreeMap<String, Region>,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        match &type_expr.kind {
+            TypeExprKind::Ref {
+                lifetime, inner, ..
+            } => {
+                let Ty::Ref {
+                    inner: actual_inner,
+                    region,
+                    ..
+                } = actual
+                else {
+                    return Ok(());
+                };
+                if let Some(name) = lifetime.as_deref() {
+                    self.bind_inferred_region(bindings, name, region, span)?;
+                }
+                self.infer_regions_from_type_expr(
+                    inner,
+                    self.env.type_table[actual_inner as usize],
+                    bindings,
+                    span,
+                )
+            }
+            TypeExprKind::Slice {
+                lifetime, element, ..
+            } => {
+                // The initializer may still be `&array` (the slice coercion
+                // runs later), so accept a reference to an array too.
+                let (actual_element, region) = match actual {
+                    Ty::Slice {
+                        element: actual_element,
+                        region,
+                        ..
+                    } => (self.env.type_table[actual_element as usize], region),
+                    Ty::Ref { inner, region, .. } => {
+                        let Ty::Array {
+                            element: actual_element,
+                            ..
+                        } = self.env.type_table[inner as usize]
+                        else {
+                            return Ok(());
+                        };
+                        (self.env.type_table[actual_element as usize], region)
+                    }
+                    _ => return Ok(()),
+                };
+                if let Some(name) = lifetime.as_deref() {
+                    self.bind_inferred_region(bindings, name, region, span)?;
+                }
+                self.infer_regions_from_type_expr(element, actual_element, bindings, span)
+            }
+            TypeExprKind::DynRef { lifetime, .. } => {
+                // `&T` initializers coerce to `&dyn Trait` after inference.
+                let region = match actual {
+                    Ty::Dyn { region, .. } | Ty::Ref { region, .. } => region,
+                    _ => return Ok(()),
+                };
+                if let Some(name) = lifetime.as_deref() {
+                    self.bind_inferred_region(bindings, name, region, span)?;
+                }
+                Ok(())
+            }
+            TypeExprKind::Array { element, .. } => {
+                let Ty::Array {
+                    element: actual_element,
+                    ..
+                } = actual
+                else {
+                    return Ok(());
+                };
+                self.infer_regions_from_type_expr(
+                    element,
+                    self.env.type_table[actual_element as usize],
+                    bindings,
+                    span,
+                )
+            }
+            TypeExprKind::Generic {
+                path,
+                lifetimes,
+                arguments,
+            } => {
+                let Some(TypeName::Generic(_)) =
+                    self.env
+                        .names
+                        .resolve_type_path(&self.current_module, path, type_expr.span)?
+                else {
+                    return Ok(());
+                };
+                let (actual_type_arguments, actual_region_arguments) = match actual {
+                    Ty::Struct { index, .. } => {
+                        self.env.ensure_struct(index as usize, type_expr.span)?;
+                        let entry = &self.env.structs[index as usize];
+                        (entry.type_arguments.clone(), entry.region_arguments.clone())
+                    }
+                    Ty::Enum { index, .. } => {
+                        self.env.ensure_enum(index as usize, type_expr.span)?;
+                        let entry = &self.env.enums[index as usize];
+                        (entry.type_arguments.clone(), entry.region_arguments.clone())
+                    }
+                    _ => return Ok(()),
+                };
+                for (name, region) in lifetimes.iter().zip(&actual_region_arguments) {
+                    self.bind_inferred_region(bindings, name, *region, span)?;
+                }
+                for (argument, concrete) in arguments.iter().zip(&actual_type_arguments) {
+                    self.infer_regions_from_type_expr(argument, *concrete, bindings, span)?;
+                }
+                Ok(())
+            }
+            TypeExprKind::Named(_) => Ok(()),
+        }
+    }
+
+    /// Collects the template's lifetime bindings for an aggregate literal:
+    /// seeded from `expected`'s region arguments when it instantiates the
+    /// same template, then refined from each field or payload initializer.
+    /// Every declared lifetime parameter must end up bound.
+    fn infer_aggregate_regions(
+        &mut self,
+        is_struct: bool,
+        template: &str,
+        lifetime_params: &[String],
+        field_exprs: &[(&TypeExpr, Ty, Span)],
+        expected: Option<Ty>,
+        span: Span,
+    ) -> Result<Vec<Region>, Diagnostic> {
+        if lifetime_params.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut bindings: BTreeMap<String, Region> = BTreeMap::new();
+        if let Some(expected_ty) = expected {
+            let index = match expected_ty {
+                Ty::Struct { index, .. } if is_struct => Some(index),
+                Ty::Enum { index, .. } if !is_struct => Some(index),
+                _ => None,
+            };
+            if let Some(index) = index {
+                if is_struct {
+                    self.env.ensure_struct(index as usize, span)?;
+                } else {
+                    self.env.ensure_enum(index as usize, span)?;
+                }
+                let entry_template = if is_struct {
+                    self.env.structs[index as usize].template.clone()
+                } else {
+                    self.env.enums[index as usize].template.clone()
+                };
+                if entry_template.as_deref() == Some(template) {
+                    let region_arguments = if is_struct {
+                        self.env.structs[index as usize].region_arguments.clone()
+                    } else {
+                        self.env.enums[index as usize].region_arguments.clone()
+                    };
+                    for (name, region) in lifetime_params.iter().zip(&region_arguments) {
+                        self.bind_inferred_region(&mut bindings, name, *region, span)?;
+                    }
+                }
+            }
+        }
+        for (type_expr, actual, expr_span) in field_exprs {
+            self.infer_regions_from_type_expr(type_expr, *actual, &mut bindings, *expr_span)?;
+        }
+        // A lifetime parameter no initializer constrains (a unit variant's
+        // unused region, for example) becomes `Infer`: the instance accepts
+        // any region at use sites, like an elided `'_`.
+        let mut regions = Vec::with_capacity(lifetime_params.len());
+        for name in lifetime_params {
+            regions.push(bindings.remove(name).unwrap_or(Region::Infer));
+        }
+        Ok(regions)
     }
 
     fn expect_type(&self, actual: Ty, expected: Ty, span: Span) -> Result<(), Diagnostic> {
@@ -3598,6 +4418,11 @@ impl Checker {
         if let Some((actual_region, expected_region, mutable)) = same_borrow_shape(actual, expected)
             && self.region_compatible(actual_region, expected_region, mutable)
         {
+            return Ok(());
+        }
+        // Aggregate instances of the same template whose region arguments
+        // differ only covariantly are compatible too.
+        if self.tys_compatible_modulo_regions(actual, expected, true) {
             return Ok(());
         }
         Err(Diagnostic::new(
@@ -4533,7 +5358,9 @@ impl Checker {
                 let expected = self.env.resolve(module, type_expr, &BTreeMap::new())?;
                 Ok(expected == actual)
             }
-            TypeExprKind::Generic { path, arguments } => {
+            TypeExprKind::Generic {
+                path, arguments, ..
+            } => {
                 let Some(TypeName::Generic(template)) =
                     self.env
                         .names
@@ -4863,11 +5690,20 @@ impl Checker {
                 span,
             ));
         }
-        let mut arg_regions = Vec::with_capacity(args.len());
+        let mut arg_tys = Vec::with_capacity(args.len());
         for (argument, parameter_ty) in args.iter_mut().zip(&signature.params[1..]) {
-            let argument_ty =
-                self.check_call_argument(argument, Some(erase_top_region(*parameter_ty)), span)?;
-            arg_regions.push(top_region(argument_ty));
+            let deferred = self.ty_has_nested_named_region(*parameter_ty);
+            let argument_ty = self.check_call_argument(
+                argument,
+                if deferred {
+                    None
+                } else {
+                    Some(erase_top_region(*parameter_ty))
+                },
+                is_mut_borrow_ty(*parameter_ty),
+                span,
+            )?;
+            arg_tys.push(argument_ty);
         }
         let expected_receiver = signature.params[0];
         let depth = deref_types.len();
@@ -4917,7 +5753,9 @@ impl Checker {
                         }
                         let receiver_node_span = node.span;
                         // The synthesized borrow carries the place's real
-                        // region so call-site lifetime binding sees it.
+                        // region and the receiver's actual type so call-site
+                        // lifetime binding sees concrete regions, not the
+                        // signature's named ones.
                         let place_region = self.borrow_region(&node);
                         let mut borrowed = Expr::new(
                             ExprKind::Ref {
@@ -4926,7 +5764,13 @@ impl Checker {
                             },
                             receiver_node_span,
                         );
-                        borrowed.ty = set_top_region(expected_receiver, place_region);
+                        borrowed.ty = make_ref_type(
+                            &mut self.env.type_table,
+                            receiver_ty,
+                            expected_mutable,
+                            place_region,
+                            receiver_node_span,
+                        )?;
                         node = borrowed;
                     } else {
                         return Err(Diagnostic::new(
@@ -4978,19 +5822,21 @@ impl Checker {
             }
         }
 
-        // Bind the method's lifetime regions: the receiver occupies
-        // `params[0]` and each argument binds its parameter's region.
+        // Bind the method's lifetime regions structurally: the receiver
+        // occupies `params[0]` and each argument binds its parameter's
+        // regions, including regions nested inside aggregate arguments.
         let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
-        self.bind_call_region(
-            &mut bindings,
-            signature.params[0],
-            top_region(node.ty),
-            span,
-        )?;
-        for (parameter_ty, arg_region) in signature.params[1..].iter().zip(arg_regions) {
-            self.bind_call_region(&mut bindings, *parameter_ty, arg_region, span)?;
+        self.bind_regions_deep(signature.params[0], node.ty, &mut bindings, span)?;
+        for (parameter_ty, argument_ty) in signature.params[1..].iter().zip(&arg_tys) {
+            self.bind_regions_deep(*parameter_ty, *argument_ty, &mut bindings, span)?;
         }
-        let ret = substitute_ret_region(signature.ret, &bindings);
+        for (argument, parameter_ty) in args.iter_mut().zip(&signature.params[1..]) {
+            if self.ty_has_nested_named_region(*parameter_ty) {
+                let concrete = self.substitute_regions_deep(*parameter_ty, &bindings, span)?;
+                self.coerce_checked_value(argument, concrete)?;
+            }
+        }
+        let ret = self.substitute_regions_deep(signature.ret, &bindings, span)?;
 
         let old_args = core::mem::take(args);
         let mut call_args = Vec::with_capacity(1 + old_args.len());
@@ -5193,7 +6039,7 @@ impl Checker {
         let Ty::Dyn {
             trait_index,
             mutable,
-            region: receiver_region,
+            ..
         } = receiver.ty
         else {
             unreachable!("caller checked for a trait-object receiver")
@@ -5280,19 +6126,44 @@ impl Checker {
         // receiver; its region is already concrete.
         let arg_iter = args.iter_mut();
         let mut param_iter = param_tys.iter();
-        if matches!(
+        let has_self = matches!(
             signature.receiver,
             Some(Receiver::Shared) | Some(Receiver::Mutable)
-        ) {
+        );
+        if has_self {
             let self_param = param_iter.next().expect("synthetic self param");
-            self.bind_call_region(&mut bindings, *self_param, Some(receiver_region), span)?;
+            self.bind_regions_deep(*self_param, receiver.ty, &mut bindings, span)?;
         }
+        let mut arg_tys = Vec::with_capacity(param_tys.len());
         for (argument, parameter_ty) in arg_iter.zip(param_iter) {
-            let argument_ty =
-                self.check_call_argument(argument, Some(erase_top_region(*parameter_ty)), span)?;
-            self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument_ty), span)?;
+            let deferred = self.ty_has_nested_named_region(*parameter_ty);
+            let argument_ty = self.check_call_argument(
+                argument,
+                if deferred {
+                    None
+                } else {
+                    Some(erase_top_region(*parameter_ty))
+                },
+                is_mut_borrow_ty(*parameter_ty),
+                span,
+            )?;
+            arg_tys.push(argument_ty);
         }
-        let ret = substitute_ret_region(ret, &bindings);
+        for (parameter_ty, argument_ty) in
+            param_tys.iter().skip(usize::from(has_self)).zip(&arg_tys)
+        {
+            self.bind_regions_deep(*parameter_ty, *argument_ty, &mut bindings, span)?;
+        }
+        for (argument, parameter_ty) in args
+            .iter_mut()
+            .zip(param_tys.iter().skip(usize::from(has_self)))
+        {
+            if self.ty_has_nested_named_region(*parameter_ty) {
+                let concrete = self.substitute_regions_deep(*parameter_ty, &bindings, span)?;
+                self.coerce_checked_value(argument, concrete)?;
+            }
+        }
+        let ret = self.substitute_regions_deep(ret, &bindings, span)?;
         let old_receiver =
             core::mem::replace(receiver, Box::new(Expr::new(ExprKind::Int(0), span)));
         let old_args = core::mem::take(args);
@@ -5937,26 +6808,37 @@ impl Checker {
     }
 
     /// True when `type_expr` mentions a template type parameter that has not
-    /// been bound in `substitutions` yet.
+    /// been bound in `substitutions` yet, or any of the template's lifetime
+    /// parameters (which bind structurally at the call site, not through
+    /// type resolution).
     fn type_expr_has_unbound(
         &self,
         type_expr: &TypeExpr,
         template_params: &[TypeParam],
+        lifetime_params: &[String],
         substitutions: &BTreeMap<String, Ty>,
     ) -> bool {
+        if type_expr_mentions_lifetime_params(type_expr, lifetime_params) {
+            return true;
+        }
         match &type_expr.kind {
             TypeExprKind::Named(name) => {
                 template_params.iter().any(|param| &param.name == name)
                     && !substitutions.contains_key(name)
             }
             TypeExprKind::Generic { arguments, .. } => arguments.iter().any(|argument| {
-                self.type_expr_has_unbound(argument, template_params, substitutions)
+                self.type_expr_has_unbound(
+                    argument,
+                    template_params,
+                    lifetime_params,
+                    substitutions,
+                )
             }),
             TypeExprKind::Array { element, .. } | TypeExprKind::Slice { element, .. } => {
-                self.type_expr_has_unbound(element, template_params, substitutions)
+                self.type_expr_has_unbound(element, template_params, lifetime_params, substitutions)
             }
             TypeExprKind::Ref { inner, .. } => {
-                self.type_expr_has_unbound(inner, template_params, substitutions)
+                self.type_expr_has_unbound(inner, template_params, lifetime_params, substitutions)
             }
             TypeExprKind::DynRef { .. } => false,
         }
@@ -5969,9 +6851,10 @@ impl Checker {
         module: &str,
         type_expr: &TypeExpr,
         template_params: &[TypeParam],
+        lifetime_params: &[String],
         substitutions: &BTreeMap<String, Ty>,
     ) -> Result<Option<Ty>, Diagnostic> {
-        if self.type_expr_has_unbound(type_expr, template_params, substitutions) {
+        if self.type_expr_has_unbound(type_expr, template_params, lifetime_params, substitutions) {
             return Ok(None);
         }
         let mut parameters = self.current_type_params.clone();
@@ -5982,11 +6865,14 @@ impl Checker {
     }
 
     /// Matches a template type expression against a concrete actual type,
-    /// binding template parameters in `substitutions`.
+    /// binding template parameters in `substitutions`. Lifetime parameters
+    /// are ignored here: they bind structurally against the resolved
+    /// signature types at the call site.
     fn unify_type(
         &mut self,
         module: &str,
         template_params: &[TypeParam],
+        lifetime_params: &[String],
         substitutions: &mut BTreeMap<String, Ty>,
         type_expr: &TypeExpr,
         actual: Ty,
@@ -6033,8 +6919,15 @@ impl Checker {
                     ))
                 }
             }
-            TypeExprKind::Generic { path, arguments } => {
-                if !self.type_expr_has_unbound(type_expr, template_params, substitutions) {
+            TypeExprKind::Generic {
+                path, arguments, ..
+            } => {
+                if !self.type_expr_has_unbound(
+                    type_expr,
+                    template_params,
+                    lifetime_params,
+                    substitutions,
+                ) {
                     let mut parameters = self.current_type_params.clone();
                     for (param, ty) in substitutions.iter() {
                         parameters.insert(param.clone(), *ty);
@@ -6103,7 +6996,14 @@ impl Checker {
                     ));
                 }
                 for (argument, concrete) in arguments.iter().zip(&template_arguments) {
-                    self.unify_type(module, template_params, substitutions, argument, *concrete)?;
+                    self.unify_type(
+                        module,
+                        template_params,
+                        lifetime_params,
+                        substitutions,
+                        argument,
+                        *concrete,
+                    )?;
                 }
                 Ok(())
             }
@@ -6129,7 +7029,14 @@ impl Checker {
                     ));
                 }
                 let element_ty = self.env.type_table[actual_element as usize];
-                self.unify_type(module, template_params, substitutions, element, element_ty)
+                self.unify_type(
+                    module,
+                    template_params,
+                    lifetime_params,
+                    substitutions,
+                    element,
+                    element_ty,
+                )
             }
             TypeExprKind::Ref { mutable, inner, .. } => {
                 let Ty::Ref {
@@ -6156,7 +7063,14 @@ impl Checker {
                     ));
                 }
                 let inner_ty = self.env.type_table[actual_inner as usize];
-                self.unify_type(module, template_params, substitutions, inner, inner_ty)
+                self.unify_type(
+                    module,
+                    template_params,
+                    lifetime_params,
+                    substitutions,
+                    inner,
+                    inner_ty,
+                )
             }
             TypeExprKind::Slice {
                 mutable, element, ..
@@ -6211,26 +7125,52 @@ impl Checker {
                 self.unify_type(
                     module,
                     template_params,
+                    lifetime_params,
                     substitutions,
                     element,
                     actual_element_ty,
                 )
             }
-            TypeExprKind::DynRef { .. } => {
-                let expected =
+            TypeExprKind::DynRef {
+                mutable,
+                path,
+                lifetime,
+            } => {
+                // Lifetime parameters bind at the call site; compare the
+                // trait and mutability only.
+                let Some(trait_key) =
                     self.env
-                        .resolve(module, type_expr, &self.current_type_params.clone())?;
-                if expected == actual {
-                    Ok(())
-                } else {
-                    Err(Diagnostic::new(
+                        .names
+                        .resolve_trait_path(module, path, type_expr.span)?
+                else {
+                    return Err(Diagnostic::new(
+                        format!("unknown trait `{path}`"),
+                        type_expr.span,
+                    ));
+                };
+                let _ = lifetime;
+                match actual {
+                    Ty::Dyn {
+                        trait_index,
+                        mutable: actual_mutable,
+                        ..
+                    } if self.env.trait_keys[trait_index as usize] == trait_key
+                        && *mutable == actual_mutable =>
+                    {
+                        Ok(())
+                    }
+                    // `&T`/`&mut T` coerce to `&dyn Trait`/`&mut dyn Trait`
+                    // at the coercion site; when the expected type was
+                    // deferred (lifetime parameters), the argument is still
+                    // a plain reference here.
+                    Ty::Ref { .. } => Ok(()),
+                    _ => Err(Diagnostic::new(
                         format!(
-                            "expected `{}`, found `{}`",
-                            self.env.type_name(expected),
+                            "expected a trait object, found `{}`",
                             self.env.type_name(actual)
                         ),
                         type_expr.span,
-                    ))
+                    )),
                 }
             }
         }
@@ -6242,16 +7182,28 @@ impl Checker {
         &mut self,
         module: &str,
         template_params: &[TypeParam],
+        lifetime_params: &[String],
         substitutions: &mut BTreeMap<String, Ty>,
         parameter_type: &TypeExpr,
         argument: &mut Expr,
     ) -> Result<Ty, Diagnostic> {
-        let expected =
-            self.expected_param_type(module, parameter_type, template_params, substitutions)?;
-        let actual = self.check_call_argument(argument, expected, argument.span)?;
+        let expected = self.expected_param_type(
+            module,
+            parameter_type,
+            template_params,
+            lifetime_params,
+            substitutions,
+        )?;
+        let actual = self.check_call_argument(
+            argument,
+            expected,
+            expected.is_some_and(is_mut_borrow_ty) || type_expr_mut_borrow_top(parameter_type),
+            argument.span,
+        )?;
         self.unify_type(
             module,
             template_params,
+            lifetime_params,
             substitutions,
             parameter_type,
             actual,
@@ -6265,6 +7217,7 @@ impl Checker {
         &mut self,
         module: &str,
         template_params: &[TypeParam],
+        lifetime_params: &[String],
         substitutions: &mut BTreeMap<String, Ty>,
         parameter_types: &[TypeExpr],
         arguments: &mut [Expr],
@@ -6279,6 +7232,7 @@ impl Checker {
                 argument_types[index] = self.infer_one_argument(
                     module,
                     template_params,
+                    lifetime_params,
                     substitutions,
                     &parameter_types[index],
                     &mut arguments[index],
@@ -6298,6 +7252,11 @@ impl Checker {
             same_borrow_shape(expr.ty, expected)
             && self.region_compatible(actual_region, expected_region, mutable)
         {
+            return Ok(());
+        }
+        // Aggregate instances of the same template whose region arguments
+        // differ only covariantly are compatible too.
+        if self.tys_compatible_modulo_regions(expr.ty, expected, true) {
             return Ok(());
         }
         if let (
@@ -6320,10 +7279,14 @@ impl Checker {
                 && array_element == element
             {
                 // Preserve the borrow's region across the `&array` to
-                // `&[T]` coercion.
+                // `&[T]` coercion, but only when it satisfies the expected
+                // region.
                 let region = top_region(expr.ty).unwrap_or(Region::Infer);
-                expr.ty = set_top_region(expected, region);
-                return Ok(());
+                let expected_region = top_region(expected).unwrap_or(Region::Infer);
+                if self.region_compatible(region, expected_region, mutable) {
+                    expr.ty = set_top_region(expected, region);
+                    return Ok(());
+                }
             }
         }
         // `&T` to `&dyn Trait` unsizing on an already-checked reference
@@ -6351,6 +7314,19 @@ impl Checker {
                     format!(
                         "type `{}` does not implement trait `{trait_key}`",
                         self.env.type_name(inner_ty)
+                    ),
+                    expr.span,
+                ));
+            }
+            // The unsized fat pointer keeps the reference's region; it must
+            // satisfy the expected region.
+            let expected_region = top_region(expected).unwrap_or(Region::Infer);
+            if !self.region_compatible(region, expected_region, dyn_mutable) {
+                return Err(Diagnostic::new(
+                    format!(
+                        "expected `{}`, found `{}`",
+                        self.env.type_name(expected),
+                        self.env.type_name(expr.ty)
                     ),
                     expr.span,
                 ));
@@ -6525,6 +7501,7 @@ impl Checker {
             self.infer_one_argument(
                 &template.module,
                 &template.type_params,
+                &template.lifetime_params,
                 &mut substitutions,
                 &parameter_types[index],
                 argument,
@@ -6535,11 +7512,17 @@ impl Checker {
         if let Some(expected_ty) = expected
             && expected_ty != Ty::Never
             && let Some(ret_expr) = &template.ret
-            && self.type_expr_has_unbound(ret_expr, &template.type_params, &substitutions)
+            && self.type_expr_has_unbound(
+                ret_expr,
+                &template.type_params,
+                &template.lifetime_params,
+                &substitutions,
+            )
         {
             self.unify_type(
                 &template.module,
                 &template.type_params,
+                &template.lifetime_params,
                 &mut substitutions,
                 ret_expr,
                 expected_ty,
@@ -6553,6 +7536,7 @@ impl Checker {
             self.infer_one_argument(
                 &template.module,
                 &template.type_params,
+                &template.lifetime_params,
                 &mut substitutions,
                 &parameter_types[index],
                 argument,
@@ -6587,13 +7571,22 @@ impl Checker {
         }
         let (concrete_key, signature) =
             self.instantiate_function(template_key, &type_arguments, span)?;
+        // Bind the callee's lifetime regions structurally — including
+        // regions nested inside aggregate type arguments — then substitute
+        // them into the parameter and return types.
         let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
-        for (argument, parameter_ty) in args.iter_mut().zip(&signature.params) {
-            self.coerce_checked_value(argument, erase_top_region(*parameter_ty))?;
-            self.bind_call_region(&mut bindings, *parameter_ty, top_region(argument.ty), span)?;
+        for (argument, parameter_ty) in args.iter().zip(&signature.params) {
+            self.bind_regions_deep(*parameter_ty, argument.ty, &mut bindings, span)?;
+        }
+        let mut concrete_params = Vec::with_capacity(signature.params.len());
+        for parameter_ty in &signature.params {
+            concrete_params.push(self.substitute_regions_deep(*parameter_ty, &bindings, span)?);
+        }
+        for (argument, parameter_ty) in args.iter_mut().zip(&concrete_params) {
+            self.coerce_checked_value(argument, *parameter_ty)?;
         }
         *callee = concrete_key;
-        Ok(substitute_ret_region(signature.ret, &bindings))
+        self.substitute_regions_deep(signature.ret, &bindings, span)
     }
 
     /// Resolves `Enum::Variant` when `Enum` names a generic enum template.
@@ -6673,9 +7666,10 @@ impl Checker {
                 }
             }
         }
-        let _argument_types = self.infer_argument_types(
+        let argument_types = self.infer_argument_types(
             &template.module,
             &template.type_params,
+            &template.lifetime_params,
             &mut substitutions,
             &variant_def.fields,
             args,
@@ -6696,9 +7690,23 @@ impl Checker {
             .iter()
             .map(|param| substitutions[&param.name])
             .collect();
-        let concrete_ty = self
-            .env
-            .instantiate_type(template_key, &type_arguments, span)?;
+        let field_exprs: Vec<(&TypeExpr, Ty, Span)> = variant_def
+            .fields
+            .iter()
+            .zip(&argument_types)
+            .map(|(field, ty)| (field, *ty, field.span))
+            .collect();
+        let regions = self.infer_aggregate_regions(
+            false,
+            template_key,
+            &template.lifetime_params,
+            &field_exprs,
+            expected,
+            span,
+        )?;
+        let concrete_ty =
+            self.env
+                .instantiate_type(template_key, &type_arguments, &regions, span)?;
         let Ty::Enum { index, .. } = concrete_ty else {
             unreachable!("enum template instantiates to an enum")
         };
@@ -6782,12 +7790,14 @@ impl Checker {
                     &template.module,
                     &field.ty,
                     &template.type_params,
+                    &template.lifetime_params,
                     &substitutions,
                 )?;
                 let actual = self.check_expr(&mut init.value, expected_ty)?;
                 self.unify_type(
                     &template.module,
                     &template.type_params,
+                    &template.lifetime_params,
                     &mut substitutions,
                     &field.ty,
                     actual,
@@ -6810,9 +7820,26 @@ impl Checker {
             .iter()
             .map(|param| substitutions[&param.name])
             .collect();
-        let concrete_ty = self
-            .env
-            .instantiate_type(template_key, &type_arguments, span)?;
+        let mut field_exprs: Vec<(&TypeExpr, Ty, Span)> = Vec::with_capacity(fields.len());
+        for init in fields.iter() {
+            let field = template
+                .fields
+                .iter()
+                .find(|field| field.name == init.name)
+                .expect("field name was validated");
+            field_exprs.push((&field.ty, init.value.ty, field.ty.span));
+        }
+        let regions = self.infer_aggregate_regions(
+            true,
+            template_key,
+            &template.lifetime_params,
+            &field_exprs,
+            expected,
+            span,
+        )?;
+        let concrete_ty =
+            self.env
+                .instantiate_type(template_key, &type_arguments, &regions, span)?;
         let Ty::Struct { index, .. } = concrete_ty else {
             unreachable!("struct template instantiates to a struct")
         };
@@ -7027,24 +8054,45 @@ impl Checker {
                         // Bind the callee's lifetime parameters to the
                         // regions of the corresponding arguments; named
                         // parameter regions are erased for the per-argument
-                        // check and enforced here instead.
+                        // check and enforced here instead. Parameters whose
+                        // regions appear inside aggregate arguments are
+                        // checked without an expected type and verified
+                        // after binding.
                         let mut bindings: BTreeMap<u32, Region> = BTreeMap::new();
-                        for (argument, expected_argument) in args.iter_mut().zip(&signature.params)
-                        {
+                        let mut argument_tys = Vec::with_capacity(args.len());
+                        for (argument, parameter_ty) in args.iter_mut().zip(&signature.params) {
+                            let deferred = self.ty_has_nested_named_region(*parameter_ty);
                             let argument_ty = self.check_call_argument(
                                 argument,
-                                Some(erase_top_region(*expected_argument)),
+                                if deferred {
+                                    None
+                                } else {
+                                    Some(erase_top_region(*parameter_ty))
+                                },
+                                is_mut_borrow_ty(*parameter_ty),
                                 span,
                             )?;
-                            self.bind_call_region(
+                            argument_tys.push(argument_ty);
+                        }
+                        for (parameter_ty, argument_ty) in
+                            signature.params.iter().zip(&argument_tys)
+                        {
+                            self.bind_regions_deep(
+                                *parameter_ty,
+                                *argument_ty,
                                 &mut bindings,
-                                *expected_argument,
-                                top_region(argument_ty),
                                 span,
                             )?;
                         }
+                        for (argument, parameter_ty) in args.iter_mut().zip(&signature.params) {
+                            if self.ty_has_nested_named_region(*parameter_ty) {
+                                let concrete =
+                                    self.substitute_regions_deep(*parameter_ty, &bindings, span)?;
+                                self.coerce_checked_value(argument, concrete)?;
+                            }
+                        }
                         *callee = canonical;
-                        Ok(substitute_ret_region(signature.ret, &bindings))
+                        self.substitute_regions_deep(signature.ret, &bindings, span)
                     }
                     Some(ValueTarget::GenericFunction(template)) => self
                         .instantiate_generic_function_call(&template, callee, args, expected, span),
@@ -9768,12 +10816,6 @@ enum Payload { Data([i64; 2]), Empty }",
         assert!(error("fn f() -> &'static i64 { return &1; } fn main() {}")
             .message
             .contains("cannot return a reference to a temporary value"));
-        assert!(error("struct S { r: &i64 } fn main() {}")
-            .message
-            .contains("cannot hold a reference"));
-        assert!(error("enum E { A(&i64) } fn main() {}")
-            .message
-            .contains("cannot hold a reference"));
         assert!(error("fn main() { let a: [&i64; 1] = [&1]; }")
             .message
             .contains("array element type `reference` is not supported"));
@@ -9841,9 +10883,6 @@ enum Payload { Data([i64; 2]), Empty }",
         assert!(error("fn f() -> &[i64] { } fn main() {}")
             .message
             .contains("missing lifetime specifier"));
-        assert!(error("struct S { data: &[i64] } fn main() {}")
-            .message
-            .contains("cannot hold a slice"));
         assert!(error("fn f(a: [&[i64]; 1]) {} fn main() {}")
             .message
             .contains("array element type `slice` is not supported"));
@@ -10998,11 +12037,6 @@ fn main() -> i64 {
                 .contains("missing lifetime specifier")
         );
         assert!(
-            error("trait T { fn f(&self); } struct S { value: &dyn T } fn main() {}")
-                .message
-                .contains("cannot hold a trait object")
-        );
-        assert!(
             error("trait T { fn f(&self); } struct N { x: i64 } impl T for N { fn f(&self) {} } fn main() { let n = N { x: 1 }; let o: &dyn T = &n; let v = match o { _ => 1 }; }")
                 .message
                 .contains("cannot match on values of type `&dyn T`")
@@ -11414,13 +12448,14 @@ fn main() -> i64 {
             "struct Pair { a: &'static mut i64, b: i64 } static mut X: i64 = 1; static mut Y: i64 = 2; fn main() { let mut p = Pair { a: &mut X, b: 2 }; let r = p.a; p.a = &mut Y; *p.a = 5; }",
         )
         .expect("reinitializing a moved field checks");
-        // Non-'static borrows remain rejected in aggregate storage.
-        assert!(error("struct S { r: &i64 } fn main() {}")
-            .message
-            .contains("cannot hold a reference without a `'static` region"));
-        assert!(error("enum E { A(&i64) } fn main() {}")
-            .message
-            .contains("cannot hold a reference without a `'static` region"));
+        // Non-'static borrows are allowed in aggregate storage: elided
+        // regions infer per use, and `'a` parameters give named regions.
+        analyze_source(
+            "struct S { r: &i64 } fn main() { let x = 1; let s = S { r: &x }; let v = *s.r; }",
+        )
+        .expect("elided-region borrow field checks");
+        analyze_source("struct S<'a> { r: &'a i64 } fn main() { let x = 1; let s = S { r: &x }; let v = *s.r; }")
+            .expect("lifetime-parameter borrow field checks");
         analyze_source("struct S { r: &'static [i64] } fn main() {}")
             .expect("'static slice field checks");
         // A local borrow cannot be stored in a `'static` field.
@@ -11435,5 +12470,82 @@ fn main() -> i64 {
         )
         .message
         .contains("undeclared lifetime"));
+    }
+
+    #[test]
+    fn checks_lifetime_parameter_aggregates() {
+        // Structs and enums declare lifetime parameters; literals infer the
+        // concrete region from their field initializers.
+        analyze_source(
+            "struct Ref<'a> { r: &'a i64, n: i64 } fn make<'a>(x: &'a i64, n: i64) -> Ref<'a> { return Ref { r: x, n: n }; } fn get<'a>(s: Ref<'a>) -> &'a i64 { return s.r; } fn main() { let x = 1; let s = make(&x, 2); let v = *get(s) + s.n; }",
+        )
+        .expect("lifetime struct through signatures checks");
+        analyze_source(
+            "enum Choice<'a> { Yes(&'a i64), No } fn main() { let x = 1; let c = Choice::Yes(&x); let v = match c { Choice::Yes(r) => *r, Choice::No => 0 }; let d = Choice::No; }",
+        )
+        .expect("lifetime enum variant checks");
+        // Nested lifetime aggregates resolve per-instance.
+        analyze_source(
+            "struct Inner<'a> { v: &'a i64 } struct Outer<'a> { inner: Inner<'a>, tag: &'a i64 } fn main() { let x = 1; let o = Outer { inner: Inner { v: &x }, tag: &x }; let v = *o.inner.v + *o.tag; }",
+        )
+        .expect("nested lifetime aggregates check");
+        // Mixed lifetime and type parameters.
+        analyze_source(
+            "struct Pair<'a, T> { r: &'a T, v: T } fn main() { let x = 1; let p = Pair { r: &x, v: 2 }; let a = *p.r + p.v; let q: Pair<'_, i64> = p; let b = *q.r; }",
+        )
+        .expect("mixed lifetime and type parameters check");
+        // Slice, mutable, and trait-object fields carry regions too.
+        analyze_source(
+            "struct S<'a> { data: &'a [i64] } fn sum<'a>(s: S<'a>) -> i64 { return s.data[0]; } fn main() { let values = [1, 2, 3]; let s = S { data: &values }; let v = sum(s); }",
+        )
+        .expect("slice field with lifetime checks");
+        analyze_source(
+            "struct M<'a> { r: &'a mut i64 } fn bump<'a>(m: M<'a>) { *m.r = *m.r + 1; } fn main() { let mut x = 1; let m = M { r: &mut x }; bump(m); }",
+        )
+        .expect("mutable lifetime field checks");
+        analyze_source(
+            "trait Value { fn value(&self) -> i64; } struct N { x: i64 } impl Value for N { fn value(&self) -> i64 { return self.x; } } struct O<'a> { o: &'a dyn Value } fn main() { let n = N { x: 4 }; let o = O { o: &n }; let v = o.o.value(); }",
+        )
+        .expect("dyn field with lifetime checks");
+        // An explicit annotation pins the region: `Ref<'static>` only
+        // accepts `'static` borrows, and covariant regions flow through
+        // signatures both ways.
+        analyze_source(
+            "struct Ref<'a> { r: &'a i64 } static X: i64 = 9; fn id<'a>(s: Ref<'a>) -> Ref<'a> { return s; } fn main() { let s: Ref<'static> = Ref { r: &X }; let t = id(s); let v = *t.r; }",
+        )
+        .expect("'static annotation and covariant flow check");
+        // Rejections: unused and undeclared lifetime parameters, arity,
+        // and region mismatches.
+        assert!(error("struct Bad<'a, 'b> { r: &'a i64 } fn main() {}")
+            .message
+            .contains("`'b` is never used"));
+        assert!(
+            error("struct Bad<'a> { r: &'b i64 } fn main() {}")
+                .message
+                .contains("undeclared lifetime ` 'b`")
+                || error("struct Bad<'a> { r: &'b i64 } fn main() {}")
+                    .message
+                    .contains("undeclared lifetime `'b`")
+        );
+        assert!(
+            error("struct Ref<'a> { r: &'a i64 } fn main() { let s: Ref = Ref { r: &1 }; }")
+                .message
+                .contains("lifetime argument(s)")
+        );
+        assert!(error("struct Ref<'a> { r: &'a i64 } fn main() { let s: Ref<'static, 'static> = Ref { r: &1 }; }")
+            .message
+            .contains("expects 1 lifetime argument(s) but 2"));
+        // A local borrow cannot be stored through a `'static` annotation.
+        assert!(error(
+            "struct Ref<'a> { r: &'a i64 } fn main() { let x = 1; let s: Ref<'static> = Ref { r: &x }; }"
+        )
+        .message
+        .contains("expected `Ref<'static>`"));
+        // Distinct named regions cannot unify.
+        assert!(error(
+            "struct Ref<'a> { r: &'a i64 } fn f<'a, 'b>(x: Ref<'a>, y: Ref<'b>) -> Ref<'a> { return y; } fn main() {}"
+        )
+        .message
+        .contains("expected `Ref<'r"));
     }
 }
