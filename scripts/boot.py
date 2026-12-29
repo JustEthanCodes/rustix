@@ -1729,6 +1729,98 @@ def process_smoke_workflow(timeout: int) -> None:
     print("Restored the default release kernel and ISO after the Ring 3 init test.")
 
 
+def rustz_smoke_workflow(timeout: int) -> None:
+    """Boot an opt-in init build that runs rustz-compiled samples and then runs
+    the Rustix-targeted rustz compiler itself on Rustix against a disposable
+    RWFS volume, executing the ELF it produces."""
+    failure: BuildError | OSError | subprocess.SubprocessError | None = None
+    disk_image = TARGET_DIR / "rustix-rustz-smoke.img"
+    try:
+        disk_image.unlink(missing_ok=True)
+        build_rwfs_image(disk_image, sector_count=8192)
+        device_arguments = rwfs_device_arguments(disk_image)
+        # Provision the disposable root volume first (same pattern as
+        # sdk-fs-smoke/diskutil-smoke).
+        build_kernel(("probe-storage-rwfs-format",), no_default_features=True)
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            ("RWFS provision passed: newly created blank QEMU disk formatted",),
+            device_arguments=device_arguments,
+        )
+
+        build_kernel(("qemu-storage", "probe-rustz"))
+        build_image()
+        uefi_smoke_test(
+            timeout,
+            (
+                "rustz: hello from ring 3",
+                "rustz: static mut str ok",
+                "rustz: structs ok",
+                "rustz: match ok",
+                "rustz: enum str ok",
+                "rustz: struct abi ok",
+                "rustz: nested patterns and if let ok",
+                "rustz: array str ok",
+                "rustz: arrays ok",
+                "rustz: refs and slices ok",
+                "rustz: number=12345",
+                "rustz: negative=-42",
+                "rustz: min=-9223372036854775808",
+                "rustz: zero=0",
+                "rustz: loops and formatting ok",
+                "rustz: modules ok",
+                "rustz: generics ok",
+                "rustz: external module ok",
+                "rustz: aggregate consts and array patterns ok",
+                "rustz: traits and methods ok",
+                "rustz: Self, defaults, and associated functions ok",
+                "rustz: format=-42 hex=ff upper=FF bin=101 oct=10 bool=true text=ok",
+                "rustz: narrow=ff wide=ffffffffffffffff braces={} ok",
+                "rustz: format intrinsic ok",
+                "rustz: generic impls ok",
+                "rustz: trait objects ok",
+                "rustz: subset checks passed",
+                "rustix-init: rustz-compiled sample spawned, waited, and exited 42",
+                "rustix-init: rustz bounds-check sample trapped with status 134",
+                "/rustz/input.rs -> /rustz/output",
+                "rustz on rustix: compiled on rustix",
+                "rustz on rustix: format=42 hex=ff",
+                "rustix-init: rustz compiled and ran a program on rustix (exit 42)",
+                "error: expected `i64`, found `bool`",
+                " --> /rustz/bad.rs:2:17",
+                "rustix-init: rustz rejected an invalid program on rustix (exit 1)",
+                "Ring 3 init passed: write/EFAULT/blocking child wait/exit syscalls, kernel wait, and process-root teardown",
+            ),
+            device_arguments=device_arguments,
+        )
+        serial_log = TARGET_DIR / "rustix-qemu-serial.log"
+        output = serial_log.read_text(encoding="latin-1") if serial_log.exists() else ""
+        if "rustz: bounds sample did not trap" in output:
+            raise BuildError(
+                "the out-of-bounds rustz sample reached its success path instead of trapping"
+            )
+        print("QEMU rustz-compiled Ring 3 sample and on-Rustix compiler run passed.")
+    except (BuildError, OSError, subprocess.SubprocessError) as error:
+        failure = error
+
+    try:
+        restore_default_image()
+    except (BuildError, OSError, subprocess.SubprocessError) as restore_error:
+        if failure is not None:
+            raise BuildError(
+                f"rustz sample workflow failed ({failure}); restoring the default image "
+                f"also failed ({restore_error})"
+            ) from restore_error
+        raise
+
+    if failure is not None:
+        raise BuildError(
+            f"rustz sample workflow failed; the default release image was restored: {failure}"
+        ) from failure
+    print("Restored the default release kernel and ISO after the rustz sample test.")
+
+
 def sdk_fs_smoke_workflow(timeout: int) -> None:
     """ABI v1.2 filesystem launch: init writes the SDK sample to RWFS with
     open/write and spawns it by path on the first boot; a second boot against
@@ -3117,6 +3209,7 @@ VERIFY_PARALLEL_JOBS = (
     "input-smoke",
     "fault-smoke",
     "process-smoke",
+    "rustz-smoke",
     "sdk-fs-smoke",
     "fd0-smoke",
     "login-smoke",
@@ -3390,6 +3483,10 @@ def main() -> int:
         "process-smoke", help="run bundled init in Ring 3 and verify syscall/wait/teardown"
     )
     process_smoke.add_argument("--timeout", type=int, default=20, help="QEMU time limit in seconds")
+    rustz_smoke = subparsers.add_parser(
+        "rustz-smoke", help="run rustz-compiled samples and the rustz compiler on Rustix"
+    )
+    rustz_smoke.add_argument("--timeout", type=int, default=90, help="QEMU time limit in seconds")
     sdk_fs_smoke = subparsers.add_parser(
         "sdk-fs-smoke", help="verify ABI v1.2 open/write/spawn-by-path launch from persistent RWFS"
     )
@@ -3507,6 +3604,10 @@ def main() -> int:
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")
             process_smoke_workflow(args.timeout)
+        elif args.command == "rustz-smoke":
+            if args.timeout <= 0:
+                raise BuildError("--timeout must be a positive number of seconds")
+            rustz_smoke_workflow(args.timeout)
         elif args.command == "sdk-fs-smoke":
             if args.timeout <= 0:
                 raise BuildError("--timeout must be a positive number of seconds")

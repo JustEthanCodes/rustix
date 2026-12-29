@@ -45,6 +45,35 @@ fn build_payload(
     cfgs: &[&str],
     edition: &str,
 ) {
+    build_payload_with_flags(
+        rustc,
+        root,
+        out_dir,
+        externs,
+        source,
+        linker_script,
+        crate_name,
+        output,
+        cfgs,
+        edition,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_payload_with_flags(
+    rustc: &OsStr,
+    root: &Path,
+    out_dir: &Path,
+    externs: &[(&str, &Path)],
+    source: &Path,
+    linker_script: &Path,
+    crate_name: &str,
+    output: &Path,
+    cfgs: &[&str],
+    edition: &str,
+    extra_flags: &[&str],
+) {
     let mut command = Command::new(rustc);
     command
         .current_dir(root)
@@ -67,6 +96,7 @@ fn build_payload(
         .arg("--check-cfg=cfg(rustix_hello_sudo_probe)")
         .arg("--check-cfg=cfg(rustix_account_sudo_probe)")
         .arg("--check-cfg=cfg(rustix_login_probe)")
+        .arg("--check-cfg=cfg(rustix_rustz_probe)")
         .arg("--crate-type=bin")
         .arg("--target=x86_64-unknown-none")
         .arg("-Cpanic=abort")
@@ -91,6 +121,9 @@ fn build_payload(
     for cfg in cfgs {
         command.arg(format!("--cfg={cfg}"));
     }
+    for flag in extra_flags {
+        command.arg(flag);
+    }
     let status = command
         .status()
         .unwrap_or_else(|_| panic!("failed to invoke rustc for {crate_name}"));
@@ -108,6 +141,31 @@ fn build_rlib(
     out_dir: &Path,
     externs: &[(&str, &Path)],
     what: &str,
+) {
+    build_rlib_with_flags(
+        rustc,
+        root,
+        crate_name,
+        edition,
+        source,
+        out_dir,
+        externs,
+        what,
+        &[],
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rlib_with_flags(
+    rustc: &std::ffi::OsStr,
+    root: &Path,
+    crate_name: &str,
+    edition: &str,
+    source: &Path,
+    out_dir: &Path,
+    externs: &[(&str, &Path)],
+    what: &str,
+    extra_flags: &[&str],
 ) {
     let mut command = Command::new(rustc);
     command
@@ -127,6 +185,9 @@ fn build_rlib(
         command
             .arg("--extern")
             .arg(format!("{name}={}", path.display()));
+    }
+    for flag in extra_flags {
+        command.arg(flag);
     }
     let status = command
         .arg(source)
@@ -229,6 +290,30 @@ fn main() {
     }
     println!("cargo:rerun-if-changed={}", crabshell_source.display());
     println!("cargo:rerun-if-changed={}", crabshell_manifest.display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/src").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/linker.ld").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/samples").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/samples/ring3.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/samples/bounds.rs").display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("crates/rustz/src/lib.rs").display()
+    );
     println!("cargo:rerun-if-env-changed=RUSTC");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
     // The fault-probe feature selection below branches on these env vars;
@@ -243,6 +328,7 @@ fn main() {
         "CARGO_FEATURE_PROBE_FD0_INPUT",
         "CARGO_FEATURE_PROBE_LOGIN",
         "CARGO_FEATURE_PROBE_ACCOUNT_SUDO",
+        "CARGO_FEATURE_PROBE_RUSTZ",
     ] {
         println!("cargo:rerun-if-env-changed={feature_env}");
     }
@@ -257,6 +343,65 @@ fn main() {
 
     let rustc = env::var_os("RUSTC").expect("Cargo provides RUSTC");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo provides OUT_DIR"));
+
+    // Rustz samples: compiled by the in-repo `rustz` compiler (a build
+    // dependency of the kernel) rather than by rustc. The opt-in `probe-rustz`
+    // init embeds and spawns them in Ring 3: `ring3.rs` checks the language
+    // subset and exits 42; `bounds.rs` exercises the runtime array bounds
+    // check and traps with #UD (status 134).
+    // The kernel build compiles the rustz samples with the in-repo `rustz`
+    // compiler (a build dependency). External `mod name;` files are resolved
+    // against the samples directory.
+    let samples_dir = root.join("crates/rustz/samples");
+    let samples_dir_text = samples_dir
+        .to_str()
+        .expect("sample directory path is valid UTF-8");
+    let compile_rustz_sample = |source_path: &str, output_name: &str| {
+        let sample = root.join(source_path);
+        let text = std::fs::read_to_string(&sample)
+            .unwrap_or_else(|_| panic!("failed to read {}", sample.display()));
+        let mut loaded_sources: Vec<(String, String)> = Vec::new();
+        let image = {
+            let mut loader = |path: &str, out: &mut Vec<u8>| -> Result<(), String> {
+                let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                out.extend_from_slice(&bytes);
+                loaded_sources.push((
+                    String::from(path),
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ));
+                Ok(())
+            };
+            rustz::compile_with_loader(&text, samples_dir_text, &mut loader)
+        }
+        .unwrap_or_else(|error| {
+            let file_id = error.span.map_or(0, |span| span.file);
+            let rendered = if file_id == 0 {
+                error.render(&sample.display().to_string(), &text)
+            } else {
+                match loaded_sources.get((file_id - 1) as usize) {
+                    Some((path, loaded_text)) => error.render(path, loaded_text),
+                    None => error.render(&sample.display().to_string(), &text),
+                }
+            };
+            panic!("failed to compile rustz sample: {rendered}")
+        });
+        std::fs::write(out_dir.join(output_name), image)
+            .unwrap_or_else(|_| panic!("failed to write {output_name}"));
+    };
+    compile_rustz_sample("crates/rustz/samples/ring3.rs", "rustz-hello.elf");
+    compile_rustz_sample("crates/rustz/samples/bounds.rs", "rustz-bounds.elf");
+    // The on-Rustix compiler reads these sources from RWFS at runtime, so copy
+    // them verbatim into OUT_DIR for init to embed.
+    std::fs::copy(
+        root.join("crates/rustz/samples/on_rustix.rs"),
+        out_dir.join("rustz-on-rustix.rs"),
+    )
+    .expect("failed to copy the on-Rustix rustz sample");
+    std::fs::copy(
+        root.join("crates/rustz/samples/helpers.rs"),
+        out_dir.join("rustz-on-rustix-helpers.rs"),
+    )
+    .expect("failed to copy the on-Rustix rustz helpers module");
     let runtime = out_dir.join("librustix_user.rlib");
     build_rlib(
         &rustc,
@@ -298,6 +443,26 @@ fn main() {
         &out_dir,
         &[],
         "crabshell parser",
+    );
+
+    // The Rustix-targeted rustz binary links the compiler core directly. The
+    // source is `no_std` + `alloc` (no `hosted` feature), so it compiles for
+    // the freestanding target with the shared rlib flags. Size-optimize it
+    // because the resulting `rustz.elf` is embedded in the probe init carrier
+    // (the probe init must stay within the kernel's 512-page image/mapping
+    // bounds).
+    let rustz_edition = manifest_edition(&root.join("crates/rustz/Cargo.toml"));
+    let rustz_rlib = out_dir.join("librustz.rlib");
+    build_rlib_with_flags(
+        &rustc,
+        &root,
+        "rustz",
+        &rustz_edition,
+        &root.join("crates/rustz/src/lib.rs"),
+        &out_dir,
+        &[],
+        "rustz compiler core",
+        &["-Copt-level=s"],
     );
 
     // Payload build order respects embedded-image dependencies: the exec
@@ -404,6 +569,9 @@ fn main() {
     }
     if env::var_os("CARGO_FEATURE_PROBE_ACCOUNT_SUDO").is_some() {
         init_cfgs.push("rustix_account_sudo_probe");
+    }
+    if env::var_os("CARGO_FEATURE_PROBE_RUSTZ").is_some() {
+        init_cfgs.push("rustix_rustz_probe");
     }
     // Standalone SDK sample (Milestone 6 groundwork): built from the
     // `rustix-hello` crate source against the librustix rlib above, using the
@@ -513,6 +681,24 @@ fn main() {
             &edition,
         );
     }
+    // The Rustix-targeted rustz binary: the same no_std driver as the hosted
+    // CLI, using `rustix_user` open/read/write/close through `int 0x80`. The
+    // opt-in `probe-rustz` init installs and runs it on Rustix. Symbols are
+    // stripped because the binary is embedded in init, and the unstripped
+    // symbol/string tables are not mapped at runtime.
+    build_payload_with_flags(
+        &rustc,
+        &root,
+        &out_dir,
+        &[("rustix_user", &runtime), ("rustz", &rustz_rlib)],
+        &root.join("crates/rustz/src/rustix_main.rs"),
+        &root.join("crates/rustz/linker.ld"),
+        "rustz_on_rustix",
+        &out_dir.join("rustz.elf"),
+        &[],
+        &rustz_edition,
+        &["-Copt-level=s", "-Clink-arg=--strip-all"],
+    );
     build_payload(
         &rustc,
         &root,

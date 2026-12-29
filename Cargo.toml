@@ -45,6 +45,7 @@ members = [
     "crates/rustix-false",
     "crates/rustix-pwd",
     "crates/rustix-diskutil",
+    "crates/rustz",
 ]
 resolver = "3"
 
@@ -77,6 +78,8 @@ probe-storage-rwfs-powercut = ["probe-storage-write"]
 # Explicitly enabled only by the QEMU interactive runner; this driver is not a generic PCI path.
 qemu-storage = []
 boot-userspace = []
+# Opt-in probe: run a rustz-compiled sample in Ring 3 during init.
+probe-rustz = ["boot-userspace"]
 probe-user-process = ["boot-userspace"]
 probe-userspace-launch-failure = ["boot-userspace"]
 probe-user-fault = ["probe-user-process"]
@@ -101,6 +104,9 @@ fatal-register-dump = []
 crabshell = { path = "crates/crabshell" }
 rand_chacha = { version = "0.10", default-features = false }
 rand_core = { version = "0.10", default-features = false }
+
+[build-dependencies]
+rustz = { path = "crates/rustz" }
 
 [lib]
 path = "src/lib.rs"

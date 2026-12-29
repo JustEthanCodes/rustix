@@ -182,6 +182,7 @@ dependencies = [
  "crabshell",
  "rand_chacha",
  "rand_core",
+ "rustz",
 ]
 
 [[package]]
@@ -363,6 +364,10 @@ version = "0.1.0"
 dependencies = [
  "librustix",
 ]
+
+[[package]]
+name = "rustz"
+version = "0.1.0"
 
 [[package]]
 name = "syn"
