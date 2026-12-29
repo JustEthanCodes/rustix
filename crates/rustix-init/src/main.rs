@@ -2055,11 +2055,13 @@ fn rustz_on_rustix_round() {
     }
 
     // Compile /rustz/input.rs into /rustz/output, then run the written ELF.
+    // The compiler is a recursive-descent pipeline; the generic-heavy sample
+    // needs well over 32 KiB of stack, so give it 128 KiB (32 pages).
     let compile_pid = match rustix_user::spawn_path_argv(
         compiler_path,
         &["rustz", "/rustz/input.rs", "-o", "/rustz/output"],
         &[],
-        8,
+        32,
     ) {
         Ok(pid) => pid,
         Err(_) => exit(286),
@@ -2099,7 +2101,7 @@ fn rustz_on_rustix_round() {
         compiler_path,
         &["rustz", "/rustz/bad.rs", "-o", "/rustz/bad-output"],
         &[],
-        8,
+        32,
     ) {
         Ok(pid) => pid,
         Err(_) => exit(292),
