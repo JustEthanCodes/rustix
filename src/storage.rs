@@ -106,6 +106,8 @@ pub fn classify_probe(error: &CheckpointError) -> FsProbe {
 }
 
 /// One managed disk slot. Exactly one variant is live per slot index.
+/// Volumes stay inline so the manager owns a fixed-capacity, heap-free table.
+#[allow(clippy::large_enum_variant)]
 pub enum DiskSlot<D> {
     /// Unused tail of the fixed-capacity table.
     Empty,
@@ -224,6 +226,12 @@ pub struct DiskManager<D> {
     unmanaged_count: usize,
     /// Devices seen beyond reporting capacity (boot diagnostic only).
     ignored_devices: usize,
+}
+
+impl<D: WritableBlockDevice> Default for DiskManager<D> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<D: WritableBlockDevice> DiskManager<D> {

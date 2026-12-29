@@ -4205,7 +4205,7 @@ fn open_on_fs(
     flags: u64,
 ) -> Result<u64, rustix_kernel::syscall::SyscallError> {
     use rustix_kernel::permissions::Access;
-    use rustix_kernel::process::FileBackend;
+    use rustix_kernel::process::{FileBackend, FileIdentity};
     use rustix_kernel::syscall::{rwfs_error_to_syscall, SyscallError};
 
     let credentials = fs_credentials(state).ok_or(SyscallError::Io)?;
@@ -4255,10 +4255,12 @@ fn open_on_fs(
     let table = unsafe { &mut *state.process_table };
     let fd = table.open_file_with_volume(
         state.process_id,
-        FileBackend::Rwfs,
-        node.index() as u64,
-        node.generation(),
-        slot as u32,
+        FileIdentity {
+            backend: FileBackend::Rwfs,
+            node: node.index() as u64,
+            node_generation: node.generation(),
+            volume: slot as u32,
+        },
         true,
         writable,
     );
